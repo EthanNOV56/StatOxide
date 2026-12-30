@@ -27,9 +27,12 @@ pub mod copula;
 pub mod evt;
 pub mod ica;
 pub mod inference;
+pub mod irt;
 pub mod pca;
 pub mod pls;
+pub mod polychoric;
 pub mod sem;
+pub mod sem_ext;
 pub(crate) mod utils;
 
 pub use copula::{
@@ -50,15 +53,26 @@ pub use inference::{
     ledoit_wolf_cov_pairwise_nan_with_options, ledoit_wolf_cov_with_ddof, manova,
     mardia_normality_test, oas_cov, sample_cov_low_rank,
 };
+pub use irt::{
+    DifType, EtsDifFlag, ItemFitSChi2, ItemType, LrDifRow, M2FitResult, MantelHaenszelDifRow,
+    MirtAlgorithm, MirtConfig, MirtFit, MirtItemParams, MirtModel, PersonScoreResult, lr_dif,
+    mantel_haenszel_dif,
+};
 pub use pca::{
     CanonicalTest, Cca, FactorAnalysis, FactorAnalysisConfig, FactorMethod, FactorRotation,
     FactorScoreMethod, Pca, PcaConfig, ProbabilisticPca, RandomizedPca, SparsePca,
 };
 pub use pls::PlsRegression;
-pub use sem::{
-    ModificationIndex, SemConfig, SemEstimator, SemFit, SemFitIndices, SemFormula, SemModel,
-    SemModelSpec, SemOperator, SemParamEstimate, SemSeKind, SemTerm,
+pub use polychoric::{
+    PolychoricMatrixResult, PolychoricResult, PolyserialResult, bivariate_normal_cdf,
+    polychoric_corr, polychoric_matrix, polychoric_matrix_from_mat, polyserial_corr,
+    tetrachoric_corr,
 };
+pub use sem::{
+    ModificationIndex, SemConfig, SemEstimator, SemFit, SemFitIndices, SemFormula, SemMissing,
+    SemModel, SemModelSpec, SemOperator, SemParamEstimate, SemSeKind, SemTerm,
+};
+pub use sem_ext::{FimlSemFit, WlsmvSemFit, fit_fiml, fit_wlsmv};
 
 #[cfg(test)]
 mod tests;

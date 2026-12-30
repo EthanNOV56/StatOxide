@@ -564,7 +564,6 @@
     "infer.ess_basic_matrix",
     "infer.mean_generated",
     "infer.residual_mean_values",
-    "infer.sample",
     "learners.fit_elastic_net_learner",
     "learners.fit_grf_causal_forest_with_nuisance",
     "learners.fit_grf_iv_forest",

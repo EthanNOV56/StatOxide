@@ -1,17 +1,28 @@
 use std::f64::consts::{FRAC_2_PI, SQRT_2};
 use std::hint::black_box;
 
-use so_core::{Alternative, MissingPolicy, SoRng, Weights};
+use so_core::{Alternative, ConfigBuilder, MissingPolicy, SoRng, Weights};
 use so_dist::{ContinuousDist, Normal};
+use so_infer::RubinConfig;
 use so_linalg::{Mat, MatRef, mat_ref_col_major, mat_ref_row_major, mat_to_row_major};
 use so_stats::{
-    AciMethod, BandwidthRule, EnsembleAggregation, Kde1d, KendallVariant, KernelKind,
-    QuantileMethod, RcpsBound, WeightedStatsConfig, WelfordAccumulator, aci_conformal,
-    conformal_predictive_system, cqr_intervals, cv_plus_intervals, enbpi_intervals,
-    jackknife_plus_after_bootstrap, jackknife_plus_intervals, kendall_tau, mann_whitney_u, mean,
-    mondrian_aps, mondrian_conformal_regression, pearson_corr, pearson_r, quantile_sorted, r2_oos,
-    raps_prediction_sets, rcps_threshold, romano_wolf_stepdown, variance,
-    weighted_conformal_regression,
+    AciMethod, BandwidthRule, BarnardStatistic, EnsembleAggregation, HaltonScramble,
+    HaltonSequence, IccType, Kde1d, KendallVariant, KernelKind, KrippendorffScale, LatinHypercube,
+    LhsMode, MiceConfig, MiceEngine, MiceMethod, OaxacaFold, OaxacaReference, OaxacaVcov,
+    OnlineCov, OnlineGroupBy, OnlineMeanVar, OnlineOls, OnlineQr, OnlineStat, P2Quantile,
+    PmmMatchType, QuantileMethod, RcpsBound, SobolScramble, SobolSequence, VisitSequence,
+    WeightedStatsConfig, WelfordAccumulator, aci_conformal, barnard_exact_2x2, boschloo_exact_2x2,
+    centered_discrepancy, circular_mean, circular_resultant_length, conformal_predictive_system,
+    cqr_intervals, cronbach_alpha, cv_plus_intervals, enbpi_intervals, icc,
+    jackknife_plus_after_bootstrap, jackknife_plus_intervals, jonckheere_terpstra_test,
+    kendall_tau, krippendorff_alpha, mann_whitney_u, mean, mondrian_aps,
+    mondrian_conformal_regression, oaxaca_blinder, page_trend_test, pearson_corr, pearson_r,
+    power_anova_oneway, power_chi2_gof, power_correlation, power_one_sample_mean,
+    power_paired_mean, qmc_integrate, qmc_scale, quantile_sorted, r2_oos, raps_prediction_sets,
+    rayleigh_test, rcps_threshold, rm_anova, romano_wolf_stepdown, sample_size_anova_oneway,
+    sample_size_chi2_gof, sample_size_correlation, sample_size_one_sample_mean,
+    sample_size_paired_mean, sobol_sensitivity_indices, tost_1samp, tost_correlation, tost_paired,
+    tost_two_proportions, variance, watson_williams_test, weighted_conformal_regression,
 };
 
 use crate::harness::{BenchCaseResult, RunConfig, run_case};
@@ -800,9 +811,341 @@ fn bench_conformal_mondrian_weighted_aci_cps(
     )
 }
 
+fn bench_mice_pmm_n5k_p10_m5(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let (n, p, m) = if cfg.quick {
+        (1_000, 10, 3)
+    } else {
+        (5_000, 10, 5)
+    };
+    let mut rng = SoRng::seed(1601);
+    let x_mat = Mat::from_fn(n, p, |i, j| {
+        let base = 0.2 * (j as f64) + rng.standard_normal();
+        if j > 0 && (i + 3 * j) % 10 == 0 {
+            f64::NAN
+        } else {
+            base
+        }
+    });
+    let col_buf = mat_to_col_major(x_mat.as_ref());
+    let x_col = mat_ref_col_major(&col_buf, n, p).map_err(|e| e.to_string())?;
+    let row_buf = mat_to_row_major(x_mat.as_ref());
+    let x_row = mat_ref_row_major(&row_buf, n, p).map_err(|e| e.to_string())?;
+    let mcfg = MiceConfig::builder()
+        .with_m(m)
+        .with_max_iter(if cfg.quick { 3 } else { 5 })
+        .with_seed(42)
+        .with_default_method(MiceMethod::Pmm {
+            donors: 5,
+            match_type: PmmMatchType::Type1,
+        })
+        .with_column_method(2, MiceMethod::BayesianLinear)
+        .with_visit_sequence(VisitSequence::Monotone)
+        .build()
+        .map_err(|e| e.to_string())?;
+    let (warmup, iters) = if cfg.quick { (1, 3) } else { (1, 5) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "mice_pmm_n5k_p10_m5",
+        warmup,
+        iters,
+        || {
+            let rc = MiceEngine::fit(black_box(x_col), &mcfg).map_err(|e| e.to_string())?;
+            let rr = MiceEngine::fit(black_box(x_row), &mcfg).map_err(|e| e.to_string())?;
+            let mut max_diff = 0.0_f64;
+            for i in 0..n {
+                for j in 0..p {
+                    max_diff = max_diff.max(
+                        (rc.imputed_datasets[0][(i, j)] - rr.imputed_datasets[0][(i, j)]).abs(),
+                    );
+                }
+            }
+            let pooled = rc
+                .pool_rubin(
+                    |ds| {
+                        let col: Vec<f64> = (0..ds.nrows()).map(|i| ds[(i, 1)]).collect();
+                        let mu = mean(&col)?;
+                        let var = variance(&col, 1)? / (col.len() as f64);
+                        Ok((mu, var))
+                    },
+                    &RubinConfig::new(),
+                )
+                .map_err(|e| e.to_string())?;
+            if !pooled.pooled_estimate.is_finite() || !max_diff.is_finite() || max_diff > 1e-12 {
+                return Err(format!("mice_pmm_n5k_p10_m5 failed: diff={max_diff:.3e}"));
+            }
+            Ok(Some(max_diff))
+        },
+    )
+}
+
+fn bench_online_ols_qr_n1m_p32(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let (n, p) = if cfg.quick {
+        (40_000, 16)
+    } else {
+        (1_000_000, 32)
+    };
+    let chunk = if cfg.quick { 10_000 } else { 50_000 };
+    let mut rng = SoRng::seed(1602);
+    let beta_true: Vec<f64> = (0..p).map(|j| 0.1 * ((j as f64) - 4.0)).collect();
+    let x_chunk = Mat::from_fn(chunk, p, |_, _| rng.standard_normal());
+    let mut y_chunk = Vec::with_capacity(chunk);
+    for i in 0..chunk {
+        let mut mu = 1.5;
+        for (j, &bj) in beta_true.iter().enumerate() {
+            mu += x_chunk[(i, j)] * bj;
+        }
+        y_chunk.push(mu + 0.5 * rng.standard_normal());
+    }
+    let col_buf = mat_to_col_major(x_chunk.as_ref());
+    let x_col = mat_ref_col_major(&col_buf, chunk, p).map_err(|e| e.to_string())?;
+    let row_buf = mat_to_row_major(x_chunk.as_ref());
+    let x_row = mat_ref_row_major(&row_buf, chunk, p).map_err(|e| e.to_string())?;
+    let n_chunks = n / chunk;
+    let (warmup, iters) = if cfg.quick { (1, 3) } else { (1, 5) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "online_ols_qr_n1m_p32",
+        warmup,
+        iters,
+        || {
+            let mut ols_c = OnlineOls::new(p, true).map_err(|e| e.to_string())?;
+            let mut ols_r = OnlineOls::new(p, true).map_err(|e| e.to_string())?;
+            for _ in 0..n_chunks {
+                ols_c
+                    .fit_slice((black_box(x_col), black_box(&y_chunk)))
+                    .map_err(|e| e.to_string())?;
+                ols_r
+                    .fit_slice((black_box(x_row), black_box(&y_chunk)))
+                    .map_err(|e| e.to_string())?;
+            }
+            let fit_c = ols_c.solve_default().map_err(|e| e.to_string())?;
+            let fit_r = ols_r.solve_default().map_err(|e| e.to_string())?;
+
+            // Exercise remaining online primitives on a compact slice.
+            let mut omv = OnlineMeanVar::new();
+            omv.fit_slice(&y_chunk[..256]).map_err(|e| e.to_string())?;
+            let mut ocov = OnlineCov::new(4).map_err(|e| e.to_string())?;
+            let sub4 = Mat::from_fn(64, 4, |i, j| x_chunk[(i, j)]);
+            ocov.fit_slice(sub4.as_ref()).map_err(|e| e.to_string())?;
+            let mut p2 = P2Quantile::new(0.5).map_err(|e| e.to_string())?;
+            p2.fit_slice(&y_chunk[..256]).map_err(|e| e.to_string())?;
+            let mut oqr = OnlineQr::new(4).map_err(|e| e.to_string())?;
+            oqr.fit_slice(sub4.as_ref()).map_err(|e| e.to_string())?;
+            let mut ogb: OnlineGroupBy<usize, OnlineMeanVar> = OnlineGroupBy::new();
+            ogb.fit_one(0, y_chunk[0]).map_err(|e| e.to_string())?;
+
+            let max_diff = fit_c
+                .coefficients
+                .iter()
+                .zip(fit_r.coefficients.iter())
+                .map(|(&a, &b)| (a - b).abs())
+                .fold(0.0_f64, f64::max);
+            if !max_diff.is_finite()
+                || max_diff > 1e-10
+                || !p2.quantile().map_err(|e| e.to_string())?.is_finite()
+                || ogb.n_obs() != 1
+            {
+                return Err(format!("online_ols_qr_n1m_p32 failed: diff={max_diff:.3e}"));
+            }
+            Ok(Some(max_diff))
+        },
+    )
+}
+
+fn bench_sobol_owen_d32_n65k(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let (d, pow2) = if cfg.quick { (16, 12) } else { (32, 16) };
+    let (warmup, iters) = if cfg.quick { (1, 5) } else { (2, 7) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "sobol_owen_d32_n65k",
+        warmup,
+        iters,
+        || {
+            let mut sob = SobolSequence::new(d, SobolScramble::Owen { seed: 42 })
+                .map_err(|e| e.to_string())?;
+            let pts = sob.generate_pow2(pow2).map_err(|e| e.to_string())?;
+            let mut hal =
+                HaltonSequence::new(4, HaltonScramble::Faure).map_err(|e| e.to_string())?;
+            let hpts = hal.generate(32);
+            let mut lhs =
+                LatinHypercube::new(3, LhsMode::Centered, 7).map_err(|e| e.to_string())?;
+            let lpts = lhs.generate(16).map_err(|e| e.to_string())?;
+            let sc = qmc_scale(lpts.as_ref(), &[0.0; 3], &[2.0; 3]).map_err(|e| e.to_string())?;
+            let cd = centered_discrepancy(hpts.as_ref()).map_err(|e| e.to_string())?;
+            let integ = qmc_integrate(
+                |x| 4.0 * x[0] * x[1],
+                &[0.0, 0.0],
+                &[1.0, 1.0],
+                7,
+                4,
+                0.05,
+                9,
+            )
+            .map_err(|e| e.to_string())?;
+            let sens = sobol_sensitivity_indices(
+                |x| x[0] + 2.0 * x[1],
+                &[0.0, 0.0],
+                &[1.0, 1.0],
+                6,
+                20,
+                0.05,
+                11,
+            )
+            .map_err(|e| e.to_string())?;
+            if pts.nrows() != (1usize << pow2)
+                || sc.nrows() != 16
+                || !cd.is_finite()
+                || (integ.estimate - 1.0).abs() > 0.05
+                || sens.first_order.len() != 2
+            {
+                return Err("sobol_owen_d32_n65k invariant failed".to_owned());
+            }
+            Ok(Some((integ.estimate - 1.0).abs()))
+        },
+    )
+}
+
+fn bench_applied_stats_c4_coverage(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let ratings = Mat::from_fn(8, 4, |i, j| {
+        (i as f64) + 0.5 * (j as f64) + ((i * j) % 3) as f64
+    });
+    let ratings_cm_buf = mat_to_col_major(ratings.as_ref());
+    let ratings_cm = mat_ref_col_major(&ratings_cm_buf, 8, 4).map_err(|e| e.to_string())?;
+    let ratings_rm_buf = mat_to_row_major(ratings.as_ref());
+    let ratings_rm = mat_ref_row_major(&ratings_rm_buf, 8, 4).map_err(|e| e.to_string())?;
+
+    let mut rng = SoRng::seed(1604);
+    let xa = Mat::from_fn(40, 2, |_, j| 1.0 + 0.3 * (j as f64) + rng.standard_normal());
+    let xb = Mat::from_fn(35, 2, |_, j| 0.2 + 0.1 * (j as f64) + rng.standard_normal());
+    let ya: Vec<f64> = (0..40)
+        .map(|i| 1.5 + xa[(i, 0)] - 0.5 * xa[(i, 1)] + 0.3 * rng.standard_normal())
+        .collect();
+    let yb: Vec<f64> = (0..35)
+        .map(|i| 0.8 + 0.8 * xb[(i, 0)] - 0.4 * xb[(i, 1)] + 0.3 * rng.standard_normal())
+        .collect();
+    let xa_rm_buf = mat_to_row_major(xa.as_ref());
+    let xa_rm = mat_ref_row_major(&xa_rm_buf, 40, 2).map_err(|e| e.to_string())?;
+    let xb_rm_buf = mat_to_row_major(xb.as_ref());
+    let xb_rm = mat_ref_row_major(&xb_rm_buf, 35, 2).map_err(|e| e.to_string())?;
+
+    let (warmup, iters) = if cfg.quick { (1, 5) } else { (2, 9) };
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "applied_stats_c4_coverage",
+        warmup,
+        iters,
+        || {
+            let br = barnard_exact_2x2(
+                [[7, 2], [3, 8]],
+                Alternative::TwoSided,
+                BarnardStatistic::Score,
+            )
+            .map_err(|e| e.to_string())?;
+            let bo = boschloo_exact_2x2([[7, 2], [3, 8]], Alternative::TwoSided)
+                .map_err(|e| e.to_string())?;
+            let jt = jonckheere_terpstra_test(
+                &[&[1.0, 2.0], &[3.0, 4.0], &[5.0, 6.0]],
+                Alternative::Greater,
+            )
+            .map_err(|e| e.to_string())?;
+            let pg = page_trend_test(black_box(ratings_cm)).map_err(|e| e.to_string())?;
+            let t1 = tost_1samp(&[0.01, -0.02, 0.02, 0.0], -0.2, 0.2).map_err(|e| e.to_string())?;
+            let tp = tost_paired(&[1.0, 2.0, 3.0, 4.0], &[1.01, 1.99, 3.02, 3.98], -0.2, 0.2)
+                .map_err(|e| e.to_string())?;
+            let t2p = tost_two_proportions(40, 80, 41, 80, -0.2, 0.2).map_err(|e| e.to_string())?;
+            let tc = tost_correlation(0.05, 120, -0.3, 0.3).map_err(|e| e.to_string())?;
+            let p1 = power_one_sample_mean(25, 0.5, 0.05, Alternative::TwoSided)
+                .map_err(|e| e.to_string())?;
+            let pp = power_paired_mean(25, 0.5, 0.05, Alternative::TwoSided)
+                .map_err(|e| e.to_string())?;
+            let pa = power_anova_oneway(3, 20, 0.25, 0.05).map_err(|e| e.to_string())?;
+            let pc = power_chi2_gof(80, 3, 0.3, 0.05).map_err(|e| e.to_string())?;
+            let pr = power_correlation(80, 0.3, 0.05, Alternative::TwoSided)
+                .map_err(|e| e.to_string())?;
+            let n1 = sample_size_one_sample_mean(0.5, 0.05, 0.8, Alternative::TwoSided)
+                .map_err(|e| e.to_string())?;
+            let np = sample_size_paired_mean(0.5, 0.05, 0.8, Alternative::TwoSided)
+                .map_err(|e| e.to_string())?;
+            let na = sample_size_anova_oneway(3, 0.25, 0.05, 0.8).map_err(|e| e.to_string())?;
+            let nc = sample_size_chi2_gof(3, 0.3, 0.05, 0.8).map_err(|e| e.to_string())?;
+            let nr = sample_size_correlation(0.3, 0.05, 0.8, Alternative::TwoSided)
+                .map_err(|e| e.to_string())?;
+            let ic = icc(black_box(ratings_cm), IccType::Icc21, 0.05).map_err(|e| e.to_string())?;
+            let ca = cronbach_alpha(black_box(ratings_rm), 0.05).map_err(|e| e.to_string())?;
+            let kr = krippendorff_alpha(black_box(ratings_cm), KrippendorffScale::Interval)
+                .map_err(|e| e.to_string())?;
+            let rm_c = rm_anova(black_box(ratings_cm)).map_err(|e| e.to_string())?;
+            let rm_r = rm_anova(black_box(ratings_rm)).map_err(|e| e.to_string())?;
+            let ob_c = oaxaca_blinder(
+                black_box(xa.as_ref()),
+                &ya,
+                black_box(xb.as_ref()),
+                &yb,
+                OaxacaFold::TwoFold(OaxacaReference::NeumarkPooled),
+                OaxacaVcov::Hc1,
+                0.05,
+            )
+            .map_err(|e| e.to_string())?;
+            let ob_r = oaxaca_blinder(
+                black_box(xa_rm),
+                &ya,
+                black_box(xb_rm),
+                &yb,
+                OaxacaFold::TwoFold(OaxacaReference::NeumarkPooled),
+                OaxacaVcov::Hc1,
+                0.05,
+            )
+            .map_err(|e| e.to_string())?;
+            let cm = circular_mean(&[0.1, 0.2, 0.15, 0.05]).map_err(|e| e.to_string())?;
+            let rl =
+                circular_resultant_length(&[0.1, 0.2, 0.15, 0.05]).map_err(|e| e.to_string())?;
+            let ray = rayleigh_test(&[0.1, 0.2, 0.15, 0.05]).map_err(|e| e.to_string())?;
+            let ww = watson_williams_test(&[&[0.1, 0.2, 0.15], &[1.5, 1.6, 1.55]])
+                .map_err(|e| e.to_string())?;
+
+            let diff = (rm_c.f_stat - rm_r.f_stat)
+                .abs()
+                .max((ob_c.explained.estimate - ob_r.explained.estimate).abs());
+            if !br.p_value.is_finite()
+                || !bo.p_value.is_finite()
+                || !jt.p_value.is_finite()
+                || !pg.p_value.is_finite()
+                || !t1.p_value.is_finite()
+                || !tp.p_value.is_finite()
+                || !t2p.p_value.is_finite()
+                || !tc.p_value.is_finite()
+                || !(p1 > 0.0 && pp > 0.0 && pa > 0.0 && pc > 0.0 && pr > 0.0)
+                || !(n1 >= 2 && np >= 2 && na >= 2 && nc >= 1 && nr >= 4)
+                || !ic.icc.is_finite()
+                || !ca.alpha.is_finite()
+                || !kr.alpha.is_finite()
+                || !cm.is_finite()
+                || !rl.is_finite()
+                || !ray.p_value.is_finite()
+                || !ww.p_value.is_finite()
+                || diff > 1e-11
+            {
+                return Err(format!("applied_stats_c4_coverage failed: diff={diff:.3e}"));
+            }
+            Ok(Some(diff))
+        },
+    )
+}
+
 pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
     type CaseFn = fn(&RunConfig) -> Result<Option<BenchCaseResult>, String>;
-    let cases: [CaseFn; 13] = [
+    let cases: [CaseFn; 17] = [
         bench_kendall_tau_n20k,
         bench_mann_whitney_u_n50k,
         bench_kde1d_fft_n50k,
@@ -816,6 +1159,10 @@ pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
         bench_rcps_wsr_ucb,
         bench_conformal_cv_jab_enbpi_suite,
         bench_conformal_mondrian_weighted_aci_cps,
+        bench_mice_pmm_n5k_p10_m5,
+        bench_online_ols_qr_n1m_p32,
+        bench_sobol_owen_d32_n65k,
+        bench_applied_stats_c4_coverage,
     ];
     let mut results = Vec::with_capacity(cases.len());
     for func in cases {

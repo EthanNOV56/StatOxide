@@ -1,0 +1,10 @@
+# `so-spatial`
+
+Pure-Rust spatial econometrics, exploratory spatial data analysis (ESDA), geographically weighted regression (GWR/MGWR), geostatistics, and 2D FEM SPDE Matérn fields for **StatOxide** (`spdep` / `spatialreg` / `GWmodel` / `gstat` / `PySAL` parity):
+
+- **Spatial Weights (`weights`)**: CSR `SpatialWeights` with regular-grid and polygon Rook/Queen contiguity, exact KD-tree $k$-NN (`None`/`Mutual`/`Union`), distance-band, inverse-distance weighting, `Binary`/`Row`/`Global`/`VarianceStabilizing` standardization, island policies, exact $S_0, S_1, S_2$ invariants, and Kolmogorov BFS Ord-similarity detection.
+- **Log-Determinant Engines (`logdet`)**: Exact sparse symmetric Cholesky (`ExactSparseSym`, Ord 1975) with reused AMD `SymbolicSparseCholesky` and `SparseSelInv` derivatives, exact dense eigenvalues (`ExactDenseEig`), Pace–LeSage Chebyshev (`Chebyshev`), and Barry–Pace Monte Carlo Taylor (`BarryPaceMc`).
+- **ESDA (`esda`)**: Global Moran's $I$, Local Moran's $I_i$ (LISA with HH/LH/LL/HL quadrants, L1-resident partial Fisher–Yates conditional permutations, and BH-FDR), Bivariate Moran, Geary's $C$, Getis–Ord $G$ and $G_i / G_i^*$, and Join Counts (`Free` and `NonFree`).
+- **Spatial Econometrics (`econometrics`)**: `SlxModel`, `SarModel`, `SemModel`, `SdmModel`, `SararModel` (SAC), `SpatialGmModel` (Kelejian–Prucha 2SLS / GM-Error / GM-Error-Het / GSTSLS), all 5 Anselin LM/RLM specification diagnostics (`spatial_lm_tests`), and LeSage–Pace Direct/Indirect/Total spillover impacts with Monte Carlo SEs.
+- **Geographically Weighted Regression (`gwr`)**: `GwrModel` and multiscale `MgwrModel` (Fotheringham et al. 2017 / Yu et al. 2020 backfitting, `Gaussian`/`Exponential`/`Bisquare`/`Tricube`, fixed/adaptive golden-section AICc/CV, local ENP, and da Silva–Fotheringham adjusted significance thresholds).
+- **Geostatistics & SPDE (`geostat`)**: Matheron and Cressie–Hawkins empirical semivariograms, Cressie WLS parametric variogram fitting (`Spherical`/`Exponential`/`Gaussian`/`Matern`), `OrdinaryKriging` and `UniversalKriging` with exact Dubrule LOO-CV shortcut, and 2D triangular-mesh FEM SPDE Matérn ($\nu = 1$) GMRF inference.

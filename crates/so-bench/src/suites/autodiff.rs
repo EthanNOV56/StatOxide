@@ -1,12 +1,14 @@
 //! Layer-1 benchmark suite for `so-autodiff`.
 
 use std::hint::black_box;
+use std::sync::Arc;
 
 use so_autodiff::{
-    GraphBuilder, HyperDual, forward_value_grad_hessian, lower_tri_index, lower_tri_len,
-    powell_toint_star_coloring,
+    Dual, GraphBuilder, HyperDual, OdeConfig, OdeRhs, QuadConfig, QuadDomain, QuadScalar,
+    forward_value_grad_hessian, lower_tri_index, lower_tri_len, ode_rk45, ode_rk45_adjoint,
+    ode_rk45_forward_sens, powell_toint_star_coloring, quad_gk15, quad_gk15_adaptive,
 };
-use so_core::SoRng;
+use so_core::{SoResult, SoRng};
 use so_linalg::{CholeskySolver, Mat, gram_xtx};
 use so_special::expit;
 
@@ -467,9 +469,232 @@ fn bench_sparse_hessian_star_color_and_third_dir(
     )
 }
 
+fn bench_quad_gk15_grad_n1k(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let n_evals_batch = if cfg.quick { 200 } else { 1_000 };
+    let mut gb = GraphBuilder::new();
+    let theta = gb.param("theta");
+    let a = gb.param("a");
+    let b = gb.param("b");
+    let out_fin = gb
+        .quad_gk15(a, b, 4, |g, t| {
+            let neg_th = g.neg(theta);
+            let nt = g.mul(neg_th, t);
+            let e = g.exp(nt);
+            let c = g.cos(t);
+            Ok(g.mul(e, c))
+        })
+        .map_err(|e| e.to_string())?;
+    let graph = gb.compile(out_fin).map_err(|e| e.to_string())?;
+    let mut ws = graph.new_workspace();
+
+    // Also exercise GraphBuilder::quad_gk15_domain on semi-infinite upper bound.
+    let mut gb_inf = GraphBuilder::new();
+    let th_i = gb_inf.param("theta");
+    let a_i = gb_inf.param("a");
+    let out_inf = gb_inf
+        .quad_gk15_domain(QuadDomain::SemiInfiniteUpper(a_i), 4, |g, t| {
+            let neg_th = g.neg(th_i);
+            let nt = g.mul(neg_th, t);
+            Ok(g.exp(nt))
+        })
+        .map_err(|e| e.to_string())?;
+    let graph_inf = gb_inf.compile(out_inf).map_err(|e| e.to_string())?;
+    let mut ws_inf = graph_inf.new_workspace();
+
+    let pt = [0.75_f64, 0.2, 1.8];
+    let _ = graph
+        .eval_value_and_grad(&pt, &mut ws)
+        .map_err(|e| e.to_string())?;
+    let caps_initial = ws.buffer_capacities();
+    let q_cfg = QuadConfig {
+        abs_tol: 1e-12,
+        rel_tol: 1e-12,
+        max_subdivisions: 64,
+    };
+
+    // Analytic antiderivative of exp(-theta * t) * cos(t) for exact Leibniz verification
+    let th_hd = HyperDual::new(pt[0], 1.0, 1.0, 0.0);
+    let a_hd = HyperDual::constant(pt[1]);
+    let b_hd = HyperDual::constant(pt[2]);
+    let exact_ref = quad_gk15_adaptive(
+        |t: HyperDual| Ok((-(th_hd * t)).exp() * t.cos()),
+        QuadDomain::Finite(a_hd, b_hd),
+        &q_cfg,
+    )
+    .map_err(|e| e.to_string())?;
+
+    let (warmup, iters) = if cfg.quick { (2, 5) } else { (3, 10) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "quad_gk15_grad_n1k",
+        warmup,
+        iters,
+        || {
+            let mut max_err = 0.0_f64;
+            for k in 0..n_evals_batch {
+                let shift = (k as f64) * 1e-5;
+                let p_k = [pt[0] + shift, pt[1], pt[2]];
+                let (v, g) = graph
+                    .eval_value_and_grad(black_box(&p_k), &mut ws)
+                    .map_err(|e| e.to_string())?;
+                if k == 0 {
+                    max_err = max_err
+                        .max((v - exact_ref.value.val).abs())
+                        .max((g[0] - exact_ref.value.d1).abs());
+                }
+            }
+            let one_panel = quad_gk15(
+                |t: Dual| Ok((-(Dual::variable(pt[0]) * t)).exp() * t.cos()),
+                Dual::constant(pt[1]),
+                Dual::constant(pt[2]),
+            )
+            .map_err(|e| e.to_string())?;
+            let (v_inf, _) = graph_inf
+                .eval_value_and_grad(black_box(&[2.0, 0.5]), &mut ws_inf)
+                .map_err(|e| e.to_string())?;
+            max_err = max_err
+                .max((one_panel.value.deriv - exact_ref.value.d1).abs())
+                .max((v_inf - 0.5 * (-1.0_f64).exp()).abs());
+
+            if ws.buffer_capacities() != caps_initial {
+                return Err("EvalWorkspace reallocated in quad_gk15_grad_n1k".to_owned());
+            }
+            if !max_err.is_finite() || max_err > 1e-10 {
+                return Err(format!(
+                    "quad_gk15_grad_n1k accuracy failed: max_err={max_err:.3e}"
+                ));
+            }
+            Ok(Some(max_err))
+        },
+    )
+}
+
+struct PkTwoCompBenchOde;
+
+impl OdeRhs for PkTwoCompBenchOde {
+    fn state_dim(&self) -> usize {
+        3
+    }
+    fn param_dim(&self) -> usize {
+        5
+    }
+    fn eval<S: QuadScalar>(&self, _t: f64, y: &[S], theta: &[S], dy: &mut [S]) -> SoResult<()> {
+        let absorb = theta[0] * y[0];
+        dy[0] = S::zero() - absorb;
+        dy[1] = theta[4] * absorb - (theta[1] + theta[2]) * y[1] + theta[3] * y[2];
+        dy[2] = theta[2] * y[1] - theta[3] * y[2];
+        Ok(())
+    }
+}
+
+fn bench_ode_rk45_adjoint_pk2comp(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let y0 = [10.0_f64, 0.0, 0.0];
+    let theta = [1.4_f64, 0.35, 0.25, 0.15, 0.95];
+    let t_obs = [0.25_f64, 0.75, 1.5, 3.0, 6.0, 12.0];
+    let targets = [2.0_f64, 4.1, 3.8, 2.2, 0.9, 0.2];
+    let ode_cfg = OdeConfig {
+        abs_tol: 1e-11,
+        rel_tol: 1e-11,
+        ..OdeConfig::default()
+    };
+
+    let fs_ref = ode_rk45_forward_sens(&PkTwoCompBenchOde, 0.0, &y0, &theta, &t_obs, &ode_cfg)
+        .map_err(|e| e.to_string())?;
+    let mut adj_y_obs = vec![vec![0.0_f64; 3]; t_obs.len()];
+    for m in 0..t_obs.len() {
+        adj_y_obs[m][1] = fs_ref.y_obs[m][1] - targets[m];
+    }
+    let mut ref_gth = [0.0_f64; 5];
+    for m in 0..t_obs.len() {
+        let w = adj_y_obs[m][1];
+        for k in 0..5 {
+            ref_gth[k] += w * fs_ref.dy_dtheta[m][(1, k)];
+        }
+    }
+
+    let mut gb = GraphBuilder::new();
+    let y0_v = gb.params("y0", 3);
+    let th_v = gb.params("theta", 5);
+    let st = gb
+        .ode_rk45(
+            Arc::new(PkTwoCompBenchOde),
+            0.0,
+            &y0_v,
+            &th_v,
+            &t_obs,
+            ode_cfg,
+        )
+        .map_err(|e| e.to_string())?;
+    let half = gb.constant(0.5);
+    let mut terms = Vec::with_capacity(t_obs.len());
+    for (m, &tc) in targets.iter().enumerate() {
+        let c = gb.constant(tc);
+        let d = gb.sub(st[m][1], c);
+        let s = gb.square(d);
+        terms.push(gb.mul(half, s));
+    }
+    let loss = gb.sum(&terms);
+    let graph = gb.compile(loss).map_err(|e| e.to_string())?;
+    let mut ws = graph.new_workspace();
+    let mut pt = Vec::with_capacity(8);
+    pt.extend_from_slice(&y0);
+    pt.extend_from_slice(&theta);
+
+    let (warmup, iters) = if cfg.quick { (1, 5) } else { (2, 10) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "ode_rk45_adjoint_pk2comp",
+        warmup,
+        iters,
+        || {
+            let sol = ode_rk45(
+                &PkTwoCompBenchOde,
+                0.0,
+                black_box(&y0),
+                black_box(&theta),
+                &t_obs,
+                &ode_cfg,
+            )
+            .map_err(|e| e.to_string())?;
+            let adj = ode_rk45_adjoint(
+                &PkTwoCompBenchOde,
+                0.0,
+                black_box(&y0),
+                black_box(&theta),
+                &t_obs,
+                &adj_y_obs,
+                &ode_cfg,
+            )
+            .map_err(|e| e.to_string())?;
+            let (g_val, g_grad) = graph
+                .eval_value_and_grad(black_box(&pt), &mut ws)
+                .map_err(|e| e.to_string())?;
+
+            let mut max_err = (sol.y_obs[0][1] - fs_ref.y_obs[0][1]).abs();
+            for k in 0..5 {
+                max_err = max_err
+                    .max((adj.grad_theta[k] - ref_gth[k]).abs())
+                    .max((g_grad[3 + k] - ref_gth[k]).abs());
+            }
+            if !g_val.is_finite() || !max_err.is_finite() || max_err > 1e-9 {
+                return Err(format!(
+                    "ode_rk45_adjoint_pk2comp accuracy failed: max_err={max_err:.3e}"
+                ));
+            }
+            Ok(Some(max_err))
+        },
+    )
+}
+
 pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
     type CaseFn = fn(&RunConfig) -> Result<Option<BenchCaseResult>, String>;
-    let cases: [(&str, CaseFn); 6] = [
+    let cases: [(&str, CaseFn); 8] = [
         ("graph_logistic_val_grad", bench_graph_logistic_val_grad),
         ("graph_normal_val_grad", bench_graph_normal_val_grad),
         ("graph_logistic_hvp", bench_graph_logistic_hvp),
@@ -482,6 +707,8 @@ pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
             "sparse_hessian_star_color_and_third_dir",
             bench_sparse_hessian_star_color_and_third_dir,
         ),
+        ("quad_gk15_grad_n1k", bench_quad_gk15_grad_n1k),
+        ("ode_rk45_adjoint_pk2comp", bench_ode_rk45_adjoint_pk2comp),
     ];
 
     let mut out = Vec::with_capacity(cases.len());

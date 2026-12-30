@@ -19,6 +19,7 @@ members = [
     "crates/so-multivar",
     "crates/so-bayes",
     "crates/so-survey",
+    "crates/so-spatial",
     "crates/statoxide",
     "crates/so-py",
     "crates/so-r2",
@@ -53,6 +54,7 @@ so-survival = { path = "crates/so-survival", version = "0.8.1" }
 so-multivar = { path = "crates/so-multivar", version = "0.8.1" }
 so-bayes = { path = "crates/so-bayes", version = "0.8.1" }
 so-survey = { path = "crates/so-survey", version = "0.8.1" }
+so-spatial = { path = "crates/so-spatial", version = "0.8.1" }
 
 # Core / error / serialization / collections / parallelism
 thiserror = "2.0"

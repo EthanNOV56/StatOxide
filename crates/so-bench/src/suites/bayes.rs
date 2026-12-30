@@ -3,19 +3,22 @@ use std::hint::black_box;
 
 use so_autodiff::GraphBuilder;
 use so_bayes::{
-    AdviConfig, AdviMode, BayesFamily, BayesFormulaConfig, BayesFormulaModel, BayesLinearConfig,
-    BhCalibrationConfig, ClosureLogDensity, CompiledBayesModel, ExactGp, ExactGpConfig, GpKernel,
+    AbcDistance, AbcKernel, AdviConfig, AdviMode, BayesFamily, BayesFormulaConfig,
+    BayesFormulaModel, BayesLinearConfig, BhCalibrationConfig, ClosureAbcTarget, ClosureLogDensity,
+    CompiledBayesModel, CompoundNutsGibbsConfig, CompoundTarget, DiscreteDomain,
+    DiscreteGibbsConfig, DiscreteGibbsTarget, DiscreteKernelKind, ExactGp, ExactGpConfig, GpKernel,
     HsgpConfig, HsgpKernel, HsgpModel, HsgpPriorSpec, LaplaceConfig, LooPitConfig, MarkovKernel1d,
     MassMatrixKind, MclmcConfig, ModelBuilder, NutsConfig, PathfinderConfig, QuasiseparableGp1d,
-    QuasiseparableGp1dConfig, ReferenceMoments, SbcConfig, SparseGp, SparseGpConfig,
+    QuasiseparableGp1dConfig, ReferenceMoments, SbcConfig, SmcAbcConfig, SparseGp, SparseGpConfig,
     SparseGpMethod, SparseLaplaceConfig, WalnutsConfig, bayesian_linear_regression,
     ess_adjusted_bh_test, ess_adjusted_bh_test_from_draws, eval_marginal_laplace, fit_advi,
     fit_laplace, fit_marginal_laplace, fit_pathfinder, hierarchical_normal_model,
     hsgp_rq_spectral_density_quad, hsgp_spectral_density, loo_pit, loo_pit_continuous,
-    loo_pit_discrete, loo_pit_discrete_cdf, r_hat, sample_mclmc, sample_nuts, sample_walnuts,
-    sbc_check, sbc_from_draws, sbc_from_ranks,
+    loo_pit_discrete, loo_pit_discrete_cdf, r_hat, sample_compound_nuts_gibbs,
+    sample_discrete_gibbs, sample_mclmc, sample_nuts, sample_smc_abc, sample_walnuts, sbc_check,
+    sbc_from_draws, sbc_from_ranks,
 };
-use so_core::{OwnedColumn, SoRng, Table};
+use so_core::{OwnedColumn, SoResult, SoRng, Table};
 use so_dist::{ContinuousDist, Normal};
 use so_linalg::{Mat, MatRef, mat_ref_col_major, mat_ref_row_major, mat_to_row_major};
 use so_special::expit;
@@ -1290,9 +1293,217 @@ fn bench_hsgp_standalone_spectral_n500(cfg: &RunConfig) -> Result<Option<BenchCa
     )
 }
 
+fn bench_smc_abc_normal_p500(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let n_particles = if cfg.quick { 200 } else { 500 };
+    let n_chains = if cfg.quick { 1 } else { 2 };
+    let tau2 = 4.0_f64;
+    let tau = tau2.sqrt();
+    let sigma_s = 0.5_f64;
+    let s_obs = 2.0_f64;
+    let eps_target = 0.25_f64;
+
+    let target = ClosureAbcTarget::new(
+        1,
+        vec![s_obs],
+        move |rng: &mut SoRng| Ok(vec![tau * rng.standard_normal()]),
+        move |z: &[f64]| Ok(-0.5 * z[0] * z[0] / tau2),
+        move |z: &[f64], rng: &mut SoRng, out: &mut [f64]| {
+            out[0] = z[0] + sigma_s * rng.standard_normal();
+            Ok(())
+        },
+    )
+    .map_err(|e| e.to_string())?;
+
+    let eff_var = sigma_s * sigma_s + eps_target * eps_target;
+    let exact_mean = (1.0 / (1.0 / tau2 + 1.0 / eff_var)) * (s_obs / eff_var);
+
+    let abc_cfg = SmcAbcConfig {
+        n_chains,
+        n_particles,
+        n_replicates: 1,
+        eps_target,
+        n_rejuvenation_steps: 4,
+        distance: AbcDistance::Euclidean,
+        kernel: AbcKernel::Gaussian,
+        seed: 3101,
+        ..SmcAbcConfig::default()
+    };
+    let (warmup, iters) = if cfg.quick { (1, 3) } else { (1, 5) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "smc_abc_normal_p500",
+        warmup,
+        iters,
+        || {
+            let res = sample_smc_abc(black_box(&target), &abc_cfg).map_err(|e| e.to_string())?;
+            let draws = res
+                .draws
+                .param_flat("theta[0]")
+                .map_err(|e| e.to_string())?;
+            let mean = draws.iter().sum::<f64>() / (draws.len() as f64);
+            let err = (mean - exact_mean).abs();
+            if !err.is_finite() || err > 0.25 {
+                return Err(format!(
+                    "smc_abc_normal_p500 accuracy failed: mean={mean:.4}, expected={exact_mean:.4}"
+                ));
+            }
+            Ok(Some(err))
+        },
+    )
+}
+
+struct BenchDiscretePair {
+    domains: [DiscreteDomain; 2],
+}
+
+impl DiscreteGibbsTarget for BenchDiscretePair {
+    fn domains(&self) -> &[DiscreteDomain] {
+        &self.domains
+    }
+    fn logp_conditional(&self, coord: usize, cand: i64, state: &[i64]) -> SoResult<f64> {
+        let (a, b) = if coord == 0 {
+            (cand, state[1])
+        } else {
+            (state[0], cand)
+        };
+        Ok(if a == b { 0.8 } else { 0.0 })
+    }
+}
+
+struct BenchChangepointTarget {
+    y: Vec<f64>,
+    domains: [DiscreteDomain; 1],
+}
+
+impl CompoundTarget for BenchChangepointTarget {
+    fn continuous_dim(&self) -> usize {
+        2
+    }
+    fn continuous_param_names(&self) -> Vec<String> {
+        vec!["lambda_1".to_owned(), "lambda_2".to_owned()]
+    }
+    fn discrete_domains(&self) -> &[DiscreteDomain] {
+        &self.domains
+    }
+    fn discrete_param_names(&self) -> Vec<String> {
+        vec!["tau".to_owned()]
+    }
+    fn constrain_continuous(&self, x_unc: &[f64], out: &mut [f64]) -> SoResult<()> {
+        out[0] = x_unc[0].exp();
+        out[1] = x_unc[1].exp();
+        Ok(())
+    }
+    fn logp_and_grad_continuous(
+        &self,
+        x_unc: &[f64],
+        z: &[i64],
+        grad_x: &mut [f64],
+    ) -> SoResult<f64> {
+        let tau = z[0] as usize;
+        let (a1, a2) = (x_unc[0], x_unc[1]);
+        let (l1, l2) = (a1.exp(), a2.exp());
+        let sum1: f64 = self.y[..tau].iter().sum();
+        let sum2: f64 = self.y[tau..].iter().sum();
+        let n1 = tau as f64;
+        let n2 = (self.y.len() - tau) as f64;
+        grad_x[0] = -0.25 * a1 + (sum1 - n1 * l1);
+        grad_x[1] = -0.25 * a2 + (sum2 - n2 * l2);
+        Ok(-0.125 * (a1 * a1 + a2 * a2) + (sum1 * a1 - n1 * l1) + (sum2 * a2 - n2 * l2))
+    }
+    fn logp_discrete_conditional(
+        &self,
+        _j: usize,
+        val: i64,
+        x_unc: &[f64],
+        _z: &[i64],
+    ) -> SoResult<f64> {
+        let tau = val as usize;
+        let (a1, a2) = (x_unc[0], x_unc[1]);
+        let (l1, l2) = (a1.exp(), a2.exp());
+        let sum1: f64 = self.y[..tau].iter().sum();
+        let sum2: f64 = self.y[tau..].iter().sum();
+        let n1 = tau as f64;
+        let n2 = (self.y.len() - tau) as f64;
+        Ok((sum1 * a1 - n1 * l1) + (sum2 * a2 - n2 * l2))
+    }
+}
+
+fn bench_compound_nuts_gibbs_changepoint(
+    cfg: &RunConfig,
+) -> Result<Option<BenchCaseResult>, String> {
+    let y = vec![
+        2.0, 1.0, 3.0, 2.0, 2.0, 1.0, 2.0, 3.0, 1.0, 2.0, 8.0, 7.0, 9.0, 6.0, 8.0, 7.0, 8.0, 9.0,
+        7.0, 6.0,
+    ];
+    let target = BenchChangepointTarget {
+        domains: [DiscreteDomain::BoundedInt {
+            low: 1,
+            high: (y.len() as i64) - 1,
+        }],
+        y,
+    };
+    let disc_target = BenchDiscretePair {
+        domains: [DiscreteDomain::Binary, DiscreteDomain::Binary],
+    };
+    let disc_cfg = DiscreteGibbsConfig {
+        n_chains: 2,
+        n_warmup: 50,
+        n_draws: if cfg.quick { 150 } else { 300 },
+        kernel: DiscreteKernelKind::MetropolizedGibbs,
+        seed: 3201,
+        ..DiscreteGibbsConfig::default()
+    };
+    let comp_cfg = CompoundNutsGibbsConfig {
+        n_chains: if cfg.quick { 2 } else { 4 },
+        n_warmup: if cfg.quick { 120 } else { 250 },
+        n_draws: if cfg.quick { 150 } else { 300 },
+        max_treedepth: 7,
+        discrete_kernel: DiscreteKernelKind::MetropolizedGibbs,
+        compute_log_lik: false,
+        seed: 3202,
+        ..CompoundNutsGibbsConfig::default()
+    };
+    let (warmup, iters) = if cfg.quick { (1, 3) } else { (1, 5) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "compound_nuts_gibbs_changepoint",
+        warmup,
+        iters,
+        || {
+            let d_res = sample_discrete_gibbs(black_box(&disc_target), &disc_cfg)
+                .map_err(|e| e.to_string())?;
+            let c_res = sample_compound_nuts_gibbs(black_box(&target), &comp_cfg)
+                .map_err(|e| e.to_string())?;
+            let tau_mode = c_res.discrete_diagnostics[0].mode;
+            let l1_draws = c_res
+                .continuous
+                .param_flat("lambda_1")
+                .map_err(|e| e.to_string())?;
+            let l1_mean = l1_draws.iter().sum::<f64>() / (l1_draws.len() as f64);
+            let err = (l1_mean - 1.9).abs();
+            if d_res.diagnostics[0].switch_rate <= 0.0
+                || tau_mode != 10
+                || !err.is_finite()
+                || err > 0.5
+            {
+                return Err(format!(
+                    "compound_nuts_gibbs_changepoint failed: tau_mode={tau_mode}, l1_mean={l1_mean:.3}"
+                ));
+            }
+            Ok(Some(err))
+        },
+    )
+}
+
 pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
     type CaseFn = fn(&RunConfig) -> Result<Option<BenchCaseResult>, String>;
-    let cases: [CaseFn; 21] = [
+    let cases: [CaseFn; 23] = [
         bench_nuts_linear_regression,
         bench_nuts_eight_schools_ncp,
         bench_nuts_logreg_fisher_diag,
@@ -1314,6 +1525,8 @@ pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
         bench_hsgp_nuts_1d_n1k,
         bench_hsgp_nuts_1d_n1k_row_major,
         bench_hsgp_standalone_spectral_n500,
+        bench_smc_abc_normal_p500,
+        bench_compound_nuts_gibbs_changepoint,
     ];
     let mut results = Vec::with_capacity(cases.len());
     for func in cases {

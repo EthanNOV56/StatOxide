@@ -4,8 +4,9 @@ use std::hint::black_box;
 
 use so_core::SoRng;
 use so_dist::{
-    Beta, Bijector, Binomial, ContinuousDist, DiscreteDist, Gamma, GeneralizedExtremeValue,
-    LkjCorr, MultivariateDist, MultivariateNormal, Normal, Poisson, StudentT,
+    Beta, Bijector, Binomial, Censored, ContinuousDist, DiscreteDist, Gamma,
+    GeneralizedExtremeValue, LkjCorr, Mixture, MultivariateDist, MultivariateNormal, Normal,
+    Poisson, StudentT, Truncated,
 };
 use so_linalg::{Mat, gram_xtx};
 
@@ -311,9 +312,72 @@ fn bench_exact_samplers_50k(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, 
     )
 }
 
+fn bench_combinators_truncated_censored_mixture(
+    cfg: &RunConfig,
+) -> Result<Option<BenchCaseResult>, String> {
+    let n = if cfg.quick { 2_000 } else { 10_000 };
+    let trunc = Truncated::new(Normal::standard(), 6.0, 10.0).map_err(|e| e.to_string())?;
+    let cens = Censored::interval(Normal::new(0.5, 1.5).map_err(|e| e.to_string())?, 0.0, 2.0)
+        .map_err(|e| e.to_string())?;
+    let mix = Mixture::new(
+        vec![
+            Normal::new(-2.0, 0.8).map_err(|e| e.to_string())?,
+            Normal::new(3.0, 1.2).map_err(|e| e.to_string())?,
+        ],
+        vec![0.35, 0.65],
+    )
+    .map_err(|e| e.to_string())?;
+    let ps: Vec<f64> = (1..=n).map(|i| (i as f64) / ((n + 1) as f64)).collect();
+    let (warmup, iters) = if cfg.quick { (2, 7) } else { (3, 11) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "combinators_truncated_censored_mixture",
+        warmup,
+        iters,
+        || {
+            let mut max_err = 0.0_f64;
+            for &p in black_box(&ps) {
+                let qt = trunc.ppf(p);
+                let et = (trunc.cdf(qt) - p).abs();
+                let qc = cens.ppf(p);
+                let lc = cens.log_pdf(qc);
+                let qm = mix.ppf(p);
+                let em = (mix.cdf(qm) - p).abs();
+                if !lc.is_finite() {
+                    return Err("combinators: non-finite Censored log_pdf".to_owned());
+                }
+                max_err = max_err.max(et).max(em);
+            }
+            let mu_t = trunc
+                .mean()
+                .ok_or_else(|| "Truncated mean missing".to_owned())?;
+            let mu_c = cens
+                .mean()
+                .ok_or_else(|| "Censored mean missing".to_owned())?;
+            let mu_m = mix
+                .mean()
+                .ok_or_else(|| "Mixture mean missing".to_owned())?;
+            if !mu_t.is_finite()
+                || !mu_c.is_finite()
+                || !mu_m.is_finite()
+                || !max_err.is_finite()
+                || max_err > 1e-10
+            {
+                return Err(format!(
+                    "combinators_truncated_censored_mixture failed: max_err={max_err:.3e}"
+                ));
+            }
+            Ok(Some(max_err))
+        },
+    )
+}
+
 pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
     type CaseFn = fn(&RunConfig) -> Result<Option<BenchCaseResult>, String>;
-    let cases: [(&str, CaseFn); 5] = [
+    let cases: [(&str, CaseFn); 6] = [
         (
             "normal_student_t_pdf_cdf_50k",
             bench_normal_student_t_pdf_cdf_50k,
@@ -328,6 +392,10 @@ pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
             bench_bijector_forward_inverse_50k,
         ),
         ("exact_samplers_50k", bench_exact_samplers_50k),
+        (
+            "combinators_truncated_censored_mixture",
+            bench_combinators_truncated_censored_mixture,
+        ),
     ];
 
     let mut out = Vec::with_capacity(cases.len());

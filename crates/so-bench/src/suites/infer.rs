@@ -8,12 +8,12 @@ use so_infer::{
     BootstrapCiMethod, BootstrapEstimate, BootstrapJointEstimate, COMPARISON_SCHEMA_VERSION,
     ContrastKind, DataGridOptions, Estimate, EstimateVec, GridMode, GridValue, HacSpec,
     HypothesisOptions, InferenceRequest, InferenceStatus, InferenceVcov, PostOptions,
-    PosteriorEstimate, ResamplingPlan, ResamplingScheme, Sample, SlopeKind, TwoWayPsdPolicy,
-    VariableShift, avg_comparisons, avg_predictions, avg_slopes, compare_inference, datagrid,
-    ess_bulk_chains, ess_tail_chains, hdi_samples, hypotheses, mcse_mean_chains, r_hat_chains,
-    weighted_mean_estimate,
+    PosteriorEstimate, ResamplingPlan, ResamplingScheme, RubinConfig, RubinPool, Sample, SlopeKind,
+    TwoWayPsdPolicy, VariableShift, avg_comparisons, avg_predictions, avg_slopes,
+    compare_inference, datagrid, ess_bulk_chains, ess_tail_chains, hdi_samples, hypotheses,
+    mcse_mean_chains, r_hat_chains, weighted_mean_estimate,
 };
-use so_linalg::{mat_ref_col_major, mat_ref_row_major, mat_to_row_major, max_asymmetry};
+use so_linalg::{Col, Mat, mat_ref_col_major, mat_ref_row_major, mat_to_row_major, max_asymmetry};
 use so_reg::{GlmConfig, GlmFamily, GlmFit, GlmLink, GlmModel};
 
 use crate::harness::{BenchCaseResult, RunConfig, matches_filter, run_case};
@@ -1074,9 +1074,128 @@ fn bench_compare_inference_multi_design(
     )
 }
 
+fn bench_rubin_pool_m20_p50(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let (m, p) = if cfg.quick { (10, 20) } else { (20, 50) };
+    let mut rng = SoRng::seed(1501);
+    let mut q_vecs = Vec::with_capacity(m);
+    let mut u_mats = Vec::with_capacity(m);
+    let mut q_scalar = Vec::with_capacity(m);
+    let mut u_scalar = Vec::with_capacity(m);
+    let mut d2_stats = Vec::with_capacity(m);
+
+    for l in 0..m {
+        let shift = 0.02 * ((l as f64) - 0.5 * (m as f64));
+        let q = Col::from_fn(p, |j| {
+            0.5 + 0.05 * (j as f64) + shift + 0.04 * rng.standard_normal()
+        });
+        let mut u = Mat::<f64>::zeros(p, p);
+        for i in 0..p {
+            u[(i, i)] = 0.04 + 0.002 * ((i % 7) as f64);
+            if i + 1 < p {
+                u[(i, i + 1)] = 0.005;
+                u[(i + 1, i)] = 0.005;
+            }
+        }
+        q_scalar.push(q[0]);
+        u_scalar.push(u[(0, 0)]);
+        d2_stats.push((p as f64) * (1.8 + 0.1 * rng.standard_normal().abs()));
+        q_vecs.push(q);
+        u_mats.push(u);
+    }
+
+    // Dual-layout contrast matrix (RowMajor + ColMajor) for D1 contrast parity.
+    let mut c_rm = vec![0.0_f64; 2 * p];
+    c_rm[0] = 1.0;
+    c_rm[1] = -1.0;
+    c_rm[p + 2] = 1.0;
+    let mut c_cm = vec![0.0_f64; 2 * p];
+    for j in 0..p {
+        c_cm[2 * j] = c_rm[j];
+        c_cm[2 * j + 1] = c_rm[p + j];
+    }
+    let c_row = mat_ref_row_major(&c_rm, 2, p).map_err(|e| e.to_string())?;
+    let c_col = mat_ref_col_major(&c_cm, 2, p).map_err(|e| e.to_string())?;
+    let null = vec![0.0_f64; p];
+    let rcfg = RubinConfig::new().with_df_com(Some(500.0));
+
+    // Also prepare tiny Estimate / EstimateVec handles to cover pool_estimates & pool_estimate_vecs.
+    let ids: Vec<i64> = (1..=32_i64).collect();
+    let sample = Sample::new(&ids, None).map_err(|e| e.to_string())?;
+    let rows = sample.rows();
+    let mut est_handles = Vec::with_capacity(3);
+    let mut ev_handles = Vec::with_capacity(3);
+    for l in 0..3 {
+        let c1: Vec<f64> = (0..32).map(|_| rng.standard_normal() / 32.0).collect();
+        let c2: Vec<f64> = (0..32).map(|_| rng.standard_normal() / 32.0).collect();
+        let e1 = Estimate::from_contributions(&rows, 1.0 + 0.05 * (l as f64), &c1, "a")
+            .map_err(|e| e.to_string())?;
+        let e2 = Estimate::from_contributions(&rows, -0.5 + 0.03 * (l as f64), &c2, "b")
+            .map_err(|e| e.to_string())?;
+        est_handles.push(e1.clone());
+        ev_handles.push(EstimateVec::new(vec![e1, e2]).map_err(|e| e.to_string())?);
+    }
+    let req_hc0 = InferenceRequest::new(InferenceVcov::Hc0);
+    let (warmup, iters) = if cfg.quick { (2, 7) } else { (3, 15) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "rubin_pool_m20_p50",
+        warmup,
+        iters,
+        || {
+            let ps = RubinPool::pool_scalar(black_box(&q_scalar), black_box(&u_scalar), &rcfg)
+                .map_err(|e| e.to_string())?;
+            let pm = RubinPool::pool_multivar(black_box(&q_vecs), black_box(&u_mats), None, &rcfg)
+                .map_err(|e| e.to_string())?;
+            let d1 = pm.test_d1(&null).map_err(|e| e.to_string())?;
+            let d1_rm = pm
+                .test_d1_contrast(black_box(c_row), &[0.0, 0.0])
+                .map_err(|e| e.to_string())?;
+            let d1_cm = pm
+                .test_d1_contrast(black_box(c_col), &[0.0, 0.0])
+                .map_err(|e| e.to_string())?;
+            let d2 = RubinPool::pool_d2(black_box(&d2_stats), p).map_err(|e| e.to_string())?;
+            let pe = RubinPool::pool_estimates(&est_handles, &req_hc0, &rcfg)
+                .map_err(|e| e.to_string())?;
+            let pev = RubinPool::pool_estimate_vecs(
+                &ev_handles,
+                InferenceVcov::Hc0,
+                TwoWayPsdPolicy::ClipZero,
+                &rcfg,
+            )
+            .map_err(|e| e.to_string())?;
+            let d2_ev = RubinPool::pool_d2_estimate_vecs(
+                &ev_handles,
+                &[0.0, 0.0],
+                InferenceVcov::Hc0,
+                0.05,
+            )
+            .map_err(|e| e.to_string())?;
+            let ev_rep = ps.to_evidence_report("beta0");
+            let diff = (d1_rm.statistic - d1_cm.statistic).abs();
+            if ps.status != InferenceStatus::Ok
+                || pe.status != InferenceStatus::Ok
+                || pev.dim != 2
+                || !d1.statistic.is_finite()
+                || !d2.statistic.is_finite()
+                || !d2_ev.statistic.is_finite()
+                || ev_rep.verified_checks.len() != 3
+                || diff > 1e-12
+            {
+                return Err(format!(
+                    "rubin_pool_m20_p50 invariant failed: diff={diff:.3e}"
+                ));
+            }
+            Ok(Some(diff))
+        },
+    )
+}
+
 pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
     type CaseFn = fn(&RunConfig) -> Result<Option<BenchCaseResult>, String>;
-    let cases: [(&str, CaseFn); 18] = [
+    let cases: [(&str, CaseFn); 19] = [
         ("estimate_compose_hc0_cr0", bench_estimate_compose_hc0_cr0),
         ("estimate_hac_newey_west", bench_estimate_hac_newey_west),
         ("estimate_driscoll_kraay", bench_estimate_driscoll_kraay),
@@ -1116,6 +1235,7 @@ pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
             "compare_inference_multi_design",
             bench_compare_inference_multi_design,
         ),
+        ("rubin_pool_m20_p50", bench_rubin_pool_m20_p50),
     ];
 
     let mut out = Vec::with_capacity(cases.len());

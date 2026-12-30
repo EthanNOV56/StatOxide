@@ -1,0 +1,30 @@
+[package]
+name = "so-spatial"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/so-spatial"
+readme = "README.md"
+description = "Pure-Rust spatial econometrics, ESDA, GWR/MGWR, geostatistics, and 2D FEM SPDE Matern models for StatOxide."
+categories = ["science", "mathematics"]
+keywords = ["spatial", "econometrics", "esda", "kriging", "gwr"]
+
+[dependencies]
+rayon.workspace = true
+serde.workspace = true
+so-core.workspace = true
+so-dist.workspace = true
+so-formula.workspace = true
+so-infer.workspace = true
+so-linalg.workspace = true
+so-optim.workspace = true
+so-special.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+bench = false

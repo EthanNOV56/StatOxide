@@ -2,6 +2,7 @@
 //! elimination, constant folding, zero-allocation hot evaluation workspace, fused
 //! statistical/linear-algebra primitives, and exact Forward-over-Reverse HVP.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use so_core::{SoError, SoResult, validate_finite_slice};
@@ -13,6 +14,10 @@ use so_linalg::{
 use so_special::NeumaierSum;
 
 use crate::dual::{Dual, log_ndtr_deriv, log_ndtr_deriv2, sech_sq};
+use crate::ode::{
+    OdeConfig, OdeEvalCache, OdeSpec, OdeSystem, ode_rk45_adjoint_from_cache, ode_rk45_into_cache,
+    validate_t_obs,
+};
 
 /// Exact $\frac{1}{2} \ln(2\pi)$.
 const HALF_LN_2PI: f64 = 0.9189385332046727;
@@ -141,6 +146,16 @@ enum BuilderOp {
         n_obs: usize,
         n_feat: usize,
     },
+    OdeRk45Solve {
+        ode_idx: usize,
+        y0: Vec<usize>,
+        theta: Vec<usize>,
+    },
+    OdeRk45Extract {
+        solve_node: usize,
+        obs_idx: usize,
+        state_idx: usize,
+    },
 }
 
 impl BuilderOp {
@@ -225,6 +240,17 @@ impl BuilderOp {
                 for &x in beta {
                     f(x);
                 }
+            }
+            Self::OdeRk45Solve { y0, theta, .. } => {
+                for &x in y0 {
+                    f(x);
+                }
+                for &x in theta {
+                    f(x);
+                }
+            }
+            Self::OdeRk45Extract { solve_node, .. } => {
+                f(*solve_node);
             }
         }
     }
@@ -314,6 +340,21 @@ pub(crate) enum CompiledOp {
         n_obs: usize,
         n_feat: usize,
     },
+    OdeRk45Solve {
+        ode_idx: usize,
+        cache_idx: usize,
+        y0_start: usize,
+        theta_start: usize,
+        state_dim: usize,
+        param_dim: usize,
+    },
+    OdeRk45Extract {
+        solve_node: usize,
+        cache_idx: usize,
+        obs_idx: usize,
+        state_idx: usize,
+        state_dim: usize,
+    },
 }
 
 /// Static computational graph builder for reverse-mode AD and HVP compilation.
@@ -323,6 +364,7 @@ pub struct GraphBuilder {
     data_names: Vec<String>,
     data_values: Vec<f64>,
     nodes: Vec<BuilderOp>,
+    ode_specs: Vec<OdeSpec>,
 }
 
 impl GraphBuilder {
@@ -834,6 +876,84 @@ impl GraphBuilder {
         }))
     }
 
+    /// Embed a differentiable Dormand–Prince RK45 ODE solve into the static reverse-mode
+    /// computational graph using a checkpointed continuous adjoint pullback.
+    ///
+    /// Returns a `t_obs.len() x state_dim` matrix of [`Var`] handles (`out[obs_idx][state_idx]`)
+    /// directly composable with likelihood nodes for gradient-based optimization or NUTS/HMC.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::InvalidInput`], [`SoError::DimensionMismatch`], or
+    /// [`SoError::NonFiniteInput`] if `config`, `t0`, `t_obs`, `y0`, or `theta` is invalid.
+    pub fn ode_rk45(
+        &mut self,
+        system: Arc<dyn OdeSystem>,
+        t0: f64,
+        y0: &[Var],
+        theta: &[Var],
+        t_obs: &[f64],
+        config: OdeConfig,
+    ) -> SoResult<Vec<Vec<Var>>> {
+        config.validate()?;
+        let state_dim = system.state_dim();
+        let param_dim = system.param_dim();
+        if state_dim == 0 {
+            return Err(SoError::InvalidInput(
+                "GraphBuilder::ode_rk45 requires state_dim >= 1".to_owned(),
+            ));
+        }
+        if y0.len() != state_dim {
+            return Err(SoError::DimensionMismatch {
+                context: "GraphBuilder::ode_rk45 y0".to_owned(),
+                expected: state_dim,
+                actual: y0.len(),
+            });
+        }
+        if theta.len() != param_dim {
+            return Err(SoError::DimensionMismatch {
+                context: "GraphBuilder::ode_rk45 theta".to_owned(),
+                expected: param_dim,
+                actual: theta.len(),
+            });
+        }
+        if !t0.is_finite() {
+            return Err(SoError::NonFiniteInput {
+                name: "t0".to_owned(),
+                index: 0,
+            });
+        }
+        validate_t_obs(t0, t_obs)?;
+
+        let ode_idx = self.ode_specs.len();
+        self.ode_specs.push(OdeSpec {
+            system,
+            t0,
+            t_obs: t_obs.to_vec(),
+            config,
+        });
+
+        let solve_var = self.push_node(BuilderOp::OdeRk45Solve {
+            ode_idx,
+            y0: y0.iter().map(|v| v.0).collect(),
+            theta: theta.iter().map(|v| v.0).collect(),
+        });
+
+        let mut out = Vec::with_capacity(t_obs.len());
+        for obs_idx in 0..t_obs.len() {
+            let mut row = Vec::with_capacity(state_dim);
+            for state_idx in 0..state_dim {
+                row.push(self.push_node(BuilderOp::OdeRk45Extract {
+                    solve_node: solve_var.0,
+                    obs_idx,
+                    state_idx,
+                }));
+            }
+            out.push(row);
+        }
+        Ok(out)
+    }
+
     // -------------------------------------------------------------------------
     // Compilation: constant folding + dead-code elimination + flat arenas
     // -------------------------------------------------------------------------
@@ -925,10 +1045,12 @@ impl GraphBuilder {
 
         // Pass 3: Remap live nodes densely and pack variable-arity slices into flat arenas.
         let mut remap: Vec<Option<usize>> = vec![None; total];
+        let mut solve_to_cache: Vec<Option<usize>> = vec![None; total];
         let mut compiled_nodes = Vec::new();
         let mut var_pool = Vec::new();
         let mut f64_pool = Vec::new();
         let mut prevalidated_mats = Vec::new();
+        let mut compiled_ode_specs = Vec::new();
         let mut max_vec_dim = 0usize;
         let mut max_chol_packed = 0usize;
         let mut max_linear_feat = 0usize;
@@ -1152,6 +1274,54 @@ impl GraphBuilder {
                         n_feat: *n_feat,
                     }
                 }
+                BuilderOp::OdeRk45Solve { ode_idx, y0, theta } => {
+                    let y0_start = var_pool.len();
+                    for &old in y0 {
+                        var_pool.push(map_var(old, &remap)?);
+                    }
+                    let theta_start = var_pool.len();
+                    for &old in theta {
+                        var_pool.push(map_var(old, &remap)?);
+                    }
+                    let new_ode_idx = compiled_ode_specs.len();
+                    let spec = self.ode_specs[*ode_idx].clone();
+                    let state_dim = spec.system.state_dim();
+                    let param_dim = spec.system.param_dim();
+                    compiled_ode_specs.push(spec);
+                    solve_to_cache[id] = Some(new_ode_idx);
+                    CompiledOp::OdeRk45Solve {
+                        ode_idx: new_ode_idx,
+                        cache_idx: new_ode_idx,
+                        y0_start,
+                        theta_start,
+                        state_dim,
+                        param_dim,
+                    }
+                }
+                BuilderOp::OdeRk45Extract {
+                    solve_node,
+                    obs_idx,
+                    state_idx,
+                } => {
+                    let mapped_solve = map_var(*solve_node, &remap)?;
+                    let cache_idx = solve_to_cache
+                        .get(*solve_node)
+                        .copied()
+                        .flatten()
+                        .ok_or_else(|| {
+                            SoError::InvalidInput(format!(
+                                "internal compile error: unmapped ODE solve node Var({solve_node})"
+                            ))
+                        })?;
+                    let state_dim = compiled_ode_specs[cache_idx].system.state_dim();
+                    CompiledOp::OdeRk45Extract {
+                        solve_node: mapped_solve,
+                        cache_idx,
+                        obs_idx: *obs_idx,
+                        state_idx: *state_idx,
+                        state_dim,
+                    }
+                }
             };
 
             let new_idx = compiled_nodes.len();
@@ -1173,6 +1343,7 @@ impl GraphBuilder {
             var_pool,
             f64_pool,
             prevalidated_mats,
+            ode_specs: compiled_ode_specs,
             output_node,
             max_vec_dim,
             max_chol_packed,
@@ -1276,7 +1447,9 @@ fn try_fold_builder_op(op: &BuilderOp, consts: &[Option<f64>]) -> Option<f64> {
         | BuilderOp::SymCholeskyQuadForm { .. }
         | BuilderOp::NormalLogpdfSum { .. }
         | BuilderOp::LinearNormalLogpdfSum { .. }
-        | BuilderOp::LinearBernoulliLogitLogpmfSum { .. } => return None,
+        | BuilderOp::LinearBernoulliLogitLogpmfSum { .. }
+        | BuilderOp::OdeRk45Solve { .. }
+        | BuilderOp::OdeRk45Extract { .. } => return None,
     };
     val.is_finite().then_some(val)
 }
@@ -1305,6 +1478,7 @@ pub struct EvalWorkspace {
     linear_cache: Vec<f64>,
     dual_lin_val: Vec<f64>,
     dual_lin_deriv: Vec<f64>,
+    ode_caches: Vec<OdeEvalCache>,
 }
 
 impl EvalWorkspace {
@@ -1362,6 +1536,7 @@ pub struct CompiledGraph {
     pub(crate) var_pool: Vec<usize>,
     pub(crate) f64_pool: Vec<f64>,
     pub(crate) prevalidated_mats: Vec<PrevalidatedMat>,
+    pub(crate) ode_specs: Vec<OdeSpec>,
     pub(crate) output_node: usize,
     pub(crate) max_vec_dim: usize,
     pub(crate) max_chol_packed: usize,
@@ -1474,6 +1649,7 @@ impl CompiledGraph {
             linear_cache: vec![0.0_f64; self.linear_cache_len],
             dual_lin_val: vec![0.0_f64; self.linear_cache_len],
             dual_lin_deriv: vec![0.0_f64; self.linear_cache_len],
+            ode_caches: self.ode_specs.iter().map(OdeEvalCache::from_spec).collect(),
         }
     }
 
@@ -1611,6 +1787,7 @@ impl CompiledGraph {
         let chol_l = &mut ws.chol_l;
         let linear_beta = &mut ws.linear_beta;
         let linear_cache = &mut ws.linear_cache;
+        let ode_caches = &mut ws.ode_caches;
 
         for (node_idx, &op) in self.nodes.iter().enumerate() {
             let val = match op {
@@ -1879,6 +2056,33 @@ impl CompiledGraph {
                     }
                     acc.sum()
                 }
+                CompiledOp::OdeRk45Solve {
+                    ode_idx,
+                    cache_idx,
+                    y0_start,
+                    theta_start,
+                    state_dim,
+                    param_dim,
+                } => {
+                    let y0_vars = &self.var_pool[y0_start..y0_start + state_dim];
+                    let theta_vars = &self.var_pool[theta_start..theta_start + param_dim];
+                    let cache = &mut ode_caches[cache_idx];
+                    for (dst, &v_idx) in cache.y0_buf.iter_mut().zip(y0_vars.iter()) {
+                        *dst = values[v_idx];
+                    }
+                    for (dst, &v_idx) in cache.theta_buf.iter_mut().zip(theta_vars.iter()) {
+                        *dst = values[v_idx];
+                    }
+                    ode_rk45_into_cache(&self.ode_specs[ode_idx], cache)?;
+                    0.0
+                }
+                CompiledOp::OdeRk45Extract {
+                    solve_node: _,
+                    cache_idx,
+                    obs_idx,
+                    state_idx,
+                    state_dim,
+                } => ode_caches[cache_idx].y_obs_flat[obs_idx * state_dim + state_idx],
             };
 
             if !val.is_finite() {
@@ -1895,6 +2099,9 @@ impl CompiledGraph {
         ws.adjoints.fill(0.0);
         ws.grad.fill(0.0);
         ws.adjoints[self.output_node] = 1.0;
+        for cache in &mut ws.ode_caches {
+            cache.y_obs_adj_flat.fill(0.0);
+        }
 
         let values = &ws.values;
         let adjoints = &mut ws.adjoints;
@@ -1905,6 +2112,7 @@ impl CompiledGraph {
         let chol_l_bar = &mut ws.chol_l_bar;
         let linear_grad = &mut ws.linear_grad;
         let linear_cache = &ws.linear_cache;
+        let ode_caches = &mut ws.ode_caches;
 
         for node_idx in (0..self.nodes.len()).rev() {
             let adj = adjoints[node_idx];
@@ -2178,6 +2386,35 @@ impl CompiledGraph {
                     gemv_row_major_t_into(x_mat, adj, resid_cache, grad_buf)?;
                     for (&b_idx, &g) in beta_vars.iter().zip(grad_buf.iter()) {
                         adjoints[b_idx] += g;
+                    }
+                }
+                CompiledOp::OdeRk45Extract {
+                    solve_node,
+                    cache_idx,
+                    obs_idx,
+                    state_idx,
+                    state_dim,
+                } => {
+                    ode_caches[cache_idx].y_obs_adj_flat[obs_idx * state_dim + state_idx] += adj;
+                    adjoints[solve_node] = 1.0;
+                }
+                CompiledOp::OdeRk45Solve {
+                    ode_idx,
+                    cache_idx,
+                    y0_start,
+                    theta_start,
+                    state_dim,
+                    param_dim,
+                } => {
+                    let cache = &mut ode_caches[cache_idx];
+                    ode_rk45_adjoint_from_cache(&self.ode_specs[ode_idx], cache)?;
+                    let y0_vars = &self.var_pool[y0_start..y0_start + state_dim];
+                    let theta_vars = &self.var_pool[theta_start..theta_start + param_dim];
+                    for (&v_idx, &g) in y0_vars.iter().zip(cache.grad_y0_buf.iter()) {
+                        adjoints[v_idx] += g;
+                    }
+                    for (&v_idx, &g) in theta_vars.iter().zip(cache.grad_theta_buf.iter()) {
+                        adjoints[v_idx] += g;
                     }
                 }
             }
@@ -2513,6 +2750,12 @@ impl CompiledGraph {
                         *sd = resid_i.deriv;
                     }
                     Dual::new(ll_val.sum(), ll_deriv.sum())
+                }
+                CompiledOp::OdeRk45Solve { .. } | CompiledOp::OdeRk45Extract { .. } => {
+                    return Err(SoError::UnsupportedOperation(
+                        "second-order HVP/Hessian through GraphBuilder::ode_rk45 is not supported; use eval_value_and_grad or ode_rk45_forward_sens"
+                            .to_owned(),
+                    ));
                 }
             };
 
@@ -2866,6 +3109,12 @@ impl CompiledGraph {
                     for ((&b_idx, &g_v), &g_d) in beta_vars.iter().zip(gv.iter()).zip(gd.iter()) {
                         dadjs[b_idx] += Dual::new(adj.val * g_v, adj.deriv * g_v + adj.val * g_d);
                     }
+                }
+                CompiledOp::OdeRk45Solve { .. } | CompiledOp::OdeRk45Extract { .. } => {
+                    return Err(SoError::UnsupportedOperation(
+                        "second-order HVP/Hessian through GraphBuilder::ode_rk45 is not supported; use eval_value_and_grad or ode_rk45_forward_sens"
+                            .to_owned(),
+                    ));
                 }
             }
         }

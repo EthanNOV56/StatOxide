@@ -496,6 +496,264 @@ def test_track2_wave_2d_causal_gp_rich_handles_readonly_mapping() -> None:
     )
 
 
+def test_track3_slices_3bd_rich_handles_readonly_mapping() -> None:
+    """Verify all 21 Track 3 Slices 3B & 3D (`infer`, `stats`, `bayes`) frozen handles implement read-only Mapping."""
+    rng = np.random.default_rng(202630)
+
+    # 1. infer: RubinScalarResult, RubinWaldResult, RubinMultivarResult
+    q_s = np.array([1.2, 1.4, 1.1, 1.5, 1.3], dtype=np.float64)
+    u_s = np.array([0.04, 0.05, 0.045, 0.042, 0.048], dtype=np.float64)
+    _assert_readonly_mapping_contract(so.infer.pool_rubin_scalar(q_s, u_s, df_com=100.0))
+
+    q_m = np.array(
+        [[1.0, 2.0], [1.1, 1.9], [0.95, 2.05], [1.05, 1.98]],
+        dtype=np.float64,
+    )
+    u_m = np.array(
+        [np.array([[0.05, 0.01], [0.01, 0.08]]) for _ in range(4)],
+        dtype=np.float64,
+    )
+    mv = so.infer.pool_rubin_multivar(q_m, u_m, names=["b0", "b1"], df_com=80.0)
+    _assert_readonly_mapping_contract(mv)
+    _assert_readonly_mapping_contract(mv.test_d1())
+    _assert_readonly_mapping_contract(so.infer.pool_rubin_d2(np.array([4.2, 5.1, 3.8, 4.7]), 2))
+
+    # 2. stats: MiceResult, OnlineOlsResult, QmcIntegrateResult, SobolIndicesResult,
+    #           BarnardResult, BoschlooResult, IccResult, CronbachAlphaResult,
+    #           KrippendorffAlphaResult, RmAnovaResult, OaxacaResult
+    x_mice = rng.normal(size=(40, 3))
+    x_mice[0:4, 0] = np.nan
+    x_mice[10:14, 1] = np.nan
+    _assert_readonly_mapping_contract(so.stats.fit_mice(x_mice, m=3, max_iter=3, seed=11))
+
+    ols = so.stats.OnlineOls(2, fit_intercept=True)
+    x_ols = rng.normal(size=(50, 2))
+    y_ols = 1.0 + 2.0 * x_ols[:, 0] - 0.5 * x_ols[:, 1] + rng.normal(scale=0.3, size=50)
+    ols.fit_slice(x_ols, y_ols)
+    _assert_readonly_mapping_contract(ols.solve())
+
+    _assert_readonly_mapping_contract(
+        so.stats.qmc_integrate(lambda pt: float(pt[0] + pt[1]), [0.0, 0.0], [1.0, 1.0], n_points_pow2=5, n_replicates=4, seed=7)
+    )
+    _assert_readonly_mapping_contract(
+        so.stats.sobol_sensitivity_indices(
+            lambda pt: float(pt[0] + 0.5 * pt[1]),
+            [0.0, 0.0],
+            [1.0, 1.0],
+            n_base_pow2=5,
+            n_boot=20,
+            seed=7,
+        )
+    )
+
+    tab = np.array([[7, 2], [3, 8]], dtype=np.float64)
+    _assert_readonly_mapping_contract(so.stats.barnard_exact_2x2(tab))
+    _assert_readonly_mapping_contract(so.stats.boschloo_exact_2x2(tab))
+
+    ratings = np.array(
+        [[9.0, 2.0, 5.0], [6.0, 1.0, 3.0], [8.0, 4.0, 6.0], [7.0, 1.0, 2.0], [10.0, 5.0, 6.0]],
+        dtype=np.float64,
+    )
+    _assert_readonly_mapping_contract(so.stats.icc(ratings, icc_type="icc21"))
+    _assert_readonly_mapping_contract(so.stats.cronbach_alpha(ratings))
+    _assert_readonly_mapping_contract(so.stats.krippendorff_alpha(ratings.T, scale="interval"))
+    _assert_readonly_mapping_contract(so.stats.rm_anova(ratings))
+
+    xa = rng.normal(loc=0.5, size=(40, 2))
+    ya = 1.0 + 1.5 * xa[:, 0] + 0.5 * xa[:, 1] + rng.normal(scale=0.5, size=40)
+    xb = rng.normal(loc=0.0, size=(40, 2))
+    yb = 0.5 + 1.2 * xb[:, 0] + 0.4 * xb[:, 1] + rng.normal(scale=0.5, size=40)
+    _assert_readonly_mapping_contract(so.stats.oaxaca_blinder(xa, ya, xb, yb))
+
+    # 3. bayes: SmcAbcResult, DiscreteGibbsResult, CompoundInferenceData,
+    #           QuadResult, OdeSolution, OdeForwardSensResult, OdeAdjointResult
+    abc_res = so.bayes.sample_smc_abc(
+        1,
+        np.array([1.0]),
+        lambda s: np.array([float(np.random.default_rng(s).normal(0.0, 2.0))]),
+        lambda z: float(-0.5 * (z[0] / 2.0) ** 2),
+        lambda z, s: np.array([float(z[0] + np.random.default_rng(s).normal(0.0, 0.5))]),
+        n_chains=1,
+        n_particles=30,
+        eps_target=0.5,
+        n_rejuvenation_steps=2,
+        max_stages=4,
+        seed=7,
+    )
+    _assert_readonly_mapping_contract(abc_res)
+
+    dg_res = so.bayes.sample_discrete_gibbs(
+        ["binary"],
+        lambda _c, v, _st: 0.7 if v == 1 else 0.0,
+        n_chains=2,
+        n_warmup=20,
+        n_draws=40,
+        seed=7,
+    )
+    _assert_readonly_mapping_contract(dg_res)
+
+    comp_res = so.bayes.sample_compound_nuts_gibbs(
+        1,
+        ["binary"],
+        lambda x, z: (float(-0.5 * (x[0] - float(z[0])) ** 2), np.array([float(-(x[0] - float(z[0])))])),
+        lambda _j, v, x, _z: float(-0.5 * (x[0] - float(v)) ** 2),
+        n_chains=2,
+        n_warmup=30,
+        n_draws=40,
+        seed=7,
+    )
+    _assert_readonly_mapping_contract(comp_res)
+
+    _assert_readonly_mapping_contract(so.bayes.quad_gk15(lambda t: float(t * t), 0.0, 1.0))
+    _assert_readonly_mapping_contract(
+        so.bayes.ode_rk45(
+            lambda _t, y, th: np.array([-th[0] * y[0]]),
+            0.0,
+            np.array([1.0]),
+            np.array([0.5]),
+            np.array([0.5, 1.0]),
+        )
+    )
+    _assert_readonly_mapping_contract(
+        so.bayes.ode_rk45_forward_sens(
+            lambda _t, y, th: np.array([-th[0] * y[0]]),
+            0.0,
+            np.array([1.0]),
+            np.array([0.5]),
+            np.array([0.5, 1.0]),
+        )
+    )
+    _assert_readonly_mapping_contract(
+        so.bayes.ode_rk45_adjoint(
+            lambda _t, y, th: np.array([-th[0] * y[0]]),
+            0.0,
+            np.array([1.0]),
+            np.array([0.5]),
+            np.array([0.5, 1.0]),
+            np.array([[0.0], [1.0]]),
+        )
+    )
+
+
+def test_track3_slice_3c_surv_mirt_rich_handles_readonly_mapping() -> None:
+    """Verify all 15 Track 3 Slice 3C (`survival` 8 + `multivar` 7) frozen handles implement read-only Mapping."""
+    rng = np.random.default_rng(202633)
+
+    # 1. survival (8): RsfResult, CoxnetResult, CvCoxnetResult, MixtureCureResult,
+    #                  SharedFrailtyResult, AalenResult, TurnbullResult, SurvivalCalibrationResult
+    n_s = 80
+    x_s = rng.normal(size=(n_s, 3))
+    lin = 0.6 * x_s[:, 0] - 0.4 * x_s[:, 1]
+    t_s = rng.exponential(scale=np.exp(-lin))
+    ev_s = (rng.uniform(size=n_s) < 0.75).astype(np.int64)
+    clusters = np.repeat(np.arange(10, dtype=np.int64), n_s // 10)
+
+    _assert_readonly_mapping_contract(so.survival.fit_rsf(t_s, ev_s, x_s, n_trees=10, seed=7))
+    _assert_readonly_mapping_contract(so.survival.fit_coxnet(t_s, ev_s, x_s, n_lambdas=10))
+    _assert_readonly_mapping_contract(so.survival.cv_coxnet(t_s, ev_s, x_s, n_folds=3, n_lambdas=10, seed=7))
+    _assert_readonly_mapping_contract(
+        so.survival.fit_mixture_cure(t_s, ev_s, x_s[:, :2], x_s[:, :2], latency="weibull", n_boot=0, max_iter=50)
+    )
+    _assert_readonly_mapping_contract(
+        so.survival.fit_shared_frailty_cox(t_s, ev_s, x_s[:, :2], clusters, dist="gamma", max_iter=50)
+    )
+    _assert_readonly_mapping_contract(so.survival.fit_aalen_additive(t_s, ev_s, x_s[:, :2]))
+    left = np.maximum(0.0, t_s[:30] - 0.2)
+    right = t_s[:30] + 0.3
+    _assert_readonly_mapping_contract(so.survival.fit_turnbull(left, right, max_iter=100))
+    pred_surv = np.clip(np.exp(-0.5 * np.exp(lin)), 0.05, 0.95)
+    _assert_readonly_mapping_contract(so.survival.survival_calibration(t_s, ev_s, pred_surv, horizon=0.5))
+
+    # 2. multivar (7): PolychoricResult, PolyserialResult, PolychoricMatrixResult,
+    #                  WlsmvSemResult, FimlSemResult, MirtResult, DifResult
+    n_m = 120
+    z_lat = rng.normal(size=(n_m, 1))
+    latent = z_lat @ np.array([[0.8, 0.7, 0.75, 0.65]]) + rng.normal(scale=0.6, size=(n_m, 4))
+    ord_mat = np.digitize(latent, bins=[-0.5, 0.5]).astype(np.int64)
+    _assert_readonly_mapping_contract(so.multivar.polychoric_corr(ord_mat[:, 0], ord_mat[:, 1]))
+    _assert_readonly_mapping_contract(so.multivar.polyserial_corr(latent[:, 0], ord_mat[:, 1]))
+    _assert_readonly_mapping_contract(so.multivar.polychoric_matrix(ord_mat))
+
+    sem_formula = "f1 =~ y1 + y2 + y3 + y4"
+    _assert_readonly_mapping_contract(
+        so.multivar.fit_sem_wlsmv(sem_formula, ord_mat, var_names=["y1", "y2", "y3", "y4"], max_iter=100)
+    )
+    fiml_mat = latent.copy()
+    fiml_mat[0:5, 0] = np.nan
+    fiml_mat[10:15, 2] = np.nan
+    _assert_readonly_mapping_contract(
+        so.multivar.fit_sem_fiml(sem_formula, fiml_mat, var_names=["y1", "y2", "y3", "y4"], max_iter=100)
+    )
+
+    bin_resp = (latent > 0.0).astype(np.float64)
+    _assert_readonly_mapping_contract(so.multivar.fit_mirt(bin_resp, n_factors=1, item_types="2pl", max_iter=40))
+    focal = np.array([i >= n_m // 2 for i in range(n_m)], dtype=bool)
+    _assert_readonly_mapping_contract(so.multivar.mantel_haenszel_dif(bin_resp, focal))
+
+
+def test_track3_slice_3a_spatial_rich_handles_readonly_mapping() -> None:
+    """Verify all 27 Track 3 Slice 3A (`statoxide.spatial`) frozen handles implement read-only Mapping."""
+    rng = np.random.default_rng(202631)
+    nrows, ncols = 5, 5
+    n = nrows * ncols
+    coords = np.array([(float(r), float(c)) for r in range(nrows) for c in range(ncols)], dtype=np.float64)
+
+    # 1. Weights & LogDet (2)
+    w = so.spatial.SpatialWeights.from_grid(nrows, ncols, contiguity="queen", style="row")
+    _assert_readonly_mapping_contract(w)
+    _assert_readonly_mapping_contract(so.spatial.spatial_log_det(w, 0.35, method="auto"))
+
+    # 2. ESDA (6)
+    x_pos = np.abs(rng.normal(loc=2.0, scale=0.8, size=n)) + 0.1
+    x_bin = (x_pos > float(np.median(x_pos))).astype(np.float64)
+    _assert_readonly_mapping_contract(so.spatial.moran_i(x_pos, w, permutations=19, seed=7))
+    _assert_readonly_mapping_contract(so.spatial.local_moran_lisa(x_pos, w, permutations=19, seed=7))
+    _assert_readonly_mapping_contract(so.spatial.geary_c(x_pos, w, permutations=19, seed=7))
+    _assert_readonly_mapping_contract(so.spatial.getis_ord_g(x_pos, w, permutations=19, seed=7))
+    _assert_readonly_mapping_contract(so.spatial.getis_ord_gi_star(x_pos, w, permutations=19, seed=7))
+    _assert_readonly_mapping_contract(so.spatial.join_counts(x_bin, w, permutations=19, seed=7))
+
+    # 3. Spatial Econometrics (8)
+    x_reg = np.column_stack([np.ones(n), rng.normal(size=(n, 2))])
+    y_reg = 1.0 + 0.9 * x_reg[:, 1] - 0.5 * x_reg[:, 2] + rng.normal(scale=0.4, size=n)
+    _assert_readonly_mapping_contract(so.spatial.spatial_lm_tests(y_reg, x_reg, w))
+    _assert_readonly_mapping_contract(so.spatial.fit_slx(y_reg, x_reg, w))
+    sar = so.spatial.fit_sar(y_reg, x_reg, w)
+    _assert_readonly_mapping_contract(sar)
+    _assert_readonly_mapping_contract(sar.impacts(w, n_sim=30, seed=7))
+    _assert_readonly_mapping_contract(so.spatial.fit_sdm(y_reg, x_reg, w))
+    _assert_readonly_mapping_contract(so.spatial.fit_sem(y_reg, x_reg, w))
+    _assert_readonly_mapping_contract(so.spatial.fit_sarar(y_reg, x_reg, w))
+    _assert_readonly_mapping_contract(so.spatial.fit_spatial_gm(y_reg, x_reg, w, method="lag_2sls"))
+
+    # 4. GWR & MGWR (2)
+    _assert_readonly_mapping_contract(so.spatial.fit_gwr(y_reg, x_reg, coords, bandwidth=12.0, adaptive=True))
+    _assert_readonly_mapping_contract(so.spatial.fit_mgwr(y_reg, x_reg, coords, max_iter=15, tol=1e-2))
+
+    # 5. Geostatistics & Kriging (6)
+    z_geo = np.sin(0.5 * coords[:, 0]) + np.cos(0.5 * coords[:, 1]) + rng.normal(scale=0.1, size=n)
+    emp_v = so.spatial.empirical_variogram(coords, z_geo, n_bins=8)
+    _assert_readonly_mapping_contract(emp_v)
+    fit_v = so.spatial.fit_variogram(emp_v, model="spherical")
+    _assert_readonly_mapping_contract(fit_v)
+    ok_fit = so.spatial.fit_ordinary_kriging(coords, z_geo, fit_v)
+    _assert_readonly_mapping_contract(ok_fit)
+    _assert_readonly_mapping_contract(ok_fit.predict(np.array([[1.5, 1.5], [2.5, 2.5]])))
+    _assert_readonly_mapping_contract(ok_fit.loo_cv())
+    uk_fit = so.spatial.fit_universal_kriging(coords, z_geo, fit_v, degree=1)
+    _assert_readonly_mapping_contract(uk_fit)
+
+    # 6. 2D FEM SPDE (3)
+    mesh = so.spatial.TriangularMesh2d.from_regular_grid(5, 5, x_bounds=(0.0, 4.0), y_bounds=(0.0, 4.0))
+    _assert_readonly_mapping_contract(mesh)
+    spde = so.spatial.fit_fem_spde(mesh, range=2.0, marginal_std=1.0)
+    _assert_readonly_mapping_contract(spde)
+    _assert_readonly_mapping_contract(spde.posterior(coords[:10], z_geo[:10], noise_var=0.1))
+
+
+
+
+
 
 
 

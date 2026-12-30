@@ -1030,7 +1030,7 @@ impl Default for MetropolisConfig {
 // =============================================================================
 
 #[derive(Debug, Clone)]
-enum EuclideanMetric {
+pub(crate) enum EuclideanMetric {
     Unit {
         dim: usize,
     },
@@ -1096,11 +1096,11 @@ pub(crate) fn proposal_factor(cov: Mat<f64>, min_var: f64) -> SoResult<(Mat<f64>
 }
 
 impl EuclideanMetric {
-    fn unit(dim: usize) -> Self {
+    pub(crate) fn unit(dim: usize) -> Self {
         Self::Unit { dim }
     }
 
-    fn from_diagonal_var(var: &[f64]) -> Self {
+    pub(crate) fn from_diagonal_var(var: &[f64]) -> Self {
         let mut inv_mass = Vec::with_capacity(var.len());
         let mut sqrt_mass = Vec::with_capacity(var.len());
         for &v in var {
@@ -1114,7 +1114,7 @@ impl EuclideanMetric {
         }
     }
 
-    fn from_dense_cov(cov: Mat<f64>) -> SoResult<Self> {
+    pub(crate) fn from_dense_cov(cov: Mat<f64>) -> SoResult<Self> {
         let d = cov.nrows();
         let trace_avg = (0..d).map(|i| cov[(i, i)].max(0.0)).sum::<f64>() / (d as f64);
         if !trace_avg.is_finite() || trace_avg <= 0.0 {
@@ -1243,7 +1243,7 @@ impl EuclideanMetric {
     }
 
     /// Extract coordinate-wise diagonal inverse-mass scale $d_j$ for step-size coupling.
-    fn diag_scales(&self) -> Vec<f64> {
+    pub(crate) fn diag_scales(&self) -> Vec<f64> {
         match self {
             Self::Unit { dim } => vec![1.0; *dim],
             Self::Diagonal { inv_mass, .. } => inv_mass.clone(),
@@ -1255,7 +1255,7 @@ impl EuclideanMetric {
     }
 
     #[inline]
-    fn dim(&self) -> usize {
+    pub(crate) fn dim(&self) -> usize {
         match self {
             Self::Unit { dim } => *dim,
             Self::Diagonal { inv_mass, .. } => inv_mass.len(),
@@ -1267,7 +1267,7 @@ impl EuclideanMetric {
 
 /// Stan / Hoffman–Gelman (2014) Nesterov dual-averaging step-size controller.
 #[derive(Debug, Clone)]
-struct DualAveraging {
+pub(crate) struct DualAveraging {
     target_accept: f64,
     mu: f64,
     gamma: f64,
@@ -1279,7 +1279,7 @@ struct DualAveraging {
 }
 
 impl DualAveraging {
-    fn new(init_eps: f64, target_accept: f64) -> Self {
+    pub(crate) fn new(init_eps: f64, target_accept: f64) -> Self {
         let eps = init_eps.clamp(1e-10, 1e2);
         Self {
             target_accept,
@@ -1293,7 +1293,7 @@ impl DualAveraging {
         }
     }
 
-    fn reset(&mut self, init_eps: f64) {
+    pub(crate) fn reset(&mut self, init_eps: f64) {
         let eps = init_eps.clamp(1e-10, 1e2);
         self.mu = (10.0 * eps).ln();
         self.step_count = 0;
@@ -1301,7 +1301,7 @@ impl DualAveraging {
         self.log_eps_bar = 0.0;
     }
 
-    fn update(&mut self, accept_stat: f64) -> f64 {
+    pub(crate) fn update(&mut self, accept_stat: f64) -> f64 {
         let alpha = if accept_stat.is_finite() {
             accept_stat.clamp(0.0, 1.0)
         } else {
@@ -1318,7 +1318,7 @@ impl DualAveraging {
         log_eps.exp()
     }
 
-    fn final_step_size(&self) -> f64 {
+    pub(crate) fn final_step_size(&self) -> f64 {
         if self.step_count == 0 {
             (self.mu - 10.0_f64.ln()).exp()
         } else {
@@ -1329,7 +1329,7 @@ impl DualAveraging {
 
 /// Online Welford mean + variance / covariance accumulator for Stan metric adaptation.
 #[derive(Debug, Clone)]
-struct WelfordCov {
+pub(crate) struct WelfordCov {
     dim: usize,
     dense: bool,
     count: usize,
@@ -1340,7 +1340,7 @@ struct WelfordCov {
 }
 
 impl WelfordCov {
-    fn new(dim: usize, dense: bool) -> Self {
+    pub(crate) fn new(dim: usize, dense: bool) -> Self {
         Self {
             dim,
             dense,
@@ -1356,14 +1356,14 @@ impl WelfordCov {
         }
     }
 
-    fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         self.count = 0;
         self.mean.fill(0.0);
         self.m2_diag.fill(0.0);
         self.m2_mat.fill(0.0);
     }
 
-    fn add_sample(&mut self, x: &[f64]) {
+    pub(crate) fn add_sample(&mut self, x: &[f64]) {
         self.count += 1;
         let n = self.count as f64;
         for i in 0..self.dim {
@@ -1387,7 +1387,7 @@ impl WelfordCov {
     }
 
     /// Scale-invariant trace-relative regularized diagonal variance.
-    fn regularized_var(&self) -> Option<Vec<f64>> {
+    pub(crate) fn regularized_var(&self) -> Option<Vec<f64>> {
         if self.count < 2 {
             return None;
         }
@@ -1413,7 +1413,7 @@ impl WelfordCov {
 
     /// Scale-invariant trace-relative shrinkage regularized dense covariance:
     /// `(1 - shrink) * sample_cov + shrink * diag(var_j.max(1e-12 * trace_avg))`.
-    fn regularized_cov(&self) -> Option<Mat<f64>> {
+    pub(crate) fn regularized_cov(&self) -> Option<Mat<f64>> {
         if self.count < 2 || !self.dense {
             return None;
         }
@@ -1710,7 +1710,7 @@ fn compute_fisher_low_rank_from_slices(
 /// Rolling ring buffer storing up to `m_max` `(q, grad)` pairs per warmup window
 /// for `FisherDiag` and `LowRank { max_rank }` adaptation (`O(d * m_max)` RAM).
 #[derive(Debug, Clone)]
-struct FisherWindowBuffer {
+pub(crate) struct FisherWindowBuffer {
     dim: usize,
     max_samples: usize,
     count: usize,
@@ -1720,7 +1720,7 @@ struct FisherWindowBuffer {
 }
 
 impl FisherWindowBuffer {
-    fn new(dim: usize, max_samples: usize) -> Self {
+    pub(crate) fn new(dim: usize, max_samples: usize) -> Self {
         let cap = max_samples.max(2);
         Self {
             dim,
@@ -1732,12 +1732,12 @@ impl FisherWindowBuffer {
         }
     }
 
-    fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         self.count = 0;
         self.cursor = 0;
     }
 
-    fn push(&mut self, z: &[f64], g: &[f64]) {
+    pub(crate) fn push(&mut self, z: &[f64], g: &[f64]) {
         if !z.iter().all(|v| v.is_finite()) || !g.iter().all(|v| v.is_finite()) {
             return;
         }
@@ -1750,7 +1750,7 @@ impl FisherWindowBuffer {
         }
     }
 
-    fn fit_fisher_diag(&self, prev_d: &[f64]) -> SoResult<Option<Vec<f64>>> {
+    pub(crate) fn fit_fisher_diag(&self, prev_d: &[f64]) -> SoResult<Option<Vec<f64>>> {
         if self.count < 2 {
             return Ok(None);
         }
@@ -1764,7 +1764,11 @@ impl FisherWindowBuffer {
         Ok(Some(d))
     }
 
-    fn fit_low_rank(&self, prev_d: &[f64], max_rank: usize) -> SoResult<Option<EuclideanMetric>> {
+    pub(crate) fn fit_low_rank(
+        &self,
+        prev_d: &[f64],
+        max_rank: usize,
+    ) -> SoResult<Option<EuclideanMetric>> {
         if self.count < 2 {
             return Ok(None);
         }
@@ -1782,7 +1786,7 @@ impl FisherWindowBuffer {
 
 /// Compute $\operatorname{median}_j \sqrt{d_{j,\text{old}} / d_{j,\text{new}}}$ for smooth
 /// window-boundary step-size coupling.
-fn median_diag_scale_ratio(d_old: &[f64], d_new: &[f64]) -> f64 {
+pub(crate) fn median_diag_scale_ratio(d_old: &[f64], d_new: &[f64]) -> f64 {
     let mut ratios: Vec<f64> = d_old
         .iter()
         .zip(d_new.iter())
@@ -1815,7 +1819,7 @@ fn median_diag_scale_ratio(d_old: &[f64], d_new: &[f64]) -> f64 {
 /// - `FisherDiag` / `LowRank`: shortened Fisher schedule (`init_buf = 20`, `base_win = 20`,
 ///   `term_buf = 50` for `n_warmup >= 100`; proportional `10% / 80% / 10%` fallback for
 ///   `20 <= n_warmup < 100`).
-fn stan_slow_windows(n_warmup: usize, kind: MassMatrixKind) -> Vec<(usize, usize)> {
+pub(crate) fn stan_slow_windows(n_warmup: usize, kind: MassMatrixKind) -> Vec<(usize, usize)> {
     if kind == MassMatrixKind::Unit || n_warmup < 20 {
         return Vec::new();
     }
@@ -1861,7 +1865,7 @@ fn stan_slow_windows(n_warmup: usize, kind: MassMatrixKind) -> Vec<(usize, usize
     windows
 }
 
-fn metric_max_rank(kind: MassMatrixKind, dim: usize) -> usize {
+pub(crate) fn metric_max_rank(kind: MassMatrixKind, dim: usize) -> usize {
     match kind {
         MassMatrixKind::LowRank { max_rank } => max_rank.min(dim),
         MassMatrixKind::Unit
@@ -1982,7 +1986,7 @@ fn leapfrog_step(
     clippy::too_many_arguments,
     reason = "reusable scratch for initial and window-boundary step-size search"
 )]
-fn find_reasonable_epsilon_from(
+pub(crate) fn find_reasonable_epsilon_from(
     eval: &mut dyn LogDensityEval,
     metric: &EuclideanMetric,
     q0: &[f64],
@@ -2071,7 +2075,7 @@ fn find_reasonable_epsilon_from(
     Ok(eps.clamp(1e-7, 10.0))
 }
 
-fn find_reasonable_epsilon(
+pub(crate) fn find_reasonable_epsilon(
     eval: &mut dyn LogDensityEval,
     metric: &EuclideanMetric,
     q0: &[f64],
@@ -2084,7 +2088,7 @@ fn find_reasonable_epsilon(
 }
 
 /// Choose a valid finite starting point for a chain, shrinking jitter if needed.
-fn initialize_chain_point(
+pub(crate) fn initialize_chain_point(
     eval: &mut dyn LogDensityEval,
     dim: usize,
     init: Option<&[f64]>,
@@ -2174,7 +2178,7 @@ impl SubtreeNode {
 }
 
 /// Pre-allocated per-chain scratch buffers for zero-allocation NUTS trajectories.
-struct NutsWorkspace {
+pub(crate) struct NutsWorkspace {
     // Active trajectory endpoints (forward-time ordered: minus = left, plus = right)
     q_minus: Vec<f64>,
     p_minus: Vec<f64>,
@@ -2200,11 +2204,11 @@ struct NutsWorkspace {
     v_b: Vec<f64>,
     rho_tmp: Vec<f64>,
     // Low-rank metric projection scratch (length = max_rank)
-    tmp_k: Vec<f64>,
+    pub(crate) tmp_k: Vec<f64>,
 }
 
 impl NutsWorkspace {
-    fn new(dim: usize, max_treedepth: usize, max_rank: usize) -> Self {
+    pub(crate) fn new(dim: usize, max_treedepth: usize, max_rank: usize) -> Self {
         Self {
             q_minus: vec![0.0_f64; dim],
             p_minus: vec![0.0_f64; dim],
@@ -2304,13 +2308,13 @@ fn check_merged_uturn(
     check_uturn_pair(metric, left_last, right_last, rho_tmp, v_a, v_b, tmp_k)
 }
 
-struct NutsTransitionStats {
-    lp: f64,
-    energy: f64,
-    diverging: bool,
-    tree_depth: usize,
-    accept_stat: f64,
-    n_leapfrog: usize,
+pub(crate) struct NutsTransitionStats {
+    pub(crate) lp: f64,
+    pub(crate) energy: f64,
+    pub(crate) diverging: bool,
+    pub(crate) tree_depth: usize,
+    pub(crate) accept_stat: f64,
+    pub(crate) n_leapfrog: usize,
 }
 
 /// Perform one dynamic multinomial NUTS transition updating `(q, lp, grad)` in place.
@@ -2318,7 +2322,7 @@ struct NutsTransitionStats {
     clippy::too_many_arguments,
     reason = "Zero-allocation NUTS transition kernel"
 )]
-fn nuts_transition(
+pub(crate) fn nuts_transition(
     eval: &mut dyn LogDensityEval,
     metric: &EuclideanMetric,
     q: &mut [f64],

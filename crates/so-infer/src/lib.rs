@@ -43,6 +43,7 @@ pub mod post;
 mod posterior;
 mod reduce;
 mod resample;
+pub mod rubin;
 mod sample;
 mod stage;
 mod support;
@@ -102,6 +103,10 @@ pub use resample::{
     BlockBootstrapPlan, BootstrapCiMethod, BootstrapEstimate, BootstrapJointEstimate,
     BootstrapStatus, ResamplingPlan, ResamplingScheme, TimeBlockKind, bca_ci_endpoints,
     collect_bootstrap_outcomes, draw_time_block_replicate_indices, fill_time_block_indices,
+};
+pub use rubin::{
+    RubinConfig, RubinConfigBuilder, RubinMultivarResult, RubinPool, RubinScalarResult,
+    RubinWaldResult,
 };
 pub use sample::{Rows, RowsClusterCodes, Sample};
 pub use stage::{

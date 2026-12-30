@@ -17,12 +17,17 @@ use pyo3::types::{PyDict, PyIterator, PyList};
 use so_core::{ColumnView, MissingPolicy, ModelColumn, SoError, Table};
 use so_linalg::{Mat, mat_vec_mul, validate_finite_mat};
 use so_survival::{
-    AalenJohansen, AalenJohansenFit, AftConfig, AftFamily, AftFit, AftModel, ConcordanceResult,
-    CoxConfig, CoxPhFit, CoxPhModel, CoxTimeVarying, CoxTimeVaryingFit, CoxZphResult,
-    FineGrayConfig, FineGrayFit, FineGrayModel, FlemingHarrington, FlemingHarringtonFit,
-    KaplanMeier, KaplanMeierFit, KmCiMethod, LogRankTestResult, LogRankWeight, NelsonAalen,
-    NelsonAalenFit, RmstResult, RoystonParmarConfig, RoystonParmarFit, RoystonParmarModel,
-    RoystonParmarScale, StratumBaseline, TieMethod, ZphTransform,
+    AalenAdditiveModel, AalenConfig, AalenFit, AalenJohansen, AalenJohansenFit, AalenWeightKind,
+    AftConfig, AftFamily, AftFit, AftModel, ConcordanceResult, CoxConfig, CoxPhFit, CoxPhModel,
+    CoxTimeVarying, CoxTimeVaryingFit, CoxZphResult, CoxnetConfig, CoxnetModel, CureLatency,
+    CvCoxnetConfig, CvCoxnetResult, FineGrayConfig, FineGrayFit, FineGrayModel, FlemingHarrington,
+    FlemingHarringtonFit, FrailtyDist, KaplanMeier, KaplanMeierFit, KmCiMethod, LogRankTestResult,
+    LogRankWeight, MixtureCureConfig, MixtureCureFit, MixtureCureModel, NelsonAalen,
+    NelsonAalenFit, RandomSurvivalForest, RmstResult, RoystonParmarConfig, RoystonParmarFit,
+    RoystonParmarModel, RoystonParmarScale, RsfConfig, RsfSampleMode, RsfSplitRule, RsfSplitSearch,
+    SharedFrailtyConfig, SharedFrailtyCox, SharedFrailtyFit, StratumBaseline, SurvCalibMethod,
+    SurvivalCalibrationResult, TieMethod, TurnbullConfig, TurnbullFit, TurnbullNpmle, ZphTransform,
+    cv_coxnet as core_cv_coxnet, survival_calibration as core_survival_calibration,
 };
 
 use crate::arrow_bridge::extract_table;
@@ -32,9 +37,11 @@ use crate::numpy_bridge::{
 };
 use crate::result_common::{
     ParsedVcovOverride, PyReadonlyMapping, PyRichFit, PySummaryTable, compute_confint_matrix,
-    extract_f64_no_bool_py, extract_opt_usize_no_bool, extract_usize_no_bool_py, mapping_contains,
-    mapping_get, mapping_getitem, mapping_items, mapping_iter, mapping_keys, mapping_len,
-    mapping_values, parse_opt_missing_policy, predictor_only_encoding, weight_kind_label,
+    extract_f64_no_bool_py, extract_opt_f64_no_bool_py, extract_opt_usize_no_bool,
+    extract_opt_usize_no_bool_py, extract_u64_no_bool_py, extract_usize_no_bool_py,
+    mapping_contains, mapping_get, mapping_getitem, mapping_items, mapping_iter, mapping_keys,
+    mapping_len, mapping_values, parse_opt_missing_policy, predictor_only_encoding,
+    weight_kind_label,
 };
 use crate::{
     conf_int_to_dict, conf_ints_to_pylist, hypothesis_test_to_dict, parse_typed_weights,
@@ -3305,6 +3312,2374 @@ fn time_dependent_auc(
 }
 
 // ============================================================================
+// Wave C4 (Slice 3C): RSF, Coxnet, Mixture Cure, Shared Frailty, Aalen,
+// Turnbull NPMLE, and Survival Calibration
+// ============================================================================
+
+fn parse_rsf_split_rule(name: &str) -> PyResult<RsfSplitRule> {
+    match name.to_ascii_lowercase().as_str() {
+        "logrank" | "log_rank" | "log-rank" => Ok(RsfSplitRule::LogRank),
+        "logrank_score" | "log_rank_score" | "log-rank-score" | "score" => {
+            Ok(RsfSplitRule::LogRankScore)
+        }
+        other => Err(PyValueError::new_err(format!(
+            "invalid RSF split_rule `{other}` (expected 'logrank' or 'logrank_score')"
+        ))),
+    }
+}
+
+fn rsf_split_rule_label(rule: RsfSplitRule) -> &'static str {
+    match rule {
+        RsfSplitRule::LogRank => "logrank",
+        RsfSplitRule::LogRankScore => "logrank_score",
+    }
+}
+
+fn parse_rsf_sample_mode(name: &str, subsample_fraction: f64) -> PyResult<RsfSampleMode> {
+    match name.to_ascii_lowercase().as_str() {
+        "bootstrap" | "swr" => Ok(RsfSampleMode::Bootstrap),
+        "subsample" | "swor" => Ok(RsfSampleMode::Subsample {
+            fraction: subsample_fraction,
+        }),
+        other => Err(PyValueError::new_err(format!(
+            "invalid RSF sample_mode `{other}` (expected 'bootstrap' or 'subsample')"
+        ))),
+    }
+}
+
+fn rsf_sample_mode_label(mode: RsfSampleMode) -> &'static str {
+    match mode {
+        RsfSampleMode::Bootstrap => "bootstrap",
+        RsfSampleMode::Subsample { .. } => "subsample",
+    }
+}
+
+fn parse_rsf_split_search(name: &str, n_split: usize) -> PyResult<RsfSplitSearch> {
+    match name.to_ascii_lowercase().as_str() {
+        "exact" => Ok(RsfSplitSearch::Exact),
+        "random" => Ok(RsfSplitSearch::Random { n_split }),
+        "quantile" => Ok(RsfSplitSearch::Quantile { n_split }),
+        other => Err(PyValueError::new_err(format!(
+            "invalid RSF split_search `{other}` (expected 'exact', 'random', or 'quantile')"
+        ))),
+    }
+}
+
+fn rsf_split_search_label(search: RsfSplitSearch) -> &'static str {
+    match search {
+        RsfSplitSearch::Exact => "exact",
+        RsfSplitSearch::Random { .. } => "random",
+        RsfSplitSearch::Quantile { .. } => "quantile",
+    }
+}
+
+fn parse_cure_latency(name: &str) -> PyResult<CureLatency> {
+    match name.to_ascii_lowercase().as_str() {
+        "weibull" => Ok(CureLatency::Weibull),
+        "cox" | "ph" => Ok(CureLatency::Cox),
+        other => Err(PyValueError::new_err(format!(
+            "invalid mixture cure latency `{other}` (expected 'weibull' or 'cox')"
+        ))),
+    }
+}
+
+fn cure_latency_label(latency: CureLatency) -> &'static str {
+    match latency {
+        CureLatency::Weibull => "weibull",
+        CureLatency::Cox => "cox",
+    }
+}
+
+fn parse_frailty_dist(name: &str) -> PyResult<FrailtyDist> {
+    match name.to_ascii_lowercase().as_str() {
+        "gamma" => Ok(FrailtyDist::Gamma),
+        "log_normal" | "lognormal" | "log-normal" | "gaussian" => Ok(FrailtyDist::LogNormal),
+        other => Err(PyValueError::new_err(format!(
+            "invalid frailty dist `{other}` (expected 'gamma' or 'log_normal')"
+        ))),
+    }
+}
+
+fn frailty_dist_label(dist: FrailtyDist) -> &'static str {
+    match dist {
+        FrailtyDist::Gamma => "gamma",
+        FrailtyDist::LogNormal => "log_normal",
+    }
+}
+
+fn parse_aalen_weight_kind(name: &str) -> PyResult<AalenWeightKind> {
+    match name.to_ascii_lowercase().as_str() {
+        "variance_inverse" | "variance-inverse" | "var_inv" | "aalen" => {
+            Ok(AalenWeightKind::VarianceInverse)
+        }
+        "uniform" | "unit" => Ok(AalenWeightKind::Uniform),
+        other => Err(PyValueError::new_err(format!(
+            "invalid Aalen weight_kind `{other}` (expected 'variance_inverse' or 'uniform')"
+        ))),
+    }
+}
+
+fn parse_surv_calib_method(name: &str) -> PyResult<SurvCalibMethod> {
+    match name.to_ascii_lowercase().as_str() {
+        "natural_spline" | "natural-spline" | "spline" => Ok(SurvCalibMethod::NaturalSpline),
+        "ipcw_loess" | "ipcw-loess" | "loess" => Ok(SurvCalibMethod::IpcwLoess),
+        other => Err(PyValueError::new_err(format!(
+            "invalid survival calibration method `{other}` (expected 'natural_spline' or 'ipcw_loess')"
+        ))),
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 1. Random Survival Forest (`RsfResult` + `fit_rsf`)
+// ----------------------------------------------------------------------------
+
+const RSF_MAPPING_KEYS: &[&str] = &[
+    "n_obs",
+    "n_features",
+    "n_trees",
+    "event_times",
+    "oob_mortality",
+    "oob_c_index",
+    "oob_error",
+    "vimp",
+    "split_rule",
+    "split_search",
+    "sample_mode",
+    "min_node_size",
+    "max_depth",
+    "mtry",
+    "seed",
+];
+
+/// Frozen Random Survival Forest result handle returned by `fit_rsf`.
+#[pyclass(frozen, mapping, name = "RsfResult", module = "statoxide.survival")]
+struct PyRsfResult {
+    fit: RandomSurvivalForest,
+}
+
+impl PyReadonlyMapping for PyRsfResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(RSF_MAPPING_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("n_obs", self.fit.n_obs)?;
+        out.set_item("n_features", self.fit.n_features)?;
+        out.set_item("n_trees", self.fit.n_trees)?;
+        out.set_item(
+            "event_times",
+            PyArray1::from_slice(py, &self.fit.event_times),
+        )?;
+        out.set_item(
+            "oob_mortality",
+            PyArray1::from_slice(py, &self.fit.oob_mortality),
+        )?;
+        out.set_item("oob_c_index", self.fit.oob_c_index)?;
+        out.set_item("oob_error", self.fit.oob_error)?;
+        match &self.fit.vimp {
+            Some(v) => out.set_item("vimp", PyArray1::from_slice(py, v))?,
+            None => out.set_item("vimp", py.None())?,
+        }
+        out.set_item(
+            "split_rule",
+            rsf_split_rule_label(self.fit.config.split_rule),
+        )?;
+        out.set_item(
+            "split_search",
+            rsf_split_search_label(self.fit.config.split_search),
+        )?;
+        out.set_item(
+            "sample_mode",
+            rsf_sample_mode_label(self.fit.config.sample_mode),
+        )?;
+        out.set_item("min_node_size", self.fit.config.min_node_size)?;
+        out.set_item("max_depth", self.fit.config.max_depth)?;
+        out.set_item("mtry", self.fit.config.mtry)?;
+        out.set_item("seed", self.fit.config.seed)?;
+        Ok(out)
+    }
+}
+
+#[pymethods]
+impl PyRsfResult {
+    #[getter]
+    fn n_obs(&self) -> usize {
+        self.fit.n_obs
+    }
+    #[getter]
+    fn n_features(&self) -> usize {
+        self.fit.n_features
+    }
+    #[getter]
+    fn n_trees(&self) -> usize {
+        self.fit.n_trees
+    }
+    #[getter]
+    fn event_times<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.event_times)
+    }
+    #[getter]
+    fn oob_mortality<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.oob_mortality)
+    }
+    #[getter]
+    fn oob_c_index(&self) -> Option<f64> {
+        self.fit.oob_c_index
+    }
+    #[getter]
+    fn oob_error(&self) -> Option<f64> {
+        self.fit.oob_error
+    }
+    #[getter]
+    fn vimp<'py>(&self, py: Python<'py>) -> Bound<'py, PyAny> {
+        match &self.fit.vimp {
+            Some(v) => PyArray1::from_slice(py, v).into_any(),
+            None => py.None().into_bound(py),
+        }
+    }
+    #[getter]
+    fn split_rule(&self) -> &'static str {
+        rsf_split_rule_label(self.fit.config.split_rule)
+    }
+    #[getter]
+    fn split_search(&self) -> &'static str {
+        rsf_split_search_label(self.fit.config.split_search)
+    }
+    #[getter]
+    fn sample_mode(&self) -> &'static str {
+        rsf_sample_mode_label(self.fit.config.sample_mode)
+    }
+    #[getter]
+    fn min_node_size(&self) -> usize {
+        self.fit.config.min_node_size
+    }
+    #[getter]
+    fn max_depth(&self) -> Option<usize> {
+        self.fit.config.max_depth
+    }
+    #[getter]
+    fn mtry(&self) -> Option<usize> {
+        self.fit.config.mtry
+    }
+    #[getter]
+    fn seed(&self) -> u64 {
+        self.fit.config.seed
+    }
+
+    #[pyo3(signature = (x, times = None))]
+    fn predict_chf<'py>(
+        &self,
+        py: Python<'py>,
+        x: &Bound<'py, PyAny>,
+        times: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let xm = extract_design_2d(x)?;
+        let xref = xm.as_mat_ref()?;
+        let th = match times {
+            Some(t_obj) if !t_obj.is_none() => Some(Array1F64::extract(t_obj)?),
+            _ => None,
+        };
+        let ts = match &th {
+            Some(h) => Some(h.as_slice()?),
+            None => None,
+        };
+        let m = py
+            .detach(|| self.fit.predict_chf(xref, ts))
+            .map_err(so_err_to_py)?;
+        mat_to_pyarray2(py, m.as_ref())
+    }
+
+    #[pyo3(signature = (x, times = None))]
+    fn predict_survival<'py>(
+        &self,
+        py: Python<'py>,
+        x: &Bound<'py, PyAny>,
+        times: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let xm = extract_design_2d(x)?;
+        let xref = xm.as_mat_ref()?;
+        let th = match times {
+            Some(t_obj) if !t_obj.is_none() => Some(Array1F64::extract(t_obj)?),
+            _ => None,
+        };
+        let ts = match &th {
+            Some(h) => Some(h.as_slice()?),
+            None => None,
+        };
+        let m = py
+            .detach(|| self.fit.predict_survival(xref, ts))
+            .map_err(so_err_to_py)?;
+        mat_to_pyarray2(py, m.as_ref())
+    }
+
+    #[pyo3(signature = (x))]
+    fn predict_risk<'py>(
+        &self,
+        py: Python<'py>,
+        x: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let xm = extract_design_2d(x)?;
+        let xref = xm.as_mat_ref()?;
+        let risks = py
+            .detach(|| self.fit.predict_risk(xref))
+            .map_err(so_err_to_py)?;
+        Ok(vec_f64_to_pyarray1(py, risks))
+    }
+
+    #[pyo3(signature = (time, event, x))]
+    fn permutation_vimp<'py>(
+        &self,
+        py: Python<'py>,
+        time: &Bound<'py, PyAny>,
+        event: &Bound<'py, PyAny>,
+        x: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let th = Array1F64::extract(time)?;
+        let ts = th.as_slice()?;
+        let ev = extract_bool_vec(event)?;
+        let xm = extract_design_2d(x)?;
+        let xref = xm.as_mat_ref()?;
+        let vimp = py
+            .detach(|| self.fit.permutation_vimp(xref, ts, &ev))
+            .map_err(so_err_to_py)?;
+        Ok(vec_f64_to_pyarray1(py, vimp))
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "RsfResult(n_obs={}, n_features={}, n_trees={}, split_rule='{}', oob_c_index={:?})",
+            self.fit.n_obs,
+            self.fit.n_features,
+            self.fit.n_trees,
+            rsf_split_rule_label(self.fit.config.split_rule),
+            self.fit.oob_c_index,
+        )
+    }
+}
+
+/// Fit a Random Survival Forest ensemble (Ishwaran et al. 2008).
+#[pyfunction]
+#[pyo3(signature = (
+    time,
+    event,
+    x,
+    n_trees = 100,
+    max_depth = None,
+    min_node_size = 15,
+    min_events = 2,
+    min_child_events = 1,
+    mtry = None,
+    split_rule = "logrank",
+    split_search = "quantile",
+    n_split = 32,
+    sample_mode = "subsample",
+    subsample_fraction = 0.632,
+    seed = 42,
+    compute_vimp = false,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full RsfConfig hyperparameters for RandomSurvivalForest::fit"
+)]
+fn fit_rsf(
+    py: Python<'_>,
+    time: &Bound<'_, PyAny>,
+    event: &Bound<'_, PyAny>,
+    x: &Bound<'_, PyAny>,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] n_trees: usize,
+    #[pyo3(from_py_with = extract_opt_usize_no_bool_py)] max_depth: Option<usize>,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] min_node_size: usize,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] min_events: usize,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] min_child_events: usize,
+    #[pyo3(from_py_with = extract_opt_usize_no_bool_py)] mtry: Option<usize>,
+    split_rule: &str,
+    split_search: &str,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] n_split: usize,
+    sample_mode: &str,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] subsample_fraction: f64,
+    #[pyo3(from_py_with = extract_u64_no_bool_py)] seed: u64,
+    compute_vimp: bool,
+) -> PyResult<PyRsfResult> {
+    let th = Array1F64::extract(time)?;
+    let ts = th.as_slice()?;
+    let ev = extract_bool_vec(event)?;
+    let xm = extract_design_2d(x)?;
+    let xref = xm.as_mat_ref()?;
+
+    let cfg = RsfConfig {
+        n_trees,
+        max_depth,
+        min_node_size,
+        min_events,
+        min_child_events,
+        mtry,
+        split_rule: parse_rsf_split_rule(split_rule)?,
+        split_search: parse_rsf_split_search(split_search, n_split)?,
+        sample_mode: parse_rsf_sample_mode(sample_mode, subsample_fraction)?,
+        seed,
+        compute_vimp,
+    };
+
+    let fit = py
+        .detach(|| RandomSurvivalForest::fit(xref, ts, &ev, &cfg))
+        .map_err(so_err_to_py)?;
+    Ok(PyRsfResult { fit })
+}
+
+// ----------------------------------------------------------------------------
+// 2. Elastic-Net Cox Path & Cross-Validation (`CoxnetResult`, `CvCoxnetResult`)
+// ----------------------------------------------------------------------------
+
+const COXNET_MAPPING_KEYS: &[&str] = &[
+    "lambdas",
+    "coefficients",
+    "n_nonzero",
+    "log_partial_likelihoods",
+    "deviance_ratios",
+    "null_log_partial_likelihood",
+    "saturated_log_partial_likelihood",
+    "kkt_violations",
+    "converged",
+    "col_means",
+    "col_scales",
+    "event_times",
+    "baseline_chf",
+    "n_obs",
+    "n_features",
+    "l1_ratio",
+    "ties",
+];
+
+/// Frozen Elastic-Net Cox regularization path result handle returned by `fit_coxnet`.
+#[pyclass(frozen, mapping, name = "CoxnetResult", module = "statoxide.survival")]
+struct PyCoxnetResult {
+    fit: CoxnetModel,
+}
+
+impl PyReadonlyMapping for PyCoxnetResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(COXNET_MAPPING_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("lambdas", PyArray1::from_slice(py, &self.fit.lambdas))?;
+        out.set_item(
+            "coefficients",
+            mat_to_pyarray2(py, self.fit.coefficients.as_ref())?,
+        )?;
+        out.set_item(
+            "n_nonzero",
+            vec_usize_to_pyarray1(py, self.fit.n_nonzero.clone())?,
+        )?;
+        out.set_item(
+            "log_partial_likelihoods",
+            PyArray1::from_slice(py, &self.fit.log_partial_likelihoods),
+        )?;
+        out.set_item(
+            "deviance_ratios",
+            PyArray1::from_slice(py, &self.fit.deviance_ratios),
+        )?;
+        out.set_item(
+            "null_log_partial_likelihood",
+            self.fit.null_log_partial_likelihood,
+        )?;
+        out.set_item(
+            "saturated_log_partial_likelihood",
+            self.fit.saturated_log_partial_likelihood,
+        )?;
+        out.set_item(
+            "kkt_violations",
+            PyArray1::from_slice(py, &self.fit.kkt_violations),
+        )?;
+        out.set_item("converged", self.fit.converged.clone())?;
+        out.set_item("col_means", PyArray1::from_slice(py, &self.fit.col_means))?;
+        out.set_item("col_scales", PyArray1::from_slice(py, &self.fit.col_scales))?;
+        out.set_item(
+            "event_times",
+            PyArray1::from_slice(py, &self.fit.event_times),
+        )?;
+        out.set_item(
+            "baseline_chf",
+            mat_to_pyarray2(py, self.fit.baseline_chf.as_ref())?,
+        )?;
+        out.set_item("n_obs", self.fit.n_obs)?;
+        out.set_item("n_features", self.fit.n_features)?;
+        out.set_item("l1_ratio", self.fit.l1_ratio)?;
+        out.set_item("ties", tie_method_label(self.fit.tie_method))?;
+        Ok(out)
+    }
+}
+
+#[pymethods]
+impl PyCoxnetResult {
+    #[getter]
+    fn lambdas<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.lambdas)
+    }
+    #[getter]
+    fn coefficients<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.fit.coefficients.as_ref())
+    }
+    #[getter]
+    fn n_nonzero<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<i64>>> {
+        vec_usize_to_pyarray1(py, self.fit.n_nonzero.clone())
+    }
+    #[getter]
+    fn log_partial_likelihoods<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.log_partial_likelihoods)
+    }
+    #[getter]
+    fn deviance_ratios<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.deviance_ratios)
+    }
+    #[getter]
+    fn null_log_partial_likelihood(&self) -> f64 {
+        self.fit.null_log_partial_likelihood
+    }
+    #[getter]
+    fn saturated_log_partial_likelihood(&self) -> f64 {
+        self.fit.saturated_log_partial_likelihood
+    }
+    #[getter]
+    fn kkt_violations<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.kkt_violations)
+    }
+    #[getter]
+    fn converged(&self) -> Vec<bool> {
+        self.fit.converged.clone()
+    }
+    #[getter]
+    fn col_means<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.col_means)
+    }
+    #[getter]
+    fn col_scales<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.col_scales)
+    }
+    #[getter]
+    fn event_times<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.event_times)
+    }
+    #[getter]
+    fn baseline_chf<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.fit.baseline_chf.as_ref())
+    }
+    #[getter]
+    fn n_obs(&self) -> usize {
+        self.fit.n_obs
+    }
+    #[getter]
+    fn n_features(&self) -> usize {
+        self.fit.n_features
+    }
+    #[getter]
+    fn l1_ratio(&self) -> f64 {
+        self.fit.l1_ratio
+    }
+    #[getter]
+    fn ties(&self) -> &'static str {
+        tie_method_label(self.fit.tie_method)
+    }
+
+    #[pyo3(signature = (idx))]
+    fn coefficients_at<'py>(
+        &self,
+        py: Python<'py>,
+        #[pyo3(from_py_with = extract_usize_no_bool_py)] idx: usize,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let coef = self.fit.coefficients_at(idx).map_err(so_err_to_py)?;
+        Ok(vec_f64_to_pyarray1(py, coef))
+    }
+
+    #[pyo3(signature = (x, idx))]
+    fn predict_risk_at<'py>(
+        &self,
+        py: Python<'py>,
+        x: &Bound<'py, PyAny>,
+        #[pyo3(from_py_with = extract_usize_no_bool_py)] idx: usize,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let xm = extract_design_2d(x)?;
+        let xref = xm.as_mat_ref()?;
+        let risk = py
+            .detach(|| self.fit.predict_risk_at(xref, idx))
+            .map_err(so_err_to_py)?;
+        Ok(vec_f64_to_pyarray1(py, risk))
+    }
+
+    #[pyo3(signature = (x, idx, times = None))]
+    fn predict_survival_at<'py>(
+        &self,
+        py: Python<'py>,
+        x: &Bound<'py, PyAny>,
+        #[pyo3(from_py_with = extract_usize_no_bool_py)] idx: usize,
+        times: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let xm = extract_design_2d(x)?;
+        let xref = xm.as_mat_ref()?;
+        let th = match times {
+            Some(t_obj) if !t_obj.is_none() => Some(Array1F64::extract(t_obj)?),
+            _ => None,
+        };
+        let ts = match &th {
+            Some(h) => Some(h.as_slice()?),
+            None => None,
+        };
+        let m = py
+            .detach(|| self.fit.predict_survival_at(xref, idx, ts))
+            .map_err(so_err_to_py)?;
+        mat_to_pyarray2(py, m.as_ref())
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "CoxnetResult(n_obs={}, n_features={}, n_lambdas={}, l1_ratio={:.3}, ties='{}')",
+            self.fit.n_obs,
+            self.fit.n_features,
+            self.fit.lambdas.len(),
+            self.fit.l1_ratio,
+            tie_method_label(self.fit.tie_method),
+        )
+    }
+}
+
+const CV_COXNET_MAPPING_KEYS: &[&str] = &[
+    "lambdas",
+    "cvm",
+    "cvsd",
+    "best_idx",
+    "one_se_idx",
+    "lambda_min",
+    "lambda_1se",
+    "full_fit",
+];
+
+/// Frozen stratified K-fold Verweij–van Houwelingen CV result handle returned by `cv_coxnet`.
+#[pyclass(
+    frozen,
+    mapping,
+    name = "CvCoxnetResult",
+    module = "statoxide.survival"
+)]
+struct PyCvCoxnetResult {
+    fit: CvCoxnetResult,
+}
+
+impl PyReadonlyMapping for PyCvCoxnetResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(CV_COXNET_MAPPING_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("lambdas", PyArray1::from_slice(py, &self.fit.lambdas))?;
+        out.set_item("cvm", PyArray1::from_slice(py, &self.fit.cvm))?;
+        out.set_item("cvsd", PyArray1::from_slice(py, &self.fit.cvsd))?;
+        out.set_item("best_idx", self.fit.best_idx)?;
+        out.set_item("one_se_idx", self.fit.one_se_idx)?;
+        out.set_item("lambda_min", self.fit.lambda_min)?;
+        out.set_item("lambda_1se", self.fit.lambda_1se)?;
+        out.set_item(
+            "full_fit",
+            Py::new(
+                py,
+                PyCoxnetResult {
+                    fit: self.fit.full_fit.clone(),
+                },
+            )?,
+        )?;
+        Ok(out)
+    }
+}
+
+#[pymethods]
+impl PyCvCoxnetResult {
+    #[getter]
+    fn lambdas<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.lambdas)
+    }
+    #[getter]
+    fn cvm<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.cvm)
+    }
+    #[getter]
+    fn cvsd<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.cvsd)
+    }
+    #[getter]
+    fn best_idx(&self) -> usize {
+        self.fit.best_idx
+    }
+    #[getter]
+    fn one_se_idx(&self) -> usize {
+        self.fit.one_se_idx
+    }
+    #[getter]
+    fn lambda_min(&self) -> f64 {
+        self.fit.lambda_min
+    }
+    #[getter]
+    fn lambda_1se(&self) -> f64 {
+        self.fit.lambda_1se
+    }
+    #[getter]
+    fn full_fit(&self) -> PyCoxnetResult {
+        PyCoxnetResult {
+            fit: self.fit.full_fit.clone(),
+        }
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "CvCoxnetResult(n_lambdas={}, lambda_min={:.6}, lambda_1se={:.6}, best_idx={}, one_se_idx={})",
+            self.fit.lambdas.len(),
+            self.fit.lambda_min,
+            self.fit.lambda_1se,
+            self.fit.best_idx,
+            self.fit.one_se_idx,
+        )
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "shared CoxnetConfig builder for fit_coxnet and cv_coxnet"
+)]
+fn build_coxnet_config(
+    l1_ratio: f64,
+    n_lambdas: usize,
+    lambda_min_ratio: Option<f64>,
+    lambdas: Option<&Bound<'_, PyAny>>,
+    penalty_factor: Option<&Bound<'_, PyAny>>,
+    ties: &str,
+    weights: Option<&Bound<'_, PyAny>>,
+    weight_type: Option<&str>,
+    standardize: bool,
+    max_iter: usize,
+    tol: f64,
+) -> PyResult<CoxnetConfig> {
+    let lambdas_vec = match lambdas {
+        Some(obj) if !obj.is_none() => Some(Array1F64::extract(obj)?.as_slice()?.to_vec()),
+        _ => None,
+    };
+    let pf_vec = match penalty_factor {
+        Some(obj) if !obj.is_none() => Some(Array1F64::extract(obj)?.as_slice()?.to_vec()),
+        _ => None,
+    };
+    let typed_weights = extract_opt_typed_weights(weights, weight_type, None)?;
+    Ok(CoxnetConfig {
+        l1_ratio,
+        n_lambdas,
+        lambda_min_ratio,
+        lambdas: lambdas_vec,
+        penalty_factor: pf_vec,
+        tie_method: parse_tie_method(ties)?,
+        weights: typed_weights,
+        standardize,
+        max_iter,
+        tol,
+    })
+}
+
+/// Fit a warm-started elastic-net Cox proportional hazards regularization path.
+#[pyfunction]
+#[pyo3(signature = (
+    time,
+    event,
+    x,
+    l1_ratio = 1.0,
+    n_lambdas = 100,
+    lambda_min_ratio = None,
+    lambdas = None,
+    penalty_factor = None,
+    ties = "breslow",
+    weights = None,
+    weight_type = None,
+    standardize = true,
+    max_iter = 200,
+    tol = 1e-7,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full glmnet CoxnetConfig regularization path options"
+)]
+fn fit_coxnet(
+    py: Python<'_>,
+    time: &Bound<'_, PyAny>,
+    event: &Bound<'_, PyAny>,
+    x: &Bound<'_, PyAny>,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] l1_ratio: f64,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] n_lambdas: usize,
+    #[pyo3(from_py_with = extract_opt_f64_no_bool_py)] lambda_min_ratio: Option<f64>,
+    lambdas: Option<&Bound<'_, PyAny>>,
+    penalty_factor: Option<&Bound<'_, PyAny>>,
+    ties: &str,
+    weights: Option<&Bound<'_, PyAny>>,
+    weight_type: Option<&str>,
+    standardize: bool,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] max_iter: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] tol: f64,
+) -> PyResult<PyCoxnetResult> {
+    let th = Array1F64::extract(time)?;
+    let ts = th.as_slice()?;
+    let ev = extract_bool_vec(event)?;
+    let xm = extract_design_2d(x)?;
+    let xref = xm.as_mat_ref()?;
+    let cfg = build_coxnet_config(
+        l1_ratio,
+        n_lambdas,
+        lambda_min_ratio,
+        lambdas,
+        penalty_factor,
+        ties,
+        weights,
+        weight_type,
+        standardize,
+        max_iter,
+        tol,
+    )?;
+    let fit = py
+        .detach(|| CoxnetModel::fit(xref, ts, &ev, &cfg))
+        .map_err(so_err_to_py)?;
+    Ok(PyCoxnetResult { fit })
+}
+
+/// Stratified K-fold Verweij–van Houwelingen cross-validation for elastic-net Cox PH.
+#[pyfunction]
+#[pyo3(signature = (
+    time,
+    event,
+    x,
+    n_folds = 5,
+    seed = 42,
+    l1_ratio = 1.0,
+    n_lambdas = 100,
+    lambda_min_ratio = None,
+    lambdas = None,
+    penalty_factor = None,
+    ties = "breslow",
+    weights = None,
+    weight_type = None,
+    standardize = true,
+    max_iter = 200,
+    tol = 1e-7,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full glmnet cv.glmnet(family='cox') configuration"
+)]
+fn cv_coxnet(
+    py: Python<'_>,
+    time: &Bound<'_, PyAny>,
+    event: &Bound<'_, PyAny>,
+    x: &Bound<'_, PyAny>,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] n_folds: usize,
+    #[pyo3(from_py_with = extract_u64_no_bool_py)] seed: u64,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] l1_ratio: f64,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] n_lambdas: usize,
+    #[pyo3(from_py_with = extract_opt_f64_no_bool_py)] lambda_min_ratio: Option<f64>,
+    lambdas: Option<&Bound<'_, PyAny>>,
+    penalty_factor: Option<&Bound<'_, PyAny>>,
+    ties: &str,
+    weights: Option<&Bound<'_, PyAny>>,
+    weight_type: Option<&str>,
+    standardize: bool,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] max_iter: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] tol: f64,
+) -> PyResult<PyCvCoxnetResult> {
+    let th = Array1F64::extract(time)?;
+    let ts = th.as_slice()?;
+    let ev = extract_bool_vec(event)?;
+    let xm = extract_design_2d(x)?;
+    let xref = xm.as_mat_ref()?;
+    let coxnet_cfg = build_coxnet_config(
+        l1_ratio,
+        n_lambdas,
+        lambda_min_ratio,
+        lambdas,
+        penalty_factor,
+        ties,
+        weights,
+        weight_type,
+        standardize,
+        max_iter,
+        tol,
+    )?;
+    let cfg = CvCoxnetConfig {
+        coxnet: coxnet_cfg,
+        n_folds,
+        seed,
+    };
+    let fit = py
+        .detach(|| core_cv_coxnet(xref, ts, &ev, &cfg))
+        .map_err(so_err_to_py)?;
+    Ok(PyCvCoxnetResult { fit })
+}
+
+// ----------------------------------------------------------------------------
+// 3. Mixture Cure Model (`MixtureCureResult` + `fit_mixture_cure`)
+// ----------------------------------------------------------------------------
+
+const MIXTURE_CURE_MAPPING_KEYS: &[&str] = &[
+    "latency",
+    "incidence_coef",
+    "incidence_std_errors",
+    "incidence_p_values",
+    "latency_coef",
+    "latency_std_errors",
+    "latency_p_values",
+    "log_scale",
+    "log_scale_std_error",
+    "scale",
+    "vcov",
+    "uncured_weights",
+    "event_times",
+    "baseline_chf",
+    "max_event_time",
+    "log_likelihood",
+    "aic",
+    "bic",
+    "n_obs",
+    "n_events",
+    "n_incidence_features",
+    "n_latency_features",
+    "converged",
+    "iterations",
+];
+
+/// Frozen Mixture Cure Survival Model result handle returned by `fit_mixture_cure`.
+#[pyclass(
+    frozen,
+    mapping,
+    name = "MixtureCureResult",
+    module = "statoxide.survival"
+)]
+struct PyMixtureCureResult {
+    fit: MixtureCureFit,
+}
+
+impl PyReadonlyMapping for PyMixtureCureResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(MIXTURE_CURE_MAPPING_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("latency", cure_latency_label(self.fit.latency))?;
+        out.set_item(
+            "incidence_coef",
+            PyArray1::from_slice(py, &self.fit.incidence_coef),
+        )?;
+        out.set_item(
+            "incidence_std_errors",
+            PyArray1::from_slice(py, &self.fit.incidence_std_errors),
+        )?;
+        out.set_item(
+            "incidence_p_values",
+            PyArray1::from_slice(py, &self.fit.incidence_p_values),
+        )?;
+        out.set_item(
+            "latency_coef",
+            PyArray1::from_slice(py, &self.fit.latency_coef),
+        )?;
+        out.set_item(
+            "latency_std_errors",
+            PyArray1::from_slice(py, &self.fit.latency_std_errors),
+        )?;
+        out.set_item(
+            "latency_p_values",
+            PyArray1::from_slice(py, &self.fit.latency_p_values),
+        )?;
+        out.set_item("log_scale", self.fit.log_scale)?;
+        out.set_item("log_scale_std_error", self.fit.log_scale_std_error)?;
+        out.set_item("scale", self.fit.scale)?;
+        out.set_item("vcov", mat_to_pyarray2(py, self.fit.vcov.as_ref())?)?;
+        out.set_item(
+            "uncured_weights",
+            PyArray1::from_slice(py, &self.fit.uncured_weights),
+        )?;
+        out.set_item(
+            "event_times",
+            PyArray1::from_slice(py, &self.fit.event_times),
+        )?;
+        out.set_item(
+            "baseline_chf",
+            PyArray1::from_slice(py, &self.fit.baseline_chf),
+        )?;
+        out.set_item("max_event_time", self.fit.max_event_time)?;
+        out.set_item("log_likelihood", self.fit.log_likelihood)?;
+        out.set_item("aic", self.fit.aic)?;
+        out.set_item("bic", self.fit.bic)?;
+        out.set_item("n_obs", self.fit.n_obs)?;
+        out.set_item("n_events", self.fit.n_events)?;
+        out.set_item("n_incidence_features", self.fit.n_incidence_features)?;
+        out.set_item("n_latency_features", self.fit.n_latency_features)?;
+        out.set_item("converged", self.fit.converged)?;
+        out.set_item("iterations", self.fit.iterations)?;
+        Ok(out)
+    }
+}
+
+#[pymethods]
+impl PyMixtureCureResult {
+    #[getter]
+    fn latency(&self) -> &'static str {
+        cure_latency_label(self.fit.latency)
+    }
+    #[getter]
+    fn incidence_coef<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.incidence_coef)
+    }
+    #[getter]
+    fn incidence_std_errors<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.incidence_std_errors)
+    }
+    #[getter]
+    fn incidence_p_values<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.incidence_p_values)
+    }
+    #[getter]
+    fn latency_coef<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.latency_coef)
+    }
+    #[getter]
+    fn latency_std_errors<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.latency_std_errors)
+    }
+    #[getter]
+    fn latency_p_values<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.latency_p_values)
+    }
+    #[getter]
+    fn log_scale(&self) -> Option<f64> {
+        self.fit.log_scale
+    }
+    #[getter]
+    fn log_scale_std_error(&self) -> Option<f64> {
+        self.fit.log_scale_std_error
+    }
+    #[getter]
+    fn scale(&self) -> Option<f64> {
+        self.fit.scale
+    }
+    #[getter]
+    fn vcov<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.fit.vcov.as_ref())
+    }
+    #[getter]
+    fn uncured_weights<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.uncured_weights)
+    }
+    #[getter]
+    fn event_times<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.event_times)
+    }
+    #[getter]
+    fn baseline_chf<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.baseline_chf)
+    }
+    #[getter]
+    fn max_event_time(&self) -> f64 {
+        self.fit.max_event_time
+    }
+    #[getter]
+    fn log_likelihood(&self) -> f64 {
+        self.fit.log_likelihood
+    }
+    #[getter]
+    fn aic(&self) -> f64 {
+        self.fit.aic
+    }
+    #[getter]
+    fn bic(&self) -> f64 {
+        self.fit.bic
+    }
+    #[getter]
+    fn n_obs(&self) -> usize {
+        self.fit.n_obs
+    }
+    #[getter]
+    fn n_events(&self) -> usize {
+        self.fit.n_events
+    }
+    #[getter]
+    fn n_incidence_features(&self) -> usize {
+        self.fit.n_incidence_features
+    }
+    #[getter]
+    fn n_latency_features(&self) -> usize {
+        self.fit.n_latency_features
+    }
+    #[getter]
+    fn converged(&self) -> bool {
+        self.fit.converged
+    }
+    #[getter]
+    fn iterations(&self) -> usize {
+        self.fit.iterations
+    }
+
+    #[pyo3(signature = (z_incidence))]
+    fn predict_incidence<'py>(
+        &self,
+        py: Python<'py>,
+        z_incidence: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let zm = extract_design_2d(z_incidence)?;
+        let zref = zm.as_mat_ref()?;
+        let probs = py
+            .detach(|| self.fit.predict_incidence(zref))
+            .map_err(so_err_to_py)?;
+        Ok(vec_f64_to_pyarray1(py, probs))
+    }
+
+    #[pyo3(signature = (x_latency, times))]
+    fn predict_latency_survival<'py>(
+        &self,
+        py: Python<'py>,
+        x_latency: &Bound<'py, PyAny>,
+        times: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let xm = extract_design_2d(x_latency)?;
+        let xref = xm.as_mat_ref()?;
+        let th = Array1F64::extract(times)?;
+        let ts = th.as_slice()?;
+        let m = py
+            .detach(|| self.fit.predict_latency_survival(xref, ts))
+            .map_err(so_err_to_py)?;
+        mat_to_pyarray2(py, m.as_ref())
+    }
+
+    #[pyo3(signature = (x_latency, z_incidence, times))]
+    fn predict_survival<'py>(
+        &self,
+        py: Python<'py>,
+        x_latency: &Bound<'py, PyAny>,
+        z_incidence: &Bound<'py, PyAny>,
+        times: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let xm = extract_design_2d(x_latency)?;
+        let xref = xm.as_mat_ref()?;
+        let zm = extract_design_2d(z_incidence)?;
+        let zref = zm.as_mat_ref()?;
+        let th = Array1F64::extract(times)?;
+        let ts = th.as_slice()?;
+        let m = py
+            .detach(|| self.fit.predict_survival(xref, zref, ts))
+            .map_err(so_err_to_py)?;
+        mat_to_pyarray2(py, m.as_ref())
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "MixtureCureResult(latency='{}', n_obs={}, n_events={}, log_likelihood={:.4}, converged={})",
+            cure_latency_label(self.fit.latency),
+            self.fit.n_obs,
+            self.fit.n_events,
+            self.fit.log_likelihood,
+            self.fit.converged,
+        )
+    }
+}
+
+/// Fit a Mixture Cure survival model with logistic incidence and Weibull or Cox latency.
+#[pyfunction]
+#[pyo3(signature = (
+    time,
+    event,
+    x_latency,
+    z_incidence = None,
+    latency = "weibull",
+    max_iter = 500,
+    tol = 1e-7,
+    n_boot = 200,
+    seed = 42,
+    alpha = 0.05,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full MixtureCureConfig options plus separate latency and incidence designs"
+)]
+fn fit_mixture_cure(
+    py: Python<'_>,
+    time: &Bound<'_, PyAny>,
+    event: &Bound<'_, PyAny>,
+    x_latency: &Bound<'_, PyAny>,
+    z_incidence: Option<&Bound<'_, PyAny>>,
+    latency: &str,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] max_iter: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] tol: f64,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] n_boot: usize,
+    #[pyo3(from_py_with = extract_u64_no_bool_py)] seed: u64,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha: f64,
+) -> PyResult<PyMixtureCureResult> {
+    let th = Array1F64::extract(time)?;
+    let ts = th.as_slice()?;
+    let ev = extract_bool_vec(event)?;
+    let xm = extract_design_2d(x_latency)?;
+    let xref = xm.as_mat_ref()?;
+    let zm_opt = match z_incidence {
+        Some(obj) if !obj.is_none() => Some(extract_design_2d(obj)?),
+        _ => None,
+    };
+    let zref = match &zm_opt {
+        Some(zm) => zm.as_mat_ref()?,
+        None => xref,
+    };
+    let cfg = MixtureCureConfig {
+        latency: parse_cure_latency(latency)?,
+        max_iter,
+        tol,
+        n_boot,
+        seed,
+        alpha,
+    };
+    let fit = py
+        .detach(|| MixtureCureModel::fit(xref, zref, ts, &ev, &cfg))
+        .map_err(so_err_to_py)?;
+    Ok(PyMixtureCureResult { fit })
+}
+
+// ----------------------------------------------------------------------------
+// 4. Shared Frailty Cox PH (`SharedFrailtyResult` + `fit_shared_frailty_cox`)
+// ----------------------------------------------------------------------------
+
+const SHARED_FRAILTY_MAPPING_KEYS: &[&str] = &[
+    "dist",
+    "feature_names",
+    "coef",
+    "se",
+    "z_stats",
+    "p_values",
+    "vcov",
+    "frailty_variance",
+    "cluster_ids",
+    "cluster_log_frailties",
+    "cluster_frailties",
+    "kendall_tau",
+    "edf",
+    "marginal_log_likelihood",
+    "null_frailty_log_likelihood",
+    "frailty_lr_stat",
+    "frailty_lr_p_value",
+    "n_obs",
+    "n_events",
+    "n_clusters",
+];
+
+/// Frozen Shared Frailty Cox PH result handle returned by `fit_shared_frailty_cox`.
+#[pyclass(
+    frozen,
+    mapping,
+    name = "SharedFrailtyResult",
+    module = "statoxide.survival"
+)]
+struct PySharedFrailtyResult {
+    fit: SharedFrailtyFit,
+}
+
+impl PyReadonlyMapping for PySharedFrailtyResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(SHARED_FRAILTY_MAPPING_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("dist", frailty_dist_label(self.fit.dist))?;
+        out.set_item("feature_names", self.fit.col_names.clone())?;
+        out.set_item("coef", PyArray1::from_slice(py, &self.fit.coefficients))?;
+        out.set_item("se", PyArray1::from_slice(py, &self.fit.std_errors))?;
+        out.set_item("z_stats", PyArray1::from_slice(py, &self.fit.z_values))?;
+        out.set_item("p_values", PyArray1::from_slice(py, &self.fit.p_values))?;
+        out.set_item("vcov", mat_to_pyarray2(py, self.fit.vcov.as_ref())?)?;
+        out.set_item("frailty_variance", self.fit.frailty_variance)?;
+        out.set_item(
+            "cluster_ids",
+            vec_usize_to_pyarray1(py, self.fit.cluster_ids.clone())?,
+        )?;
+        out.set_item(
+            "cluster_log_frailties",
+            PyArray1::from_slice(py, &self.fit.cluster_log_frailties),
+        )?;
+        out.set_item(
+            "cluster_frailties",
+            PyArray1::from_slice(py, &self.fit.cluster_frailties),
+        )?;
+        out.set_item("kendall_tau", self.fit.kendall_tau)?;
+        out.set_item("edf", self.fit.edf)?;
+        out.set_item("marginal_log_likelihood", self.fit.marginal_log_likelihood)?;
+        out.set_item(
+            "null_frailty_log_likelihood",
+            self.fit.null_frailty_log_likelihood,
+        )?;
+        out.set_item("frailty_lr_stat", self.fit.frailty_lr_stat)?;
+        out.set_item("frailty_lr_p_value", self.fit.frailty_lr_p_value)?;
+        out.set_item("n_obs", self.fit.n_obs)?;
+        out.set_item("n_events", self.fit.n_events)?;
+        out.set_item("n_clusters", self.fit.n_clusters)?;
+        Ok(out)
+    }
+}
+
+#[pymethods]
+impl PySharedFrailtyResult {
+    #[getter]
+    fn dist(&self) -> &'static str {
+        frailty_dist_label(self.fit.dist)
+    }
+    #[getter]
+    fn feature_names(&self) -> Vec<String> {
+        self.fit.col_names.clone()
+    }
+    #[getter]
+    fn coef<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.coefficients)
+    }
+    #[getter]
+    fn se<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.std_errors)
+    }
+    #[getter]
+    fn z_stats<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.z_values)
+    }
+    #[getter]
+    fn p_values<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.p_values)
+    }
+    #[getter]
+    fn vcov<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.fit.vcov.as_ref())
+    }
+    #[getter]
+    fn frailty_variance(&self) -> f64 {
+        self.fit.frailty_variance
+    }
+    #[getter]
+    fn cluster_ids<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<i64>>> {
+        vec_usize_to_pyarray1(py, self.fit.cluster_ids.clone())
+    }
+    #[getter]
+    fn cluster_log_frailties<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.cluster_log_frailties)
+    }
+    #[getter]
+    fn cluster_frailties<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.cluster_frailties)
+    }
+    #[getter]
+    fn kendall_tau(&self) -> Option<f64> {
+        self.fit.kendall_tau
+    }
+    #[getter]
+    fn edf(&self) -> f64 {
+        self.fit.edf
+    }
+    #[getter]
+    fn marginal_log_likelihood(&self) -> f64 {
+        self.fit.marginal_log_likelihood
+    }
+    #[getter]
+    fn null_frailty_log_likelihood(&self) -> f64 {
+        self.fit.null_frailty_log_likelihood
+    }
+    #[getter]
+    fn frailty_lr_stat(&self) -> f64 {
+        self.fit.frailty_lr_stat
+    }
+    #[getter]
+    fn frailty_lr_p_value(&self) -> f64 {
+        self.fit.frailty_lr_p_value
+    }
+    #[getter]
+    fn n_obs(&self) -> usize {
+        self.fit.n_obs
+    }
+    #[getter]
+    fn n_events(&self) -> usize {
+        self.fit.n_events
+    }
+    #[getter]
+    fn n_clusters(&self) -> usize {
+        self.fit.n_clusters
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "SharedFrailtyResult(dist='{}', n_obs={}, n_clusters={}, frailty_variance={:.4}, edf={:.2})",
+            frailty_dist_label(self.fit.dist),
+            self.fit.n_obs,
+            self.fit.n_clusters,
+            self.fit.frailty_variance,
+            self.fit.edf,
+        )
+    }
+}
+
+/// Fit a Gamma or Log-Normal Shared Frailty Cox Proportional Hazards model.
+#[pyfunction]
+#[pyo3(signature = (
+    time,
+    event,
+    x,
+    clusters,
+    dist = "gamma",
+    ties = "breslow",
+    n_quad = 20,
+    use_ghq = true,
+    max_iter = 200,
+    tol = 1e-8,
+    alpha = 0.05,
+    feature_names = None,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full SharedFrailtyConfig hyperparameters"
+)]
+fn fit_shared_frailty_cox(
+    py: Python<'_>,
+    time: &Bound<'_, PyAny>,
+    event: &Bound<'_, PyAny>,
+    x: &Bound<'_, PyAny>,
+    clusters: &Bound<'_, PyAny>,
+    dist: &str,
+    ties: &str,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] n_quad: usize,
+    use_ghq: bool,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] max_iter: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] tol: f64,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha: f64,
+    feature_names: Option<Vec<String>>,
+) -> PyResult<PySharedFrailtyResult> {
+    let th = Array1F64::extract(time)?;
+    let ts = th.as_slice()?;
+    let ev = extract_bool_vec(event)?;
+    let xm = extract_design_2d(x)?;
+    let xref = xm.as_mat_ref()?;
+    let clust = extract_usize_vec(clusters)?;
+    let cfg = SharedFrailtyConfig {
+        dist: parse_frailty_dist(dist)?,
+        tie_method: parse_tie_method(ties)?,
+        n_quad,
+        use_ghq,
+        max_iter,
+        tol,
+        alpha,
+        col_names: feature_names,
+    };
+    let fit = py
+        .detach(|| SharedFrailtyCox::fit(xref, ts, &ev, &clust, &cfg))
+        .map_err(so_err_to_py)?;
+    Ok(PySharedFrailtyResult { fit })
+}
+
+// ----------------------------------------------------------------------------
+// 5. Aalen Additive Hazard Regression (`AalenResult` + `fit_aalen_additive`)
+// ----------------------------------------------------------------------------
+
+const AALEN_MAPPING_KEYS: &[&str] = &[
+    "param_names",
+    "event_times",
+    "increments",
+    "cumulative_coefficients",
+    "cumulative_std_errors",
+    "terminal_cov",
+    "test_statistics",
+    "test_std_errors",
+    "z_values",
+    "p_values",
+    "n_obs",
+    "n_event_times",
+];
+
+/// Frozen Aalen Additive Hazard Regression result handle returned by `fit_aalen_additive`.
+#[pyclass(frozen, mapping, name = "AalenResult", module = "statoxide.survival")]
+struct PyAalenResult {
+    fit: AalenFit,
+}
+
+impl PyReadonlyMapping for PyAalenResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(AALEN_MAPPING_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("param_names", self.fit.param_names.clone())?;
+        out.set_item(
+            "event_times",
+            PyArray1::from_slice(py, &self.fit.event_times),
+        )?;
+        out.set_item(
+            "increments",
+            mat_to_pyarray2(py, self.fit.increments.as_ref())?,
+        )?;
+        out.set_item(
+            "cumulative_coefficients",
+            mat_to_pyarray2(py, self.fit.cumulative_coefficients.as_ref())?,
+        )?;
+        out.set_item(
+            "cumulative_std_errors",
+            mat_to_pyarray2(py, self.fit.cumulative_std_errors.as_ref())?,
+        )?;
+        out.set_item(
+            "terminal_cov",
+            mat_to_pyarray2(py, self.fit.terminal_cov.as_ref())?,
+        )?;
+        out.set_item(
+            "test_statistics",
+            PyArray1::from_slice(py, &self.fit.test_statistics),
+        )?;
+        out.set_item(
+            "test_std_errors",
+            PyArray1::from_slice(py, &self.fit.test_std_errors),
+        )?;
+        out.set_item("z_values", PyArray1::from_slice(py, &self.fit.z_values))?;
+        out.set_item("p_values", PyArray1::from_slice(py, &self.fit.p_values))?;
+        out.set_item("n_obs", self.fit.n_obs)?;
+        out.set_item("n_event_times", self.fit.n_event_times)?;
+        Ok(out)
+    }
+}
+
+#[pymethods]
+impl PyAalenResult {
+    #[getter]
+    fn param_names(&self) -> Vec<String> {
+        self.fit.param_names.clone()
+    }
+    #[getter]
+    fn event_times<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.event_times)
+    }
+    #[getter]
+    fn increments<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.fit.increments.as_ref())
+    }
+    #[getter]
+    fn cumulative_coefficients<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.fit.cumulative_coefficients.as_ref())
+    }
+    #[getter]
+    fn cumulative_std_errors<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.fit.cumulative_std_errors.as_ref())
+    }
+    #[getter]
+    fn terminal_cov<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.fit.terminal_cov.as_ref())
+    }
+    #[getter]
+    fn test_statistics<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.test_statistics)
+    }
+    #[getter]
+    fn test_std_errors<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.test_std_errors)
+    }
+    #[getter]
+    fn z_values<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.z_values)
+    }
+    #[getter]
+    fn p_values<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.p_values)
+    }
+    #[getter]
+    fn n_obs(&self) -> usize {
+        self.fit.n_obs
+    }
+    #[getter]
+    fn n_event_times(&self) -> usize {
+        self.fit.n_event_times
+    }
+
+    #[pyo3(signature = (t))]
+    fn cumulative_coef_at<'py>(
+        &self,
+        py: Python<'py>,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] t: f64,
+    ) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.fit.cumulative_coef_at(t))
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "AalenResult(n_obs={}, n_event_times={}, n_params={})",
+            self.fit.n_obs,
+            self.fit.n_event_times,
+            self.fit.param_names.len(),
+        )
+    }
+}
+
+/// Fit an Aalen Additive Hazard Regression model (Aalen 1989).
+#[pyfunction]
+#[pyo3(signature = (
+    time,
+    event,
+    x,
+    fit_intercept = true,
+    weight_kind = "variance_inverse",
+    weights = None,
+    weight_type = None,
+    allow_rank_deficient_tail = false,
+    alpha = 0.05,
+    feature_names = None,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full AalenConfig hyperparameters"
+)]
+fn fit_aalen_additive(
+    py: Python<'_>,
+    time: &Bound<'_, PyAny>,
+    event: &Bound<'_, PyAny>,
+    x: &Bound<'_, PyAny>,
+    fit_intercept: bool,
+    weight_kind: &str,
+    weights: Option<&Bound<'_, PyAny>>,
+    weight_type: Option<&str>,
+    allow_rank_deficient_tail: bool,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha: f64,
+    feature_names: Option<Vec<String>>,
+) -> PyResult<PyAalenResult> {
+    let th = Array1F64::extract(time)?;
+    let ts = th.as_slice()?;
+    let ev = extract_bool_vec(event)?;
+    let xm = extract_design_2d(x)?;
+    let xref = xm.as_mat_ref()?;
+    let typed_weights = extract_opt_typed_weights(weights, weight_type, None)?;
+    let cfg = AalenConfig {
+        fit_intercept,
+        weight_kind: parse_aalen_weight_kind(weight_kind)?,
+        weights: typed_weights,
+        allow_rank_deficient_tail,
+        alpha,
+        col_names: feature_names,
+    };
+    let fit = py
+        .detach(|| AalenAdditiveModel::fit(xref, ts, &ev, &cfg))
+        .map_err(so_err_to_py)?;
+    Ok(PyAalenResult { fit })
+}
+
+// ----------------------------------------------------------------------------
+// 6. Turnbull NPMLE for Interval-Censored Data (`TurnbullResult` + `fit_turnbull`)
+// ----------------------------------------------------------------------------
+
+const TURNBULL_MAPPING_KEYS: &[&str] = &[
+    "intervals",
+    "left",
+    "right",
+    "mass",
+    "survival_after",
+    "log_likelihood",
+    "max_kkt_violation",
+    "converged",
+    "iterations",
+    "n_obs",
+];
+
+fn turnbull_intervals_to_pylist<'py>(
+    py: Python<'py>,
+    fit: &TurnbullFit,
+) -> PyResult<Bound<'py, PyList>> {
+    let list = PyList::empty(py);
+    for iv in &fit.intervals {
+        let d = PyDict::new(py);
+        d.set_item("left", iv.left)?;
+        d.set_item("right", iv.right)?;
+        d.set_item("mass", iv.mass)?;
+        d.set_item("survival_after", iv.survival_after)?;
+        list.append(d)?;
+    }
+    Ok(list)
+}
+
+/// Frozen Turnbull NPMLE interval-censored survival result handle returned by `fit_turnbull`.
+#[pyclass(
+    frozen,
+    mapping,
+    name = "TurnbullResult",
+    module = "statoxide.survival"
+)]
+struct PyTurnbullResult {
+    fit: TurnbullFit,
+}
+
+impl PyReadonlyMapping for PyTurnbullResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(TURNBULL_MAPPING_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let left: Vec<f64> = self.fit.intervals.iter().map(|iv| iv.left).collect();
+        let right: Vec<f64> = self.fit.intervals.iter().map(|iv| iv.right).collect();
+        let mass: Vec<f64> = self.fit.intervals.iter().map(|iv| iv.mass).collect();
+        let surv: Vec<f64> = self
+            .fit
+            .intervals
+            .iter()
+            .map(|iv| iv.survival_after)
+            .collect();
+        let out = PyDict::new(py);
+        out.set_item("intervals", turnbull_intervals_to_pylist(py, &self.fit)?)?;
+        out.set_item("left", vec_f64_to_pyarray1(py, left))?;
+        out.set_item("right", vec_f64_to_pyarray1(py, right))?;
+        out.set_item("mass", vec_f64_to_pyarray1(py, mass))?;
+        out.set_item("survival_after", vec_f64_to_pyarray1(py, surv))?;
+        out.set_item("log_likelihood", self.fit.log_likelihood)?;
+        out.set_item("max_kkt_violation", self.fit.max_kkt_violation)?;
+        out.set_item("converged", self.fit.converged)?;
+        out.set_item("iterations", self.fit.iterations)?;
+        out.set_item("n_obs", self.fit.n_obs)?;
+        Ok(out)
+    }
+}
+
+#[pymethods]
+impl PyTurnbullResult {
+    #[getter]
+    fn intervals<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        turnbull_intervals_to_pylist(py, &self.fit)
+    }
+    #[getter]
+    fn left<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.fit.intervals.iter().map(|iv| iv.left).collect())
+    }
+    #[getter]
+    fn right<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.fit.intervals.iter().map(|iv| iv.right).collect())
+    }
+    #[getter]
+    fn mass<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.fit.intervals.iter().map(|iv| iv.mass).collect())
+    }
+    #[getter]
+    fn survival_after<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(
+            py,
+            self.fit
+                .intervals
+                .iter()
+                .map(|iv| iv.survival_after)
+                .collect(),
+        )
+    }
+    #[getter]
+    fn log_likelihood(&self) -> f64 {
+        self.fit.log_likelihood
+    }
+    #[getter]
+    fn max_kkt_violation(&self) -> f64 {
+        self.fit.max_kkt_violation
+    }
+    #[getter]
+    fn converged(&self) -> bool {
+        self.fit.converged
+    }
+    #[getter]
+    fn iterations(&self) -> usize {
+        self.fit.iterations
+    }
+    #[getter]
+    fn n_obs(&self) -> usize {
+        self.fit.n_obs
+    }
+
+    #[pyo3(signature = (t))]
+    fn survival_bounds_at(
+        &self,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] t: f64,
+    ) -> (f64, f64) {
+        self.fit.survival_bounds_at(t)
+    }
+
+    #[pyo3(signature = (t))]
+    fn survival_at(&self, #[pyo3(from_py_with = extract_f64_no_bool_py)] t: f64) -> f64 {
+        self.fit.survival_at(t)
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "TurnbullResult(n_obs={}, n_intervals={}, log_likelihood={:.4}, converged={})",
+            self.fit.n_obs,
+            self.fit.intervals.len(),
+            self.fit.log_likelihood,
+            self.fit.converged,
+        )
+    }
+}
+
+/// Fit the Turnbull NPMLE for interval-, left-, and right-censored survival data.
+#[pyfunction]
+#[pyo3(signature = (
+    left,
+    right,
+    left_open = None,
+    right_open = None,
+    weights = None,
+    max_iter = 500,
+    tol = 1e-10,
+    use_icm = true,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches TurnbullNpmle::fit and fit_with_open_flags options"
+)]
+fn fit_turnbull(
+    py: Python<'_>,
+    left: &Bound<'_, PyAny>,
+    right: &Bound<'_, PyAny>,
+    left_open: Option<&Bound<'_, PyAny>>,
+    right_open: Option<&Bound<'_, PyAny>>,
+    weights: Option<&Bound<'_, PyAny>>,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] max_iter: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] tol: f64,
+    use_icm: bool,
+) -> PyResult<PyTurnbullResult> {
+    let lh = Array1F64::extract(left)?;
+    let ls = lh.as_slice()?;
+    let rh = Array1F64::extract(right)?;
+    let rs = rh.as_slice()?;
+    let wh = match weights {
+        Some(obj) if !obj.is_none() => Some(Array1F64::extract(obj)?),
+        _ => None,
+    };
+    let ws = match &wh {
+        Some(h) => Some(h.as_slice()?),
+        None => None,
+    };
+    let cfg = TurnbullConfig {
+        max_iter,
+        tol,
+        use_icm,
+    };
+
+    let lo_opt = match left_open {
+        Some(obj) if !obj.is_none() => Some(extract_bool_vec(obj)?),
+        _ => None,
+    };
+    let ro_opt = match right_open {
+        Some(obj) if !obj.is_none() => Some(extract_bool_vec(obj)?),
+        _ => None,
+    };
+
+    let fit = match (lo_opt, ro_opt) {
+        (None, None) => py
+            .detach(|| TurnbullNpmle::fit(ls, rs, ws, &cfg))
+            .map_err(so_err_to_py)?,
+        (Some(lo), Some(ro)) => py
+            .detach(|| TurnbullNpmle::fit_with_open_flags(ls, rs, &lo, &ro, ws, &cfg))
+            .map_err(so_err_to_py)?,
+        _ => {
+            return Err(PyValueError::new_err(
+                "`left_open` and `right_open` must both be provided or both omitted",
+            ));
+        }
+    };
+    Ok(PyTurnbullResult { fit })
+}
+
+// ----------------------------------------------------------------------------
+// 7. Survival Calibration (`SurvivalCalibrationResult` + `survival_calibration`)
+// ----------------------------------------------------------------------------
+
+const SURV_CALIB_MAPPING_KEYS: &[&str] = &[
+    "horizon",
+    "ici",
+    "e50",
+    "e90",
+    "e_max",
+    "slope",
+    "slope_se",
+    "intercept",
+    "predicted_risk",
+    "calibrated_risk",
+];
+
+/// Frozen survival calibration diagnostic handle returned by `survival_calibration`.
+#[pyclass(
+    frozen,
+    mapping,
+    name = "SurvivalCalibrationResult",
+    module = "statoxide.survival"
+)]
+struct PySurvivalCalibrationResult {
+    fit: SurvivalCalibrationResult,
+}
+
+impl PyReadonlyMapping for PySurvivalCalibrationResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(SURV_CALIB_MAPPING_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("horizon", self.fit.horizon)?;
+        out.set_item("ici", self.fit.ici)?;
+        out.set_item("e50", self.fit.e50)?;
+        out.set_item("e90", self.fit.e90)?;
+        out.set_item("e_max", self.fit.e_max)?;
+        out.set_item("slope", self.fit.slope)?;
+        out.set_item("slope_se", self.fit.slope_se)?;
+        out.set_item("intercept", self.fit.intercept)?;
+        out.set_item(
+            "predicted_risk",
+            PyArray1::from_slice(py, &self.fit.predicted_risk),
+        )?;
+        out.set_item(
+            "calibrated_risk",
+            PyArray1::from_slice(py, &self.fit.calibrated_risk),
+        )?;
+        Ok(out)
+    }
+}
+
+#[pymethods]
+impl PySurvivalCalibrationResult {
+    #[getter]
+    fn horizon(&self) -> f64 {
+        self.fit.horizon
+    }
+    #[getter]
+    fn ici(&self) -> f64 {
+        self.fit.ici
+    }
+    #[getter]
+    fn e50(&self) -> f64 {
+        self.fit.e50
+    }
+    #[getter]
+    fn e90(&self) -> f64 {
+        self.fit.e90
+    }
+    #[getter]
+    fn e_max(&self) -> f64 {
+        self.fit.e_max
+    }
+    #[getter]
+    fn slope(&self) -> f64 {
+        self.fit.slope
+    }
+    #[getter]
+    fn slope_se(&self) -> f64 {
+        self.fit.slope_se
+    }
+    #[getter]
+    fn intercept(&self) -> f64 {
+        self.fit.intercept
+    }
+    #[getter]
+    fn predicted_risk<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.predicted_risk)
+    }
+    #[getter]
+    fn calibrated_risk<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.calibrated_risk)
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "SurvivalCalibrationResult(horizon={:.4}, ici={:.4}, slope={:.4}, intercept={:.4})",
+            self.fit.horizon, self.fit.ici, self.fit.slope, self.fit.intercept,
+        )
+    }
+}
+
+/// Compute Austin, Harrell & van Klaveren (2020) survival calibration diagnostics at `horizon`.
+#[pyfunction]
+#[pyo3(signature = (time, event, predicted_survival, horizon, method = "natural_spline"))]
+fn survival_calibration(
+    py: Python<'_>,
+    time: &Bound<'_, PyAny>,
+    event: &Bound<'_, PyAny>,
+    predicted_survival: &Bound<'_, PyAny>,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] horizon: f64,
+    method: &str,
+) -> PyResult<PySurvivalCalibrationResult> {
+    let th = Array1F64::extract(time)?;
+    let ts = th.as_slice()?;
+    let ev = extract_bool_vec(event)?;
+    let sh = Array1F64::extract(predicted_survival)?;
+    let ss = sh.as_slice()?;
+    let m = parse_surv_calib_method(method)?;
+    let fit = py
+        .detach(|| core_survival_calibration(ts, &ev, ss, horizon, m))
+        .map_err(so_err_to_py)?;
+    Ok(PySurvivalCalibrationResult { fit })
+}
+
+// ============================================================================
 // Submodule registration
 // ============================================================================
 
@@ -3314,6 +5689,14 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     // Rich frozen model result handles
     sub.add_class::<PyCoxPhResult>()?;
     sub.add_class::<PyAftResult>()?;
+    sub.add_class::<PyRsfResult>()?;
+    sub.add_class::<PyCoxnetResult>()?;
+    sub.add_class::<PyCvCoxnetResult>()?;
+    sub.add_class::<PyMixtureCureResult>()?;
+    sub.add_class::<PySharedFrailtyResult>()?;
+    sub.add_class::<PyAalenResult>()?;
+    sub.add_class::<PyTurnbullResult>()?;
+    sub.add_class::<PySurvivalCalibrationResult>()?;
     // Non-parametric estimators & K-sample tests
     sub.add_function(wrap_pyfunction!(kaplan_meier, &sub)?)?;
     sub.add_function(wrap_pyfunction!(kaplan_meier_life_table, &sub)?)?;
@@ -3340,6 +5723,15 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_function(wrap_pyfunction!(ipcw_brier_score, &sub)?)?;
     sub.add_function(wrap_pyfunction!(integrated_brier_score, &sub)?)?;
     sub.add_function(wrap_pyfunction!(time_dependent_auc, &sub)?)?;
+    // Wave C4 (Slice 3C): RSF, Coxnet, Mixture Cure, Shared Frailty, Aalen, Turnbull, Calibration
+    sub.add_function(wrap_pyfunction!(fit_rsf, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_coxnet, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(cv_coxnet, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_mixture_cure, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_shared_frailty_cox, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_aalen_additive, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_turnbull, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(survival_calibration, &sub)?)?;
 
     parent.add_submodule(&sub)?;
     py.import("sys")?

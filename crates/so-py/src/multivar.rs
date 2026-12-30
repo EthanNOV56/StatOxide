@@ -14,31 +14,42 @@ use std::collections::BTreeMap;
 use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray3, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList};
+use pyo3::types::{PyDict, PyIterator, PyList};
 use so_core::{CoefficientRow, ColumnView, ConfInt, MissingPolicy, SoRng, SummaryTable, Table};
 use so_linalg::{Mat, validate_finite_mat};
 use so_multivar::{
-    BivariateCopula, BivariateCopulaFamily, BoxMResult, CanonicalTest, Cca, EvtMethod,
-    FactorAnalysis, FactorAnalysisConfig, FactorMethod, FactorRotation, FactorScoreMethod, FastIca,
-    FastIcaConfig, GaussianCopula, GaussianMixture, GevFit, GmmConfig, GmmCovType, GpdFit,
-    GraphicalLassoResult, HenzeZirklerResult, HotellingResult, IcaAlgorithm, IcaFun, LdaModel,
-    LowOverlapPolicy, LowRankLedoitWolfResult, ManovaResult, ManovaStat, MardiaTestResult,
-    MeanResidualLifePoint, Pca, PcaConfig, PlsRegression, ProbabilisticPca, QdaModel,
-    RandomizedPca, ReturnLevelResult, SemConfig, SemEstimator, SemFit, SemModel, SemModelSpec,
+    BivariateCopula, BivariateCopulaFamily, BoxMResult, CanonicalTest, Cca, DifType, EtsDifFlag,
+    EvtMethod, FactorAnalysis, FactorAnalysisConfig, FactorMethod, FactorRotation,
+    FactorScoreMethod, FastIca, FastIcaConfig, FimlSemFit, GaussianCopula, GaussianMixture, GevFit,
+    GmmConfig, GmmCovType, GpdFit, GraphicalLassoResult, HenzeZirklerResult, HotellingResult,
+    IcaAlgorithm, IcaFun, ItemFitSChi2, ItemType, LdaModel, LowOverlapPolicy,
+    LowRankLedoitWolfResult, LrDifRow, M2FitResult, ManovaResult, ManovaStat, MantelHaenszelDifRow,
+    MardiaTestResult, MeanResidualLifePoint, MirtAlgorithm, MirtConfig, MirtFit, MirtItemParams,
+    MirtModel, Pca, PcaConfig, PersonScoreResult, PlsRegression, PolychoricMatrixResult,
+    PolychoricResult, PolyserialResult, ProbabilisticPca, QdaModel, RandomizedPca,
+    ReturnLevelResult, SemConfig, SemEstimator, SemFit, SemMissing, SemModel, SemModelSpec,
     SemOperator, SemSeKind, ShrinkageCovResult, SparsePca, StudentTCopula, TailIndexEstimate,
-    VineCopula, VineCriterion, VineStructure,
+    VineCopula, VineCriterion, VineStructure, WlsmvSemFit,
+    bivariate_normal_cdf as core_bivariate_normal_cdf, fit_fiml as core_fit_fiml,
+    fit_wlsmv as core_fit_wlsmv, lr_dif as core_lr_dif,
+    mantel_haenszel_dif as core_mantel_haenszel_dif, polychoric_corr as core_polychoric_corr,
+    polychoric_matrix as core_polychoric_matrix, polychoric_matrix_from_mat,
+    polyserial_corr as core_polyserial_corr, tetrachoric_corr as core_tetrachoric_corr,
 };
 
 use crate::arrow_bridge::extract_table;
 use crate::numpy_bridge::{
-    Array1F64, Array2F64, ScalarOrArray1, extract_design_2d, extract_usize_vec, mat_to_pyarray2,
-    reject_numpy_masked, resolve_broadcast_len, vec_f64_to_pyarray1, vec_mat_to_pyarray3,
-    vec_usize_to_pyarray1,
+    Array1F64, Array2F64, ScalarOrArray1, extract_bool_vec, extract_design_2d, extract_usize_vec,
+    mat_to_pyarray2, reject_numpy_masked, resolve_broadcast_len, vec_f64_to_pyarray1,
+    vec_mat_to_pyarray3, vec_usize_to_pyarray1,
 };
 use crate::result_common::{
-    PySummaryTable, build_normal_summary_table, compute_confint_matrix, dict_to_pandas,
-    dict_to_polars, extract_f64_no_bool_py, extract_opt_usize_no_bool_py, extract_usize_no_bool_py,
-    parse_opt_missing_policy, weight_kind_label,
+    PyReadonlyMapping, PySummaryTable, build_normal_summary_table, compute_confint_matrix,
+    dict_to_pandas, dict_to_polars, extract_f64_no_bool_py, extract_opt_f64_no_bool_py,
+    extract_opt_usize_no_bool_py, extract_u64_no_bool_py, extract_usize_no_bool_py,
+    extract_usize_vec_no_bool, mapping_contains, mapping_get, mapping_getitem, mapping_items,
+    mapping_iter, mapping_keys, mapping_len, mapping_values, parse_opt_missing_policy,
+    weight_kind_label,
 };
 use crate::{parse_typed_weights, so_err_to_py};
 
@@ -102,8 +113,9 @@ fn parse_sem_estimator(name: &str) -> PyResult<SemEstimator> {
         "gls" => Ok(SemEstimator::Gls),
         "uls" => Ok(SemEstimator::Uls),
         "dwls" | "wls" => Ok(SemEstimator::Dwls),
+        "wlsmv" => Ok(SemEstimator::Wlsmv),
         other => Err(PyValueError::new_err(format!(
-            "invalid SEM estimator `{other}` (expected 'ml', 'gls', 'uls', or 'dwls')"
+            "invalid SEM estimator `{other}` (expected 'ml', 'gls', 'uls', 'dwls', or 'wlsmv')"
         ))),
     }
 }
@@ -114,6 +126,17 @@ fn sem_estimator_label(e: SemEstimator) -> &'static str {
         SemEstimator::Gls => "gls",
         SemEstimator::Uls => "uls",
         SemEstimator::Dwls => "dwls",
+        SemEstimator::Wlsmv => "wlsmv",
+    }
+}
+
+fn parse_sem_missing(name: &str) -> PyResult<SemMissing> {
+    match name.to_ascii_lowercase().as_str() {
+        "listwise" | "complete" => Ok(SemMissing::Listwise),
+        "fiml" | "ml" => Ok(SemMissing::Fiml),
+        other => Err(PyValueError::new_err(format!(
+            "invalid SEM missing strategy `{other}` (expected 'listwise' or 'fiml')"
+        ))),
     }
 }
 
@@ -1983,6 +2006,7 @@ fn fit_fast_ica<'py>(
     max_iter = 500,
     tol = 1e-7,
     std_lv = false,
+    missing = "listwise",
 ))]
 #[allow(
     clippy::too_many_arguments,
@@ -2000,6 +2024,7 @@ fn fit_sem(
     #[pyo3(from_py_with = extract_usize_no_bool_py)] max_iter: usize,
     tol: f64,
     std_lv: bool,
+    missing: &str,
 ) -> PyResult<PySemResult> {
     let spec = SemModelSpec::parse(formula).map_err(so_err_to_py)?;
     let cfg = SemConfig {
@@ -2008,6 +2033,7 @@ fn fit_sem(
         std_lv,
         max_iter,
         tol,
+        missing: parse_sem_missing(missing)?,
     };
 
     let fit: SemFit = match (data, sample_cov) {
@@ -3355,6 +3381,1942 @@ fn pickands_estimator<'py>(
 }
 
 // ============================================================================
+// Wave C4 (Slice 3C): Polychoric / Tetrachoric / Polyserial, SEM WLSMV & FIML,
+// Multidimensional IRT (`fit_mirt`) and DIF (`mantel_haenszel_dif`, `lr_dif`)
+// ============================================================================
+
+fn recode_ordinal_dense(raw: &[usize]) -> Vec<usize> {
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    let mut levels = raw.to_vec();
+    levels.sort_unstable();
+    levels.dedup();
+    if levels.len() <= 1 {
+        return vec![0; raw.len()];
+    }
+    raw.iter()
+        .map(|&v| levels.partition_point(|&lv| lv < v))
+        .collect()
+}
+
+fn parse_item_type(name: &str) -> PyResult<ItemType> {
+    match name.to_ascii_lowercase().as_str() {
+        "1pl" | "rasch" | "rasch1pl" | "rasch_1pl" | "1_pl" => Ok(ItemType::Rasch1Pl),
+        "2pl" | "two_pl" | "2_pl" => Ok(ItemType::TwoPl),
+        "3pl" | "three_pl" | "3_pl" => Ok(ItemType::ThreePl),
+        "4pl" | "four_pl" | "4_pl" => Ok(ItemType::FourPl),
+        "grm" | "graded" => Ok(ItemType::Grm),
+        "gpcm" | "generalized_partial_credit" => Ok(ItemType::Gpcm),
+        other => Err(PyValueError::new_err(format!(
+            "invalid MIRT item_type `{other}` (expected '1pl'/'rasch', '2pl', '3pl', '4pl', 'grm', or 'gpcm')"
+        ))),
+    }
+}
+
+fn item_type_label(it: ItemType) -> &'static str {
+    match it {
+        ItemType::Rasch1Pl => "1pl",
+        ItemType::TwoPl => "2pl",
+        ItemType::ThreePl => "3pl",
+        ItemType::FourPl => "4pl",
+        ItemType::Grm => "grm",
+        ItemType::Gpcm => "gpcm",
+    }
+}
+
+fn parse_mirt_item_types(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<ItemType>> {
+    let Some(val) = obj else {
+        return Ok(Vec::new());
+    };
+    if val.is_none() {
+        return Ok(Vec::new());
+    }
+    if let Ok(single) = val.extract::<String>() {
+        return Ok(vec![parse_item_type(&single)?]);
+    }
+    let iter = val.try_iter().map_err(|_| {
+        PyTypeError::new_err("`item_types` must be None, a string, or a sequence of strings")
+    })?;
+    let mut out = Vec::new();
+    for item in iter {
+        let s: String = item?.extract()?;
+        out.push(parse_item_type(&s)?);
+    }
+    Ok(out)
+}
+
+fn parse_mirt_algorithm(name: &str) -> PyResult<MirtAlgorithm> {
+    match name.to_ascii_lowercase().as_str() {
+        "em" | "ghq" | "bock_aitkin" => Ok(MirtAlgorithm::Em),
+        "mhrm" | "mh_rm" | "mh-rm" => Ok(MirtAlgorithm::Mhrm),
+        other => Err(PyValueError::new_err(format!(
+            "invalid MIRT algorithm `{other}` (expected 'em' or 'mhrm')"
+        ))),
+    }
+}
+
+fn mirt_algorithm_label(alg: MirtAlgorithm) -> &'static str {
+    match alg {
+        MirtAlgorithm::Em => "em",
+        MirtAlgorithm::Mhrm => "mhrm",
+    }
+}
+
+fn parse_dif_type(name: &str) -> PyResult<DifType> {
+    match name.to_ascii_lowercase().as_str() {
+        "uniform" => Ok(DifType::Uniform),
+        "non_uniform" | "non-uniform" | "nonuniform" => Ok(DifType::NonUniform),
+        "omnibus" | "both" | "all" => Ok(DifType::Omnibus),
+        other => Err(PyValueError::new_err(format!(
+            "invalid DIF type `{other}` (expected 'uniform', 'non_uniform', or 'omnibus')"
+        ))),
+    }
+}
+
+fn dif_type_label(dt: DifType) -> &'static str {
+    match dt {
+        DifType::Uniform => "uniform",
+        DifType::NonUniform => "non_uniform",
+        DifType::Omnibus => "omnibus",
+    }
+}
+
+fn ets_dif_flag_label(flag: EtsDifFlag) -> &'static str {
+    match flag {
+        EtsDifFlag::A => "A",
+        EtsDifFlag::B => "B",
+        EtsDifFlag::C => "C",
+    }
+}
+
+fn extract_bool_matrix_2d(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<Vec<bool>>> {
+    reject_numpy_masked(obj, name)?;
+    if let Ok(arr) = obj.extract::<numpy::PyReadonlyArray2<'_, bool>>() {
+        let shape = arr.shape();
+        let view = arr.as_array();
+        let mut out = Vec::with_capacity(shape[0]);
+        for i in 0..shape[0] {
+            out.push((0..shape[1]).map(|j| view[(i, j)]).collect());
+        }
+        return Ok(out);
+    }
+    let iter = obj.try_iter().map_err(|_| {
+        PyTypeError::new_err(format!(
+            "`{name}` must be a 2D boolean array or list of lists"
+        ))
+    })?;
+    let mut rows = Vec::new();
+    for item in iter {
+        let row_obj = item?;
+        rows.push(extract_bool_vec(&row_obj)?);
+    }
+    Ok(rows)
+}
+
+fn extract_sem_raw_data(
+    py: Python<'_>,
+    data_obj: &Bound<'_, PyAny>,
+    var_names: Option<Vec<String>>,
+    spec: &SemModelSpec,
+) -> PyResult<(Mat<f64>, Vec<String>)> {
+    if let Some(names) = var_names {
+        if let Ok(mat_h) = Array2F64::extract(data_obj) {
+            return Ok((mat_h.as_mat_ref()?.to_owned_mat(), names));
+        }
+        let table = extract_table(py, data_obj)?;
+        table_to_sem_matrix(&table, spec)
+    } else if let Ok(table) = extract_table(py, data_obj) {
+        table_to_sem_matrix(&table, spec)
+    } else {
+        let mat_h = Array2F64::extract(data_obj)?;
+        let mref = mat_h.as_mat_ref()?;
+        if mref.ncols() != spec.observed_vars.len() {
+            return Err(PyValueError::new_err(format!(
+                "2D array `data` with {} columns requires `var_names` matching the {} observed SEM variables",
+                mref.ncols(),
+                spec.observed_vars.len()
+            )));
+        }
+        Ok((mref.to_owned_mat(), spec.observed_vars.clone()))
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 1. Polychoric, Tetrachoric, Polyserial & Bivariate Normal CDF
+// ----------------------------------------------------------------------------
+
+/// High-accuracy standard bivariate normal CDF $\Phi_2(h, k; \rho)$.
+#[pyfunction]
+#[pyo3(signature = (h, k, rho))]
+fn bivariate_normal_cdf(
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] h: f64,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] k: f64,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] rho: f64,
+) -> f64 {
+    core_bivariate_normal_cdf(h, k, rho)
+}
+
+const POLYCHORIC_MAPPING_KEYS: &[&str] = &[
+    "rho",
+    "std_error",
+    "thresholds_x",
+    "thresholds_y",
+    "log_likelihood",
+    "n_obs",
+];
+
+/// Frozen polychoric / tetrachoric correlation result handle.
+#[pyclass(
+    frozen,
+    mapping,
+    name = "PolychoricResult",
+    module = "statoxide.multivar"
+)]
+struct PyPolychoricResult {
+    fit: PolychoricResult,
+}
+
+impl PyReadonlyMapping for PyPolychoricResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(POLYCHORIC_MAPPING_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("rho", self.fit.rho)?;
+        out.set_item("std_error", self.fit.std_error)?;
+        out.set_item(
+            "thresholds_x",
+            PyArray1::from_slice(py, &self.fit.thresholds_x),
+        )?;
+        out.set_item(
+            "thresholds_y",
+            PyArray1::from_slice(py, &self.fit.thresholds_y),
+        )?;
+        out.set_item("log_likelihood", self.fit.log_likelihood)?;
+        out.set_item("n_obs", self.fit.n_obs)?;
+        Ok(out)
+    }
+}
+
+#[pymethods]
+impl PyPolychoricResult {
+    #[getter]
+    fn rho(&self) -> f64 {
+        self.fit.rho
+    }
+    #[getter]
+    fn std_error(&self) -> f64 {
+        self.fit.std_error
+    }
+    #[getter]
+    fn thresholds_x<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.thresholds_x)
+    }
+    #[getter]
+    fn thresholds_y<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.thresholds_y)
+    }
+    #[getter]
+    fn log_likelihood(&self) -> f64 {
+        self.fit.log_likelihood
+    }
+    #[getter]
+    fn n_obs(&self) -> usize {
+        self.fit.n_obs
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "PolychoricResult(rho={:.6}, std_error={:.6}, n_obs={})",
+            self.fit.rho, self.fit.std_error, self.fit.n_obs,
+        )
+    }
+}
+
+const POLYSERIAL_MAPPING_KEYS: &[&str] =
+    &["rho", "std_error", "thresholds", "log_likelihood", "n_obs"];
+
+/// Frozen polyserial correlation result handle returned by `polyserial_corr`.
+#[pyclass(
+    frozen,
+    mapping,
+    name = "PolyserialResult",
+    module = "statoxide.multivar"
+)]
+struct PyPolyserialResult {
+    fit: PolyserialResult,
+}
+
+impl PyReadonlyMapping for PyPolyserialResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(POLYSERIAL_MAPPING_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("rho", self.fit.rho)?;
+        out.set_item("std_error", self.fit.std_error)?;
+        out.set_item("thresholds", PyArray1::from_slice(py, &self.fit.thresholds))?;
+        out.set_item("log_likelihood", self.fit.log_likelihood)?;
+        out.set_item("n_obs", self.fit.n_obs)?;
+        Ok(out)
+    }
+}
+
+#[pymethods]
+impl PyPolyserialResult {
+    #[getter]
+    fn rho(&self) -> f64 {
+        self.fit.rho
+    }
+    #[getter]
+    fn std_error(&self) -> f64 {
+        self.fit.std_error
+    }
+    #[getter]
+    fn thresholds<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.thresholds)
+    }
+    #[getter]
+    fn log_likelihood(&self) -> f64 {
+        self.fit.log_likelihood
+    }
+    #[getter]
+    fn n_obs(&self) -> usize {
+        self.fit.n_obs
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "PolyserialResult(rho={:.6}, std_error={:.6}, n_obs={})",
+            self.fit.rho, self.fit.std_error, self.fit.n_obs,
+        )
+    }
+}
+
+const POLYCHORIC_MATRIX_MAPPING_KEYS: &[&str] = &[
+    "corr",
+    "thresholds",
+    "n_categories",
+    "gamma",
+    "gamma_corr",
+    "n_obs",
+];
+
+fn thresholds_to_pylist<'py>(py: Python<'py>, thrs: &[Vec<f64>]) -> PyResult<Bound<'py, PyList>> {
+    let list = PyList::empty(py);
+    for ts in thrs {
+        list.append(PyArray1::from_slice(py, ts))?;
+    }
+    Ok(list)
+}
+
+/// Frozen multivariate polychoric correlation matrix handle returned by `polychoric_matrix`.
+#[pyclass(
+    frozen,
+    mapping,
+    name = "PolychoricMatrixResult",
+    module = "statoxide.multivar"
+)]
+struct PyPolychoricMatrixResult {
+    fit: PolychoricMatrixResult,
+}
+
+impl PyReadonlyMapping for PyPolychoricMatrixResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(POLYCHORIC_MATRIX_MAPPING_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("corr", mat_to_pyarray2(py, self.fit.corr.as_ref())?)?;
+        out.set_item(
+            "thresholds",
+            thresholds_to_pylist(py, &self.fit.thresholds)?,
+        )?;
+        out.set_item(
+            "n_categories",
+            vec_usize_to_pyarray1(py, self.fit.n_categories.clone())?,
+        )?;
+        out.set_item("gamma", mat_to_pyarray2(py, self.fit.gamma.as_ref())?)?;
+        out.set_item(
+            "gamma_corr",
+            mat_to_pyarray2(py, self.fit.gamma_corr.as_ref())?,
+        )?;
+        out.set_item("n_obs", self.fit.n_obs)?;
+        Ok(out)
+    }
+}
+
+#[pymethods]
+impl PyPolychoricMatrixResult {
+    #[getter]
+    fn corr<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.fit.corr.as_ref())
+    }
+    #[getter]
+    fn thresholds<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        thresholds_to_pylist(py, &self.fit.thresholds)
+    }
+    #[getter]
+    fn n_categories<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<i64>>> {
+        vec_usize_to_pyarray1(py, self.fit.n_categories.clone())
+    }
+    #[getter]
+    fn gamma<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.fit.gamma.as_ref())
+    }
+    #[getter]
+    fn gamma_corr<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.fit.gamma_corr.as_ref())
+    }
+    #[getter]
+    fn n_obs(&self) -> usize {
+        self.fit.n_obs
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "PolychoricMatrixResult(n_vars={}, n_obs={})",
+            self.fit.n_categories.len(),
+            self.fit.n_obs,
+        )
+    }
+}
+
+/// Estimate the two-step Olsson (1979) polychoric correlation between two ordinal variables.
+#[pyfunction]
+#[pyo3(signature = (x, y, zero_add = None))]
+fn polychoric_corr(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
+    #[pyo3(from_py_with = extract_opt_f64_no_bool_py)] zero_add: Option<f64>,
+) -> PyResult<PyPolychoricResult> {
+    let xu = recode_ordinal_dense(&extract_usize_vec_no_bool(x, "x")?);
+    let yu = recode_ordinal_dense(&extract_usize_vec_no_bool(y, "y")?);
+    let fit = py
+        .detach(|| core_polychoric_corr(&xu, &yu, zero_add))
+        .map_err(so_err_to_py)?;
+    Ok(PyPolychoricResult { fit })
+}
+
+/// Estimate the tetrachoric correlation between two binary variables.
+#[pyfunction]
+#[pyo3(signature = (x, y, zero_add = None))]
+fn tetrachoric_corr(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
+    #[pyo3(from_py_with = extract_opt_f64_no_bool_py)] zero_add: Option<f64>,
+) -> PyResult<PyPolychoricResult> {
+    let xb = extract_bool_vec(x)?;
+    let yb = extract_bool_vec(y)?;
+    let fit = py
+        .detach(|| core_tetrachoric_corr(&xb, &yb, zero_add))
+        .map_err(so_err_to_py)?;
+    Ok(PyPolychoricResult { fit })
+}
+
+/// Estimate the two-step Olsson (1982) polyserial correlation between continuous `x_cont`
+/// and ordinal `y_ord`.
+#[pyfunction]
+#[pyo3(signature = (x_cont, y_ord))]
+fn polyserial_corr(
+    py: Python<'_>,
+    x_cont: &Bound<'_, PyAny>,
+    y_ord: &Bound<'_, PyAny>,
+) -> PyResult<PyPolyserialResult> {
+    let xh = Array1F64::extract(x_cont)?;
+    let xs = xh.as_slice()?;
+    let yu = recode_ordinal_dense(&extract_usize_vec_no_bool(y_ord, "y_ord")?);
+    let fit = py
+        .detach(|| core_polyserial_corr(xs, &yu))
+        .map_err(so_err_to_py)?;
+    Ok(PyPolyserialResult { fit })
+}
+
+/// Estimate the full $p \times p$ polychoric correlation matrix, thresholds, and joint
+/// asymptotic covariance matrix $\hat{\Gamma}$ from an $(N, p)$ ordinal integer matrix
+/// or a sequence of $p$ ordinal integer column vectors.
+#[pyfunction]
+#[pyo3(signature = (data, zero_add = None))]
+fn polychoric_matrix(
+    py: Python<'_>,
+    data: &Bound<'_, PyAny>,
+    #[pyo3(from_py_with = extract_opt_f64_no_bool_py)] zero_add: Option<f64>,
+) -> PyResult<PyPolychoricMatrixResult> {
+    if let Ok(mat_h) = Array2F64::extract(data) {
+        let mref = mat_h.as_mat_ref()?;
+        let fit = py
+            .detach(|| polychoric_matrix_from_mat(mref, zero_add))
+            .map_err(so_err_to_py)?;
+        return Ok(PyPolychoricMatrixResult { fit });
+    }
+    let iter = data.try_iter().map_err(|_| {
+        PyTypeError::new_err(
+            "`data` must be a 2D integer-valued ordinal matrix or sequence of 1D ordinal columns",
+        )
+    })?;
+    let mut cols: Vec<Vec<usize>> = Vec::new();
+    for item in iter {
+        let col_obj = item?;
+        cols.push(recode_ordinal_dense(&extract_usize_vec_no_bool(
+            &col_obj, "column",
+        )?));
+    }
+    let fit = py
+        .detach(|| core_polychoric_matrix(&cols, zero_add))
+        .map_err(so_err_to_py)?;
+    Ok(PyPolychoricMatrixResult { fit })
+}
+
+// ----------------------------------------------------------------------------
+// 2. Ordinal WLSMV SEM (`WlsmvSemResult`) & Missing-Data FIML SEM (`FimlSemResult`)
+// ----------------------------------------------------------------------------
+
+const WLSMV_SEM_MAPPING_KEYS: &[&str] = &[
+    "sem_fit",
+    "thresholds",
+    "polychoric_corr",
+    "gamma_corr",
+    "naive_chi2",
+    "shift_scale_a",
+    "shift_b",
+    "wlsmv_chi2",
+    "wlsmv_p_value",
+    "mv_df",
+    "mv_chi2",
+];
+
+/// Frozen ordinal WLSMV Structural Equation Modeling result handle returned by `fit_sem_wlsmv`.
+#[pyclass(
+    frozen,
+    mapping,
+    name = "WlsmvSemResult",
+    module = "statoxide.multivar"
+)]
+struct PyWlsmvSemResult {
+    fit: WlsmvSemFit,
+}
+
+impl PyReadonlyMapping for PyWlsmvSemResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(WLSMV_SEM_MAPPING_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item(
+            "sem_fit",
+            Py::new(
+                py,
+                PySemResult {
+                    fit: self.fit.sem_fit.clone(),
+                },
+            )?,
+        )?;
+        out.set_item(
+            "thresholds",
+            thresholds_to_pylist(py, &self.fit.thresholds)?,
+        )?;
+        out.set_item(
+            "polychoric_corr",
+            mat_to_pyarray2(py, self.fit.polychoric_corr.as_ref())?,
+        )?;
+        out.set_item(
+            "gamma_corr",
+            mat_to_pyarray2(py, self.fit.gamma_corr.as_ref())?,
+        )?;
+        out.set_item("naive_chi2", self.fit.naive_chi2)?;
+        out.set_item("shift_scale_a", self.fit.shift_scale_a)?;
+        out.set_item("shift_b", self.fit.shift_b)?;
+        out.set_item("wlsmv_chi2", self.fit.wlsmv_chi2)?;
+        out.set_item("wlsmv_p_value", self.fit.wlsmv_p_value)?;
+        out.set_item("mv_df", self.fit.mv_df)?;
+        out.set_item("mv_chi2", self.fit.mv_chi2)?;
+        Ok(out)
+    }
+}
+
+#[pymethods]
+impl PyWlsmvSemResult {
+    #[getter]
+    fn sem_fit(&self) -> PySemResult {
+        PySemResult {
+            fit: self.fit.sem_fit.clone(),
+        }
+    }
+    #[getter]
+    fn thresholds<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        thresholds_to_pylist(py, &self.fit.thresholds)
+    }
+    #[getter]
+    fn polychoric_corr<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.fit.polychoric_corr.as_ref())
+    }
+    #[getter]
+    fn gamma_corr<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.fit.gamma_corr.as_ref())
+    }
+    #[getter]
+    fn naive_chi2(&self) -> f64 {
+        self.fit.naive_chi2
+    }
+    #[getter]
+    fn shift_scale_a(&self) -> f64 {
+        self.fit.shift_scale_a
+    }
+    #[getter]
+    fn shift_b(&self) -> f64 {
+        self.fit.shift_b
+    }
+    #[getter]
+    fn wlsmv_chi2(&self) -> f64 {
+        self.fit.wlsmv_chi2
+    }
+    #[getter]
+    fn wlsmv_p_value(&self) -> f64 {
+        self.fit.wlsmv_p_value
+    }
+    #[getter]
+    fn mv_df(&self) -> f64 {
+        self.fit.mv_df
+    }
+    #[getter]
+    fn mv_chi2(&self) -> f64 {
+        self.fit.mv_chi2
+    }
+
+    fn summary(&self) -> PySummaryTable {
+        PySemResult {
+            fit: self.fit.sem_fit.clone(),
+        }
+        .summary()
+    }
+
+    #[pyo3(signature = (conf_int = false, level = 0.95))]
+    fn tidy<'py>(
+        &self,
+        py: Python<'py>,
+        conf_int: bool,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] level: f64,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        PySemResult {
+            fit: self.fit.sem_fit.clone(),
+        }
+        .build_tidy_dict(py, conf_int, level)
+    }
+
+    fn glance<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PySemResult {
+            fit: self.fit.sem_fit.clone(),
+        }
+        .glance(py)?;
+        out.set_item("naive_chi2", self.fit.naive_chi2)?;
+        out.set_item("wlsmv_chi2", self.fit.wlsmv_chi2)?;
+        out.set_item("wlsmv_p_value", self.fit.wlsmv_p_value)?;
+        out.set_item("shift_scale_a", self.fit.shift_scale_a)?;
+        out.set_item("shift_b", self.fit.shift_b)?;
+        Ok(out)
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "WlsmvSemResult(n_obs={}, df={}, wlsmv_chi2={:.4}, cfi={:.4}, rmsea={:.4})",
+            self.fit.sem_fit.n_obs,
+            self.fit.sem_fit.fit_indices.df,
+            self.fit.wlsmv_chi2,
+            self.fit.sem_fit.fit_indices.cfi,
+            self.fit.sem_fit.fit_indices.rmsea,
+        )
+    }
+}
+
+/// Fit an ordinal Structural Equation Model via WLSMV (Delta parameterization +
+/// polychoric correlations + Asparouhov–Muthén 2010 scaled-shifted $\chi^2$).
+#[pyfunction]
+#[pyo3(signature = (
+    formula,
+    data,
+    var_names = None,
+    max_iter = 1000,
+    tol = 1e-9,
+    std_lv = false,
+))]
+fn fit_sem_wlsmv(
+    py: Python<'_>,
+    formula: &str,
+    data: &Bound<'_, PyAny>,
+    var_names: Option<Vec<String>>,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] max_iter: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] tol: f64,
+    std_lv: bool,
+) -> PyResult<PyWlsmvSemResult> {
+    let spec = SemModelSpec::parse(formula).map_err(so_err_to_py)?;
+    let (mat, names) = extract_sem_raw_data(py, data, var_names, &spec)?;
+    let cfg = SemConfig {
+        estimator: SemEstimator::Wlsmv,
+        se_kind: SemSeKind::Robust,
+        std_lv,
+        max_iter,
+        tol,
+        missing: SemMissing::Listwise,
+    };
+    let fit = py
+        .detach(|| {
+            let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+            core_fit_wlsmv(&spec, mat.as_ref(), &name_refs, &cfg)
+        })
+        .map_err(so_err_to_py)?;
+    Ok(PyWlsmvSemResult { fit })
+}
+
+const FIML_SEM_MAPPING_KEYS: &[&str] = &[
+    "sem_fit",
+    "intercepts",
+    "intercept_std_errors",
+    "implied_means",
+    "h1_means",
+    "h1_cov",
+    "h1_log_likelihood",
+    "baseline_log_likelihood",
+    "n_patterns",
+];
+
+/// Frozen missing-data FIML Structural Equation Modeling result handle returned by `fit_sem_fiml`.
+#[pyclass(frozen, mapping, name = "FimlSemResult", module = "statoxide.multivar")]
+struct PyFimlSemResult {
+    fit: FimlSemFit,
+}
+
+impl PyReadonlyMapping for PyFimlSemResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(FIML_SEM_MAPPING_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item(
+            "sem_fit",
+            Py::new(
+                py,
+                PySemResult {
+                    fit: self.fit.sem_fit.clone(),
+                },
+            )?,
+        )?;
+        out.set_item("intercepts", PyArray1::from_slice(py, &self.fit.intercepts))?;
+        out.set_item(
+            "intercept_std_errors",
+            PyArray1::from_slice(py, &self.fit.intercept_std_errors),
+        )?;
+        out.set_item(
+            "implied_means",
+            PyArray1::from_slice(py, &self.fit.implied_means),
+        )?;
+        out.set_item("h1_means", PyArray1::from_slice(py, &self.fit.h1_means))?;
+        out.set_item("h1_cov", mat_to_pyarray2(py, self.fit.h1_cov.as_ref())?)?;
+        out.set_item("h1_log_likelihood", self.fit.h1_log_likelihood)?;
+        out.set_item("baseline_log_likelihood", self.fit.baseline_log_likelihood)?;
+        out.set_item("n_patterns", self.fit.n_patterns)?;
+        Ok(out)
+    }
+}
+
+#[pymethods]
+impl PyFimlSemResult {
+    #[getter]
+    fn sem_fit(&self) -> PySemResult {
+        PySemResult {
+            fit: self.fit.sem_fit.clone(),
+        }
+    }
+    #[getter]
+    fn intercepts<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.intercepts)
+    }
+    #[getter]
+    fn intercept_std_errors<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.intercept_std_errors)
+    }
+    #[getter]
+    fn implied_means<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.implied_means)
+    }
+    #[getter]
+    fn h1_means<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.h1_means)
+    }
+    #[getter]
+    fn h1_cov<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.fit.h1_cov.as_ref())
+    }
+    #[getter]
+    fn h1_log_likelihood(&self) -> f64 {
+        self.fit.h1_log_likelihood
+    }
+    #[getter]
+    fn baseline_log_likelihood(&self) -> f64 {
+        self.fit.baseline_log_likelihood
+    }
+    #[getter]
+    fn n_patterns(&self) -> usize {
+        self.fit.n_patterns
+    }
+
+    fn summary(&self) -> PySummaryTable {
+        PySemResult {
+            fit: self.fit.sem_fit.clone(),
+        }
+        .summary()
+    }
+
+    #[pyo3(signature = (conf_int = false, level = 0.95))]
+    fn tidy<'py>(
+        &self,
+        py: Python<'py>,
+        conf_int: bool,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] level: f64,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        PySemResult {
+            fit: self.fit.sem_fit.clone(),
+        }
+        .build_tidy_dict(py, conf_int, level)
+    }
+
+    fn glance<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PySemResult {
+            fit: self.fit.sem_fit.clone(),
+        }
+        .glance(py)?;
+        out.set_item("h1_log_likelihood", self.fit.h1_log_likelihood)?;
+        out.set_item("baseline_log_likelihood", self.fit.baseline_log_likelihood)?;
+        out.set_item("n_patterns", self.fit.n_patterns)?;
+        Ok(out)
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "FimlSemResult(n_obs={}, n_patterns={}, chi2={:.4}, cfi={:.4}, rmsea={:.4})",
+            self.fit.sem_fit.n_obs,
+            self.fit.n_patterns,
+            self.fit.sem_fit.fit_indices.chi2,
+            self.fit.sem_fit.fit_indices.cfi,
+            self.fit.sem_fit.fit_indices.rmsea,
+        )
+    }
+}
+
+/// Fit a Structural Equation Model with missing data (`NaN`) via Full Information Maximum
+/// Likelihood (FIML).
+#[pyfunction]
+#[pyo3(signature = (
+    formula,
+    data,
+    var_names = None,
+    max_iter = 1000,
+    tol = 1e-9,
+    std_lv = false,
+))]
+fn fit_sem_fiml(
+    py: Python<'_>,
+    formula: &str,
+    data: &Bound<'_, PyAny>,
+    var_names: Option<Vec<String>>,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] max_iter: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] tol: f64,
+    std_lv: bool,
+) -> PyResult<PyFimlSemResult> {
+    let spec = SemModelSpec::parse(formula).map_err(so_err_to_py)?;
+    let (mat, names) = extract_sem_raw_data(py, data, var_names, &spec)?;
+    let cfg = SemConfig {
+        estimator: SemEstimator::Ml,
+        se_kind: SemSeKind::Observed,
+        std_lv,
+        max_iter,
+        tol,
+        missing: SemMissing::Fiml,
+    };
+    let fit = py
+        .detach(|| {
+            let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+            core_fit_fiml(&spec, mat.as_ref(), &name_refs, &cfg)
+        })
+        .map_err(so_err_to_py)?;
+    Ok(PyFimlSemResult { fit })
+}
+
+// ----------------------------------------------------------------------------
+// 3. Multidimensional IRT (`MirtResult`, `fit_mirt`) & DIF (`DifResult`)
+// ----------------------------------------------------------------------------
+
+fn mirt_item_to_dict<'py>(py: Python<'py>, item: &MirtItemParams) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("item_type", item_type_label(item.item_type))?;
+    d.set_item("n_categories", item.n_categories)?;
+    d.set_item("slopes", PyArray1::from_slice(py, &item.slopes))?;
+    d.set_item("intercepts", PyArray1::from_slice(py, &item.intercepts))?;
+    d.set_item("guessing", item.guessing)?;
+    d.set_item("upper_asymptote", item.upper_asymptote)?;
+    d.set_item("difficulty", item.difficulty)?;
+    Ok(d)
+}
+
+fn mirt_items_to_pylist<'py>(
+    py: Python<'py>,
+    items: &[MirtItemParams],
+) -> PyResult<Bound<'py, PyList>> {
+    let list = PyList::empty(py);
+    for item in items {
+        list.append(mirt_item_to_dict(py, item)?)?;
+    }
+    Ok(list)
+}
+
+fn person_score_to_dict<'py>(
+    py: Python<'py>,
+    res: &PersonScoreResult,
+) -> PyResult<Bound<'py, PyDict>> {
+    let out = PyDict::new(py);
+    out.set_item("scores", mat_to_pyarray2(py, res.scores.as_ref())?)?;
+    out.set_item("std_errors", mat_to_pyarray2(py, res.std_errors.as_ref())?)?;
+    out.set_item("at_boundary", res.at_boundary.clone())?;
+    Ok(out)
+}
+
+fn item_fit_s_chi2_to_pylist<'py>(
+    py: Python<'py>,
+    rows: &[ItemFitSChi2],
+) -> PyResult<Bound<'py, PyList>> {
+    let list = PyList::empty(py);
+    for r in rows {
+        let d = PyDict::new(py);
+        d.set_item("item_index", r.item_index)?;
+        d.set_item("s_chi2", r.s_chi2)?;
+        d.set_item("df", r.df)?;
+        d.set_item("p_value", r.p_value)?;
+        d.set_item("n_bins", r.n_bins)?;
+        list.append(d)?;
+    }
+    Ok(list)
+}
+
+fn m2_fit_to_dict<'py>(py: Python<'py>, res: M2FitResult) -> PyResult<Bound<'py, PyDict>> {
+    let out = PyDict::new(py);
+    out.set_item("m2", res.m2)?;
+    out.set_item("df", res.df)?;
+    out.set_item("p_value", res.p_value)?;
+    out.set_item("rmsea2", res.rmsea2)?;
+    Ok(out)
+}
+
+const MIRT_MAPPING_KEYS: &[&str] = &[
+    "n_factors",
+    "n_items",
+    "n_obs",
+    "items",
+    "slopes",
+    "factor_cov",
+    "free_slope_mask",
+    "n_free_params",
+    "log_likelihood",
+    "aic",
+    "bic",
+    "algorithm",
+    "n_quad",
+    "converged",
+    "iterations",
+];
+
+/// Frozen Multidimensional IRT result handle returned by `fit_mirt`.
+#[pyclass(frozen, mapping, name = "MirtResult", module = "statoxide.multivar")]
+struct PyMirtResult {
+    fit: MirtFit,
+}
+
+impl PyMirtResult {
+    fn slopes_mat(&self) -> Mat<f64> {
+        Mat::from_fn(self.fit.n_items, self.fit.n_factors, |j, d| {
+            self.fit.items[j].slopes[d]
+        })
+    }
+}
+
+impl PyReadonlyMapping for PyMirtResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(MIRT_MAPPING_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let slopes = self.slopes_mat();
+        let out = PyDict::new(py);
+        out.set_item("n_factors", self.fit.n_factors)?;
+        out.set_item("n_items", self.fit.n_items)?;
+        out.set_item("n_obs", self.fit.n_obs)?;
+        out.set_item("items", mirt_items_to_pylist(py, &self.fit.items)?)?;
+        out.set_item("slopes", mat_to_pyarray2(py, slopes.as_ref())?)?;
+        out.set_item(
+            "factor_cov",
+            mat_to_pyarray2(py, self.fit.factor_cov.as_ref())?,
+        )?;
+        out.set_item("free_slope_mask", self.fit.free_slope_mask.clone())?;
+        out.set_item("n_free_params", self.fit.n_free_params)?;
+        out.set_item("log_likelihood", self.fit.log_likelihood)?;
+        out.set_item("aic", self.fit.aic)?;
+        out.set_item("bic", self.fit.bic)?;
+        out.set_item("algorithm", mirt_algorithm_label(self.fit.algorithm))?;
+        out.set_item("n_quad", self.fit.n_quad)?;
+        out.set_item("converged", self.fit.converged)?;
+        out.set_item("iterations", self.fit.iterations)?;
+        Ok(out)
+    }
+}
+
+#[pymethods]
+impl PyMirtResult {
+    #[getter]
+    fn n_factors(&self) -> usize {
+        self.fit.n_factors
+    }
+    #[getter]
+    fn n_items(&self) -> usize {
+        self.fit.n_items
+    }
+    #[getter]
+    fn n_obs(&self) -> usize {
+        self.fit.n_obs
+    }
+    #[getter]
+    fn items_params<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mirt_items_to_pylist(py, &self.fit.items)
+    }
+    #[getter]
+    fn slopes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let m = self.slopes_mat();
+        mat_to_pyarray2(py, m.as_ref())
+    }
+    #[getter]
+    fn factor_cov<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.fit.factor_cov.as_ref())
+    }
+    #[getter]
+    fn free_slope_mask(&self) -> Vec<Vec<bool>> {
+        self.fit.free_slope_mask.clone()
+    }
+    #[getter]
+    fn n_free_params(&self) -> usize {
+        self.fit.n_free_params
+    }
+    #[getter]
+    fn log_likelihood(&self) -> f64 {
+        self.fit.log_likelihood
+    }
+    #[getter]
+    fn aic(&self) -> f64 {
+        self.fit.aic
+    }
+    #[getter]
+    fn bic(&self) -> f64 {
+        self.fit.bic
+    }
+    #[getter]
+    fn algorithm(&self) -> &'static str {
+        mirt_algorithm_label(self.fit.algorithm)
+    }
+    #[getter]
+    fn n_quad(&self) -> usize {
+        self.fit.n_quad
+    }
+    #[getter]
+    fn converged(&self) -> bool {
+        self.fit.converged
+    }
+    #[getter]
+    fn iterations(&self) -> usize {
+        self.fit.iterations
+    }
+
+    #[pyo3(signature = (item_idx, theta))]
+    fn item_probs<'py>(
+        &self,
+        py: Python<'py>,
+        #[pyo3(from_py_with = extract_usize_no_bool_py)] item_idx: usize,
+        theta: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let th = Array1F64::extract(theta)?;
+        let ts = th.as_slice()?;
+        let probs = self.fit.item_probs(item_idx, ts).map_err(so_err_to_py)?;
+        Ok(vec_f64_to_pyarray1(py, probs))
+    }
+
+    #[pyo3(signature = (item_idx, theta))]
+    fn item_information<'py>(
+        &self,
+        py: Python<'py>,
+        #[pyo3(from_py_with = extract_usize_no_bool_py)] item_idx: usize,
+        theta: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let th = Array1F64::extract(theta)?;
+        let ts = th.as_slice()?;
+        let info = self
+            .fit
+            .item_information(item_idx, ts)
+            .map_err(so_err_to_py)?;
+        mat_to_pyarray2(py, info.as_ref())
+    }
+
+    #[pyo3(signature = (theta))]
+    fn test_information<'py>(
+        &self,
+        py: Python<'py>,
+        theta: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let th = Array1F64::extract(theta)?;
+        let ts = th.as_slice()?;
+        let info = self.fit.test_information(ts).map_err(so_err_to_py)?;
+        mat_to_pyarray2(py, info.as_ref())
+    }
+
+    #[pyo3(signature = (responses))]
+    fn score_eap<'py>(
+        &self,
+        py: Python<'py>,
+        responses: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let rm = Array2F64::extract(responses)?;
+        let rref = rm.as_mat_ref()?;
+        let res = py
+            .detach(|| self.fit.score_eap(rref))
+            .map_err(so_err_to_py)?;
+        person_score_to_dict(py, &res)
+    }
+
+    #[pyo3(signature = (responses))]
+    fn score_map<'py>(
+        &self,
+        py: Python<'py>,
+        responses: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let rm = Array2F64::extract(responses)?;
+        let rref = rm.as_mat_ref()?;
+        let res = py
+            .detach(|| self.fit.score_map(rref))
+            .map_err(so_err_to_py)?;
+        person_score_to_dict(py, &res)
+    }
+
+    #[pyo3(signature = (responses))]
+    fn score_mle<'py>(
+        &self,
+        py: Python<'py>,
+        responses: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let rm = Array2F64::extract(responses)?;
+        let rref = rm.as_mat_ref()?;
+        let res = py
+            .detach(|| self.fit.score_mle(rref))
+            .map_err(so_err_to_py)?;
+        person_score_to_dict(py, &res)
+    }
+
+    #[pyo3(signature = (responses))]
+    fn item_fit_s_chi2<'py>(
+        &self,
+        py: Python<'py>,
+        responses: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let rm = Array2F64::extract(responses)?;
+        let rref = rm.as_mat_ref()?;
+        let rows = py
+            .detach(|| self.fit.item_fit_s_chi2(rref))
+            .map_err(so_err_to_py)?;
+        item_fit_s_chi2_to_pylist(py, &rows)
+    }
+
+    #[pyo3(signature = (responses))]
+    fn m2_fit<'py>(
+        &self,
+        py: Python<'py>,
+        responses: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let rm = Array2F64::extract(responses)?;
+        let rref = rm.as_mat_ref()?;
+        let res = py.detach(|| self.fit.m2_fit(rref)).map_err(so_err_to_py)?;
+        m2_fit_to_dict(py, res)
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "MirtResult(n_factors={}, n_items={}, n_obs={}, algorithm='{}', log_likelihood={:.4}, converged={})",
+            self.fit.n_factors,
+            self.fit.n_items,
+            self.fit.n_obs,
+            mirt_algorithm_label(self.fit.algorithm),
+            self.fit.log_likelihood,
+            self.fit.converged,
+        )
+    }
+}
+
+/// Fit a Multidimensional Item Response Theory model (Rasch/1PL, 2PL, 3PL, 4PL, GRM, GPCM)
+/// via Bock–Aitkin Gauss–Hermite EM or Cai (2010) MHRM.
+#[pyfunction]
+#[pyo3(signature = (
+    responses,
+    n_factors = 1,
+    item_types = None,
+    algorithm = "em",
+    n_quad = None,
+    factor_mask = None,
+    estimate_factor_cov = false,
+    rasch_fixed_slope = true,
+    guessing_prior = Some((-1.386_294_361_119_890_6, 1.0)),
+    max_iter = 300,
+    tol = 1e-5,
+    mhrm_burnin = 80,
+    mhrm_iter = 200,
+    mhrm_avg = 80,
+    mhrm_step_power = 0.75,
+    seed = 42,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full MirtConfig options for EM and MHRM multidimensional IRT"
+)]
+fn fit_mirt(
+    py: Python<'_>,
+    responses: &Bound<'_, PyAny>,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] n_factors: usize,
+    item_types: Option<&Bound<'_, PyAny>>,
+    algorithm: &str,
+    #[pyo3(from_py_with = extract_opt_usize_no_bool_py)] n_quad: Option<usize>,
+    factor_mask: Option<&Bound<'_, PyAny>>,
+    estimate_factor_cov: bool,
+    rasch_fixed_slope: bool,
+    guessing_prior: Option<(f64, f64)>,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] max_iter: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] tol: f64,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] mhrm_burnin: usize,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] mhrm_iter: usize,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] mhrm_avg: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] mhrm_step_power: f64,
+    #[pyo3(from_py_with = extract_u64_no_bool_py)] seed: u64,
+) -> PyResult<PyMirtResult> {
+    let rm = Array2F64::extract(responses)?;
+    let rref = rm.as_mat_ref()?;
+    let mask = match factor_mask {
+        Some(obj) if !obj.is_none() => Some(extract_bool_matrix_2d(obj, "factor_mask")?),
+        _ => None,
+    };
+    let cfg = MirtConfig {
+        n_factors,
+        item_types: parse_mirt_item_types(item_types)?,
+        algorithm: parse_mirt_algorithm(algorithm)?,
+        n_quad,
+        factor_mask: mask,
+        estimate_factor_cov,
+        rasch_fixed_slope,
+        guessing_prior,
+        max_iter,
+        tol,
+        mhrm_burnin,
+        mhrm_iter,
+        mhrm_avg,
+        mhrm_step_power,
+        seed,
+    };
+    let fit = py
+        .detach(|| MirtModel::fit(rref, &cfg))
+        .map_err(so_err_to_py)?;
+    Ok(PyMirtResult { fit })
+}
+
+enum DifResultInner {
+    MantelHaenszel(Vec<MantelHaenszelDifRow>),
+    LikelihoodRatio {
+        dif_type: DifType,
+        rows: Vec<LrDifRow>,
+    },
+}
+
+const DIF_MAPPING_KEYS: &[&str] = &[
+    "method",
+    "dif_type",
+    "n_items",
+    "item_indices",
+    "statistics",
+    "df",
+    "p_values",
+    "p_values_adj",
+    "ets_flags",
+    "alpha_mh",
+    "delta_mh",
+    "log_alpha_se",
+    "rows",
+];
+
+/// Frozen Differential Item Functioning (DIF) result handle returned by
+/// `mantel_haenszel_dif` and `lr_dif`.
+#[pyclass(frozen, mapping, name = "DifResult", module = "statoxide.multivar")]
+struct PyDifResult {
+    inner: DifResultInner,
+}
+
+impl PyDifResult {
+    fn rows_pylist<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let list = PyList::empty(py);
+        match &self.inner {
+            DifResultInner::MantelHaenszel(rows) => {
+                for r in rows {
+                    let d = PyDict::new(py);
+                    d.set_item("item_index", r.item_index)?;
+                    d.set_item("alpha_mh", r.alpha_mh)?;
+                    d.set_item("delta_mh", r.delta_mh)?;
+                    d.set_item("log_alpha_se", r.log_alpha_se)?;
+                    d.set_item("chi2", r.chi2)?;
+                    d.set_item("p_value", r.p_value)?;
+                    d.set_item("ets_flag", ets_dif_flag_label(r.ets_flag))?;
+                    list.append(d)?;
+                }
+            }
+            DifResultInner::LikelihoodRatio { rows, .. } => {
+                for r in rows {
+                    let d = PyDict::new(py);
+                    d.set_item("item_index", r.item_index)?;
+                    d.set_item("g2", r.g2)?;
+                    d.set_item("df", r.df)?;
+                    d.set_item("p_value", r.p_value)?;
+                    d.set_item("p_value_adj", r.p_value_adj)?;
+                    list.append(d)?;
+                }
+            }
+        }
+        Ok(list)
+    }
+
+    fn method_str(&self) -> &'static str {
+        match &self.inner {
+            DifResultInner::MantelHaenszel(_) => "mantel_haenszel",
+            DifResultInner::LikelihoodRatio { .. } => "likelihood_ratio",
+        }
+    }
+
+    fn n_items_val(&self) -> usize {
+        match &self.inner {
+            DifResultInner::MantelHaenszel(rows) => rows.len(),
+            DifResultInner::LikelihoodRatio { rows, .. } => rows.len(),
+        }
+    }
+}
+
+impl PyReadonlyMapping for PyDifResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(DIF_MAPPING_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("method", self.method_str())?;
+        match &self.inner {
+            DifResultInner::MantelHaenszel(rows) => {
+                out.set_item("dif_type", py.None())?;
+                out.set_item("n_items", rows.len())?;
+                out.set_item(
+                    "item_indices",
+                    vec_usize_to_pyarray1(py, rows.iter().map(|r| r.item_index).collect())?,
+                )?;
+                out.set_item(
+                    "statistics",
+                    vec_f64_to_pyarray1(py, rows.iter().map(|r| r.chi2).collect()),
+                )?;
+                out.set_item("df", vec_usize_to_pyarray1(py, vec![1usize; rows.len()])?)?;
+                out.set_item(
+                    "p_values",
+                    vec_f64_to_pyarray1(py, rows.iter().map(|r| r.p_value).collect()),
+                )?;
+                out.set_item("p_values_adj", py.None())?;
+                let flags: Vec<&'static str> = rows
+                    .iter()
+                    .map(|r| ets_dif_flag_label(r.ets_flag))
+                    .collect();
+                out.set_item("ets_flags", flags)?;
+                out.set_item(
+                    "alpha_mh",
+                    vec_f64_to_pyarray1(py, rows.iter().map(|r| r.alpha_mh).collect()),
+                )?;
+                out.set_item(
+                    "delta_mh",
+                    vec_f64_to_pyarray1(py, rows.iter().map(|r| r.delta_mh).collect()),
+                )?;
+                out.set_item(
+                    "log_alpha_se",
+                    vec_f64_to_pyarray1(py, rows.iter().map(|r| r.log_alpha_se).collect()),
+                )?;
+            }
+            DifResultInner::LikelihoodRatio { dif_type, rows } => {
+                out.set_item("dif_type", dif_type_label(*dif_type))?;
+                out.set_item("n_items", rows.len())?;
+                out.set_item(
+                    "item_indices",
+                    vec_usize_to_pyarray1(py, rows.iter().map(|r| r.item_index).collect())?,
+                )?;
+                out.set_item(
+                    "statistics",
+                    vec_f64_to_pyarray1(py, rows.iter().map(|r| r.g2).collect()),
+                )?;
+                out.set_item(
+                    "df",
+                    vec_usize_to_pyarray1(py, rows.iter().map(|r| r.df).collect())?,
+                )?;
+                out.set_item(
+                    "p_values",
+                    vec_f64_to_pyarray1(py, rows.iter().map(|r| r.p_value).collect()),
+                )?;
+                out.set_item(
+                    "p_values_adj",
+                    vec_f64_to_pyarray1(py, rows.iter().map(|r| r.p_value_adj).collect()),
+                )?;
+                out.set_item("ets_flags", py.None())?;
+                out.set_item("alpha_mh", py.None())?;
+                out.set_item("delta_mh", py.None())?;
+                out.set_item("log_alpha_se", py.None())?;
+            }
+        }
+        out.set_item("rows", self.rows_pylist(py)?)?;
+        Ok(out)
+    }
+}
+
+#[pymethods]
+impl PyDifResult {
+    #[getter]
+    fn method(&self) -> &'static str {
+        self.method_str()
+    }
+    #[getter]
+    fn dif_type(&self) -> Option<&'static str> {
+        match &self.inner {
+            DifResultInner::MantelHaenszel(_) => None,
+            DifResultInner::LikelihoodRatio { dif_type, .. } => Some(dif_type_label(*dif_type)),
+        }
+    }
+    #[getter]
+    fn n_items(&self) -> usize {
+        self.n_items_val()
+    }
+    #[getter]
+    fn item_indices<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<i64>>> {
+        let idx = match &self.inner {
+            DifResultInner::MantelHaenszel(rows) => rows.iter().map(|r| r.item_index).collect(),
+            DifResultInner::LikelihoodRatio { rows, .. } => {
+                rows.iter().map(|r| r.item_index).collect()
+            }
+        };
+        vec_usize_to_pyarray1(py, idx)
+    }
+    #[getter]
+    fn statistics<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        let vals = match &self.inner {
+            DifResultInner::MantelHaenszel(rows) => rows.iter().map(|r| r.chi2).collect(),
+            DifResultInner::LikelihoodRatio { rows, .. } => rows.iter().map(|r| r.g2).collect(),
+        };
+        vec_f64_to_pyarray1(py, vals)
+    }
+    #[getter]
+    fn df<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<i64>>> {
+        let vals = match &self.inner {
+            DifResultInner::MantelHaenszel(rows) => vec![1usize; rows.len()],
+            DifResultInner::LikelihoodRatio { rows, .. } => rows.iter().map(|r| r.df).collect(),
+        };
+        vec_usize_to_pyarray1(py, vals)
+    }
+    #[getter]
+    fn p_values<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        let vals = match &self.inner {
+            DifResultInner::MantelHaenszel(rows) => rows.iter().map(|r| r.p_value).collect(),
+            DifResultInner::LikelihoodRatio { rows, .. } => {
+                rows.iter().map(|r| r.p_value).collect()
+            }
+        };
+        vec_f64_to_pyarray1(py, vals)
+    }
+    #[getter]
+    fn p_values_adj<'py>(&self, py: Python<'py>) -> Bound<'py, PyAny> {
+        match &self.inner {
+            DifResultInner::MantelHaenszel(_) => py.None().into_bound(py),
+            DifResultInner::LikelihoodRatio { rows, .. } => {
+                vec_f64_to_pyarray1(py, rows.iter().map(|r| r.p_value_adj).collect()).into_any()
+            }
+        }
+    }
+    #[getter]
+    fn ets_flags(&self) -> Option<Vec<&'static str>> {
+        match &self.inner {
+            DifResultInner::MantelHaenszel(rows) => Some(
+                rows.iter()
+                    .map(|r| ets_dif_flag_label(r.ets_flag))
+                    .collect(),
+            ),
+            DifResultInner::LikelihoodRatio { .. } => None,
+        }
+    }
+    #[getter]
+    fn alpha_mh<'py>(&self, py: Python<'py>) -> Bound<'py, PyAny> {
+        match &self.inner {
+            DifResultInner::MantelHaenszel(rows) => {
+                vec_f64_to_pyarray1(py, rows.iter().map(|r| r.alpha_mh).collect()).into_any()
+            }
+            DifResultInner::LikelihoodRatio { .. } => py.None().into_bound(py),
+        }
+    }
+    #[getter]
+    fn delta_mh<'py>(&self, py: Python<'py>) -> Bound<'py, PyAny> {
+        match &self.inner {
+            DifResultInner::MantelHaenszel(rows) => {
+                vec_f64_to_pyarray1(py, rows.iter().map(|r| r.delta_mh).collect()).into_any()
+            }
+            DifResultInner::LikelihoodRatio { .. } => py.None().into_bound(py),
+        }
+    }
+    #[getter]
+    fn log_alpha_se<'py>(&self, py: Python<'py>) -> Bound<'py, PyAny> {
+        match &self.inner {
+            DifResultInner::MantelHaenszel(rows) => {
+                vec_f64_to_pyarray1(py, rows.iter().map(|r| r.log_alpha_se).collect()).into_any()
+            }
+            DifResultInner::LikelihoodRatio { .. } => py.None().into_bound(py),
+        }
+    }
+    #[getter]
+    fn rows<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        self.rows_pylist(py)
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default)
+    }
+
+    fn __repr__(&self) -> String {
+        match &self.inner {
+            DifResultInner::MantelHaenszel(rows) => {
+                format!(
+                    "DifResult(method='mantel_haenszel', n_items={})",
+                    rows.len()
+                )
+            }
+            DifResultInner::LikelihoodRatio { dif_type, rows } => format!(
+                "DifResult(method='likelihood_ratio', dif_type='{}', n_items={})",
+                dif_type_label(*dif_type),
+                rows.len(),
+            ),
+        }
+    }
+}
+
+/// Mantel–Haenszel Differential Item Functioning (DIF) test for binary items.
+#[pyfunction]
+#[pyo3(signature = (responses, focal_mask, yates_correction = true))]
+fn mantel_haenszel_dif(
+    py: Python<'_>,
+    responses: &Bound<'_, PyAny>,
+    focal_mask: &Bound<'_, PyAny>,
+    yates_correction: bool,
+) -> PyResult<PyDifResult> {
+    let rm = Array2F64::extract(responses)?;
+    let rref = rm.as_mat_ref()?;
+    let fmask = extract_bool_vec(focal_mask)?;
+    let rows = py
+        .detach(|| core_mantel_haenszel_dif(rref, &fmask, yates_correction))
+        .map_err(so_err_to_py)?;
+    Ok(PyDifResult {
+        inner: DifResultInner::MantelHaenszel(rows),
+    })
+}
+
+/// Thissen et al. (1993) two-group likelihood-ratio Differential Item Functioning (DIF) test.
+#[pyfunction]
+#[pyo3(signature = (
+    responses,
+    focal_mask,
+    dif_type = "omnibus",
+    n_factors = 1,
+    item_types = None,
+    n_quad = None,
+    factor_mask = None,
+    rasch_fixed_slope = true,
+    guessing_prior = Some((-1.386_294_361_119_890_6, 1.0)),
+    max_iter = 300,
+    tol = 1e-5,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches MirtConfig and DifType options for two-group likelihood-ratio DIF"
+)]
+fn lr_dif(
+    py: Python<'_>,
+    responses: &Bound<'_, PyAny>,
+    focal_mask: &Bound<'_, PyAny>,
+    dif_type: &str,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] n_factors: usize,
+    item_types: Option<&Bound<'_, PyAny>>,
+    #[pyo3(from_py_with = extract_opt_usize_no_bool_py)] n_quad: Option<usize>,
+    factor_mask: Option<&Bound<'_, PyAny>>,
+    rasch_fixed_slope: bool,
+    guessing_prior: Option<(f64, f64)>,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] max_iter: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] tol: f64,
+) -> PyResult<PyDifResult> {
+    let rm = Array2F64::extract(responses)?;
+    let rref = rm.as_mat_ref()?;
+    let fmask = extract_bool_vec(focal_mask)?;
+    let dt = parse_dif_type(dif_type)?;
+    let mask = match factor_mask {
+        Some(obj) if !obj.is_none() => Some(extract_bool_matrix_2d(obj, "factor_mask")?),
+        _ => None,
+    };
+    let cfg = MirtConfig {
+        n_factors,
+        item_types: parse_mirt_item_types(item_types)?,
+        algorithm: MirtAlgorithm::Em,
+        n_quad,
+        factor_mask: mask,
+        estimate_factor_cov: false,
+        rasch_fixed_slope,
+        guessing_prior,
+        max_iter,
+        tol,
+        ..MirtConfig::default()
+    };
+    let rows = py
+        .detach(|| core_lr_dif(rref, &fmask, &cfg, dt))
+        .map_err(so_err_to_py)?;
+    Ok(PyDifResult {
+        inner: DifResultInner::LikelihoodRatio { dif_type: dt, rows },
+    })
+}
+
+// ============================================================================
 // Submodule registration
 // ============================================================================
 
@@ -3364,6 +5326,13 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     // Rich frozen model result handles
     sub.add_class::<PyPcaResult>()?;
     sub.add_class::<PySemResult>()?;
+    sub.add_class::<PyPolychoricResult>()?;
+    sub.add_class::<PyPolyserialResult>()?;
+    sub.add_class::<PyPolychoricMatrixResult>()?;
+    sub.add_class::<PyWlsmvSemResult>()?;
+    sub.add_class::<PyFimlSemResult>()?;
+    sub.add_class::<PyMirtResult>()?;
+    sub.add_class::<PyDifResult>()?;
     // PCA, Factor Analysis, CCA, PLS, FastICA
     sub.add_function(wrap_pyfunction!(fit_pca, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_randomized_pca, &sub)?)?;
@@ -3409,6 +5378,17 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_function(wrap_pyfunction!(mean_residual_life, &sub)?)?;
     sub.add_function(wrap_pyfunction!(hill_estimator, &sub)?)?;
     sub.add_function(wrap_pyfunction!(pickands_estimator, &sub)?)?;
+    // Wave C4 (Slice 3C): Polychoric, SEM WLSMV/FIML, MIRT & DIF
+    sub.add_function(wrap_pyfunction!(bivariate_normal_cdf, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(polychoric_corr, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(tetrachoric_corr, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(polyserial_corr, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(polychoric_matrix, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_sem_wlsmv, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_sem_fiml, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_mirt, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(mantel_haenszel_dif, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(lr_dif, &sub)?)?;
 
     parent.add_submodule(&sub)?;
     py.import("sys")?

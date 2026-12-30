@@ -900,6 +900,21 @@ impl CompiledGraph {
                 } => self.var_pool[beta_start..beta_start + n_feat]
                     .iter()
                     .any(|&c| has_sub[c]),
+                CompiledOp::OdeRk45Solve {
+                    y0_start,
+                    theta_start,
+                    state_dim,
+                    param_dim,
+                    ..
+                } => {
+                    self.var_pool[y0_start..y0_start + state_dim]
+                        .iter()
+                        .any(|&c| has_sub[c])
+                        || self.var_pool[theta_start..theta_start + param_dim]
+                            .iter()
+                            .any(|&c| has_sub[c])
+                }
+                CompiledOp::OdeRk45Extract { solve_node, .. } => has_sub[solve_node],
             };
         }
 
@@ -1106,6 +1121,32 @@ impl CompiledGraph {
                         }
                     }
                 }
+                CompiledOp::OdeRk45Solve {
+                    y0_start,
+                    theta_start,
+                    state_dim,
+                    param_dim,
+                    ..
+                } => {
+                    for &c in &self.var_pool[y0_start..y0_start + state_dim] {
+                        live[c] = true;
+                        if has_sub[c] {
+                            needs_dep[c] = true;
+                        }
+                    }
+                    for &c in &self.var_pool[theta_start..theta_start + param_dim] {
+                        live[c] = true;
+                        if has_sub[c] {
+                            needs_dep[c] = true;
+                        }
+                    }
+                }
+                CompiledOp::OdeRk45Extract { solve_node, .. } => {
+                    live[solve_node] = true;
+                    if prop && has_sub[solve_node] {
+                        needs_dep[solve_node] = true;
+                    }
+                }
             }
         }
 
@@ -1296,6 +1337,23 @@ impl CompiledGraph {
                         }
                     }
                 }
+                CompiledOp::OdeRk45Solve {
+                    y0_start,
+                    theta_start,
+                    state_dim,
+                    param_dim,
+                    ..
+                } => {
+                    let mut u = DepSet::Empty;
+                    for &c in &self.var_pool[y0_start..y0_start + state_dim] {
+                        u.union_with(&deps[c]);
+                    }
+                    for &c in &self.var_pool[theta_start..theta_start + param_dim] {
+                        u.union_with(&deps[c]);
+                    }
+                    emit_self_clique(&u, d_u, &mut scratch_a, &mut lower_off);
+                }
+                CompiledOp::OdeRk45Extract { .. } => {}
             }
 
             // Propagate dependency set ONLY if a downstream nonlinear consumer needs it.
@@ -1414,6 +1472,23 @@ impl CompiledGraph {
                     }
                     u
                 }
+                CompiledOp::OdeRk45Solve {
+                    y0_start,
+                    theta_start,
+                    state_dim,
+                    param_dim,
+                    ..
+                } => {
+                    let mut u = DepSet::Empty;
+                    for &c in &self.var_pool[y0_start..y0_start + state_dim] {
+                        u.union_with(&deps[c]);
+                    }
+                    for &c in &self.var_pool[theta_start..theta_start + param_dim] {
+                        u.union_with(&deps[c]);
+                    }
+                    u
+                }
+                CompiledOp::OdeRk45Extract { solve_node, .. } => deps[solve_node].clone(),
             };
             deps[idx] = out_dep;
         }

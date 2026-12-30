@@ -16,27 +16,40 @@ use pyo3::exceptions::{
 };
 use pyo3::prelude::*;
 use pyo3::types::{PyCapsule, PyDict, PyIterator, PyList};
+use so_autodiff::{
+    OdeAdjointResult, OdeConfig, OdeForwardSensResult, OdeSolution, OdeSystem, QuadConfig,
+    QuadDomain, QuadResult, ode_rk45 as core_ode_rk45, ode_rk45_adjoint as core_ode_rk45_adjoint,
+    ode_rk45_forward_sens as core_ode_rk45_forward_sens, quad_gk15 as core_quad_gk15,
+    quad_gk15_adaptive as core_quad_gk15_adaptive,
+};
 use so_bayes::{
-    AdviConfig, AdviMode, AdviResult, ArdBaseKernel, AutoScalePrior, BayesFactorResult,
-    BayesFamily, BayesFormulaConfig, BayesFormulaModel, BayesLinearConfig, BayesLogisticConfig,
-    BayesRegressionResult, BhCalibrationConfig, BhCalibrationResult, CalibrationFailure,
-    CompiledBayesModel, ExactGp, ExactGpConfig, ExactGpFit, GpKernel, GpPrediction,
+    AbcDistance, AbcKernel, AdviConfig, AdviMode, AdviResult, ArdBaseKernel, AutoScalePrior,
+    BayesFactorResult, BayesFamily, BayesFormulaConfig, BayesFormulaModel, BayesLinearConfig,
+    BayesLogisticConfig, BayesRegressionResult, BhCalibrationConfig, BhCalibrationResult,
+    CalibrationFailure, ClosureAbcTarget, CompiledBayesModel, CompoundInferenceData,
+    CompoundNutsGibbsConfig, CompoundTarget, DiscreteDomain, DiscreteGibbsConfig,
+    DiscreteGibbsResult, DiscreteGibbsTarget, DiscreteKernelKind, DiscreteParamDiagnostics,
+    DiscreteScanOrder, ExactGp, ExactGpConfig, ExactGpFit, GpKernel, GpPrediction,
     HierarchicalNormalConfig, HmcConfig, HsgpConfig, HsgpFit, HsgpHandle, HsgpKernel, HsgpModel,
     HsgpPriorSpec, InferenceData, LaplaceConfig, LaplaceResult, LogDensity, LooPitConfig,
     LooPitResult, MarkovKernel1d, MassMatrixKind, MclmcConfig, MetropolisConfig, ModelBuilder,
     ModelComparisonResult, NutsConfig, Param, ParamSummary, PathfinderConfig, PathfinderResult,
     PredictiveSamples, PsisLooResult, QuasiseparableGp1d, QuasiseparableGp1dConfig,
     QuasiseparableGp1dFit, RandomEffectsParam, ReferenceMoments, SavageDickeyResult, SbcConfig,
-    SbcResult, SigmaPrior, SliceConfig, SmcConfig, SmcKernel, SmcResult, SparseGp, SparseGpConfig,
-    SparseGpFit, SparseGpMethod, SparseLaplaceConfig, SparseLaplaceEval, SparseLaplaceResult,
-    TestedMoment, WaicResult, WalnutsConfig, WeightMethod,
+    SbcResult, SigmaPrior, SliceConfig, SmcAbcConfig, SmcAbcResult, SmcAbcStopReason, SmcConfig,
+    SmcKernel, SmcResult, SparseGp, SparseGpConfig, SparseGpFit, SparseGpMethod,
+    SparseLaplaceConfig, SparseLaplaceEval, SparseLaplaceResult, TestedMoment, WaicResult,
+    WalnutsConfig, WeightMethod, sample_compound_nuts_gibbs as core_sample_compound_nuts_gibbs,
+    sample_discrete_gibbs as core_sample_discrete_gibbs, sample_smc_abc as core_sample_smc_abc,
 };
-use so_core::SoRng;
+use so_core::{ConfigBuilder, SoError, SoResult, SoRng};
+use so_linalg::Mat;
 
 use crate::arrow_bridge::{export_inference_data_arrow_stream, extract_table};
+use crate::infer::PyPosteriorEstimate;
 use crate::numpy_bridge::{
     Array1F64, Array2F64, extract_design_2d, extract_i64_vec, mat_to_pyarray2, reject_numpy_masked,
-    vec_f64_to_pyarray1, vec_usize_to_pyarray1, vec_vec_f64_to_pyarray2,
+    vec_f64_to_pyarray1, vec_i64_to_pyarray1, vec_usize_to_pyarray1, vec_vec_f64_to_pyarray2,
 };
 use crate::result_common::{
     PyReadonlyMapping, PySummaryTable, extract_design_2d_no_bool, extract_f64_no_bool_py,
@@ -2659,6 +2672,15 @@ impl PyInferenceData {
             Err(err) if err.is_instance_of::<PyTypeError>(py) => from_dict.call((), Some(&groups)),
             Err(err) => Err(err),
         }
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "InferenceData(n_chains={}, n_draws={}, n_params={})",
+            self.idata.n_chains,
+            self.idata.n_draws,
+            self.idata.param_names.len()
+        )
     }
 }
 
@@ -7336,6 +7358,2261 @@ fn sparse_gp_objective_and_grad<'py>(
 }
 
 // ============================================================================
+// Wave C3/D1: SMC-ABC, Discrete Gibbs, Compound NUTS+Gibbs, Quad GK15 & ODE RK45
+// ============================================================================
+
+fn parse_abc_kernel(name: &str) -> PyResult<AbcKernel> {
+    match name.to_ascii_lowercase().as_str() {
+        "uniform" | "uniform_indicator" | "uniform-indicator" | "indicator" => {
+            Ok(AbcKernel::UniformIndicator)
+        }
+        "gaussian" | "normal" => Ok(AbcKernel::Gaussian),
+        "epanechnikov" => Ok(AbcKernel::Epanechnikov),
+        other => Err(PyValueError::new_err(format!(
+            "invalid ABC kernel `{other}` (expected 'uniform_indicator', 'gaussian', or 'epanechnikov')"
+        ))),
+    }
+}
+
+fn parse_abc_distance(
+    name: &str,
+    scales: Option<&Bound<'_, PyAny>>,
+    use_mad: bool,
+    cov: Option<&Bound<'_, PyAny>>,
+) -> PyResult<AbcDistance> {
+    match name.to_ascii_lowercase().as_str() {
+        "euclidean" => Ok(AbcDistance::Euclidean),
+        "weighted" | "weighted_euclidean" | "weighted-euclidean" => {
+            let sc = match scales.filter(|o| !o.is_none()) {
+                Some(obj) => Some(extract_f64_vec_no_bool(obj, "distance_scales")?),
+                None => None,
+            };
+            Ok(AbcDistance::WeightedEuclidean {
+                scales: sc,
+                use_mad,
+            })
+        }
+        "mahalanobis" => {
+            let cov_mat = match cov.filter(|o| !o.is_none()) {
+                Some(obj) => {
+                    let ch = extract_design_2d_no_bool(obj, "distance_cov")?;
+                    let cr = ch.as_mat_ref()?;
+                    Some(Mat::from_fn(cr.nrows(), cr.ncols(), |r, c| cr[(r, c)]))
+                }
+                None => None,
+            };
+            Ok(AbcDistance::Mahalanobis { cov: cov_mat })
+        }
+        other => Err(PyValueError::new_err(format!(
+            "invalid ABC distance `{other}` (expected 'euclidean', 'weighted_euclidean', or 'mahalanobis')"
+        ))),
+    }
+}
+
+fn abc_stop_reason_label(r: SmcAbcStopReason) -> &'static str {
+    match r {
+        SmcAbcStopReason::ReachedTargetTolerance => "reached_target_tolerance",
+        SmcAbcStopReason::LowAcceptanceRate => "low_acceptance_rate",
+        SmcAbcStopReason::ToleranceStalled => "tolerance_stalled",
+        SmcAbcStopReason::MaxStagesReached => "max_stages_reached",
+    }
+}
+
+const SMC_ABC_RESULT_KEYS: &[&str] = &[
+    "idata",
+    "epsilon_schedule",
+    "ess_history",
+    "accept_rate_history",
+    "final_distances",
+    "final_weights",
+    "stop_reason",
+];
+
+/// Frozen adaptive Sequential Monte Carlo Approximate Bayesian Computation (SMC-ABC) result handle.
+#[pyclass(
+    frozen,
+    skip_from_py_object,
+    name = "SmcAbcResult",
+    module = "statoxide.bayes"
+)]
+#[derive(Clone)]
+struct PySmcAbcResult {
+    inner: SmcAbcResult,
+}
+
+impl PyReadonlyMapping for PySmcAbcResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(SMC_ABC_RESULT_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item(
+            "idata",
+            Py::new(py, PyInferenceData::from_idata(self.inner.draws.clone()))?,
+        )?;
+        out.set_item("epsilon_schedule", self.inner.epsilon_schedule.clone())?;
+        out.set_item("ess_history", self.inner.ess_history.clone())?;
+        out.set_item(
+            "accept_rate_history",
+            self.inner.accept_rate_history.clone(),
+        )?;
+        out.set_item(
+            "final_distances",
+            vec_vec_f64_to_pyarray2(py, &self.inner.final_distances)?,
+        )?;
+        out.set_item(
+            "final_weights",
+            vec_vec_f64_to_pyarray2(py, &self.inner.final_weights)?,
+        )?;
+        let reasons: Vec<&'static str> = self
+            .inner
+            .stop_reason
+            .iter()
+            .copied()
+            .map(abc_stop_reason_label)
+            .collect();
+        out.set_item("stop_reason", reasons)?;
+        Ok(out)
+    }
+}
+
+#[pymethods]
+impl PySmcAbcResult {
+    #[getter]
+    fn idata(&self) -> PyInferenceData {
+        PyInferenceData::from_idata(self.inner.draws.clone())
+    }
+
+    #[getter]
+    fn epsilon_schedule(&self) -> Vec<Vec<f64>> {
+        self.inner.epsilon_schedule.clone()
+    }
+
+    #[getter]
+    fn ess_history(&self) -> Vec<Vec<f64>> {
+        self.inner.ess_history.clone()
+    }
+
+    #[getter]
+    fn accept_rate_history(&self) -> Vec<Vec<f64>> {
+        self.inner.accept_rate_history.clone()
+    }
+
+    #[getter]
+    fn final_distances<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        vec_vec_f64_to_pyarray2(py, &self.inner.final_distances)
+    }
+
+    #[getter]
+    fn final_weights<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        vec_vec_f64_to_pyarray2(py, &self.inner.final_weights)
+    }
+
+    #[getter]
+    fn stop_reason(&self) -> Vec<&'static str> {
+        self.inner
+            .stop_reason
+            .iter()
+            .copied()
+            .map(abc_stop_reason_label)
+            .collect()
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default.as_ref())
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "SmcAbcResult(n_chains={}, n_particles={})",
+            self.inner.draws.n_chains, self.inner.draws.n_draws
+        )
+    }
+}
+
+/// Adaptive Sequential Monte Carlo Approximate Bayesian Computation (Del Moral-Doucet-Jasra 2012).
+///
+/// Callbacks:
+/// - `sample_prior(seed: int) -> 1D float array` (length `dim`)
+/// - `log_prior(z: 1D float array) -> float`
+/// - `simulate(z: 1D float array, seed: int) -> 1D float array` (length `len(observed_summary)`)
+#[pyfunction]
+#[pyo3(signature = (
+    dim,
+    observed_summary,
+    sample_prior,
+    log_prior,
+    simulate,
+    *,
+    param_names = None,
+    n_chains = 2,
+    n_particles = 500,
+    n_replicates = 1,
+    ess_reduction_factor = 0.5,
+    resample_threshold = 0.5,
+    eps_target = 1e-2,
+    n_rejuvenation_steps = 5,
+    min_accept_rate = 0.01,
+    max_stages = 100,
+    distance = "euclidean",
+    distance_scales = None,
+    use_mad = true,
+    distance_cov = None,
+    kernel = "uniform_indicator",
+    seed = 42,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors full SmcAbcConfig and ClosureAbcTarget Python surface"
+)]
+fn sample_smc_abc(
+    py: Python<'_>,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] dim: usize,
+    observed_summary: &Bound<'_, PyAny>,
+    sample_prior: &Bound<'_, PyAny>,
+    log_prior: &Bound<'_, PyAny>,
+    simulate: &Bound<'_, PyAny>,
+    param_names: Option<Vec<String>>,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] n_chains: usize,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] n_particles: usize,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] n_replicates: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] ess_reduction_factor: f64,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] resample_threshold: f64,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] eps_target: f64,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] n_rejuvenation_steps: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] min_accept_rate: f64,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] max_stages: usize,
+    distance: &str,
+    distance_scales: Option<&Bound<'_, PyAny>>,
+    #[pyo3(from_py_with = extract_strict_bool_py)] use_mad: bool,
+    distance_cov: Option<&Bound<'_, PyAny>>,
+    kernel: &str,
+    #[pyo3(from_py_with = extract_u64_no_bool_py)] seed: u64,
+) -> PyResult<PySmcAbcResult> {
+    if !sample_prior.is_callable() || !log_prior.is_callable() || !simulate.is_callable() {
+        return Err(PyTypeError::new_err(
+            "sample_prior, log_prior, and simulate must all be callable",
+        ));
+    }
+    let obs = extract_f64_vec_no_bool(observed_summary, "observed_summary")?;
+    let dist_enum = parse_abc_distance(distance, distance_scales, use_mad, distance_cov)?;
+    let kern_enum = parse_abc_kernel(kernel)?;
+    let cfg = SmcAbcConfig::builder()
+        .with_n_chains(n_chains)
+        .with_n_particles(n_particles)
+        .with_n_replicates(n_replicates)
+        .with_ess_reduction_factor(ess_reduction_factor)
+        .with_resample_threshold(resample_threshold)
+        .with_eps_target(eps_target)
+        .with_n_rejuvenation_steps(n_rejuvenation_steps)
+        .with_min_accept_rate(min_accept_rate)
+        .with_max_stages(max_stages)
+        .with_distance(dist_enum)
+        .with_kernel(kern_enum)
+        .with_seed(seed)
+        .build()
+        .map_err(so_err_to_py)?;
+
+    let sp_py: Py<PyAny> = sample_prior.clone().unbind();
+    let lp_py: Py<PyAny> = log_prior.clone().unbind();
+    let sim_py: Py<PyAny> = simulate.clone().unbind();
+
+    let mut target = ClosureAbcTarget::new(
+        dim,
+        obs,
+        move |rng: &mut SoRng| -> SoResult<Vec<f64>> {
+            let sub_seed = rng.next_u64();
+            Python::attach(|py_in| {
+                let res = sp_py
+                    .bind(py_in)
+                    .call1((sub_seed,))
+                    .map_err(|e| SoError::InvalidInput(format!("sample_prior failed: {e}")))?;
+                extract_f64_vec_no_bool(&res, "sample_prior")
+                    .map_err(|e| SoError::InvalidInput(format!("sample_prior output invalid: {e}")))
+            })
+        },
+        move |z: &[f64]| -> SoResult<f64> {
+            Python::attach(|py_in| {
+                let z_arr = PyArray1::from_slice(py_in, z);
+                let res = lp_py
+                    .bind(py_in)
+                    .call1((z_arr,))
+                    .map_err(|e| SoError::InvalidInput(format!("log_prior failed: {e}")))?;
+                res.extract::<f64>()
+                    .map_err(|e| SoError::InvalidInput(format!("log_prior must return float: {e}")))
+            })
+        },
+        move |z: &[f64], rng: &mut SoRng, out: &mut [f64]| -> SoResult<()> {
+            let sub_seed = rng.next_u64();
+            Python::attach(|py_in| {
+                let z_arr = PyArray1::from_slice(py_in, z);
+                let res = sim_py
+                    .bind(py_in)
+                    .call1((z_arr, sub_seed))
+                    .map_err(|e| SoError::InvalidInput(format!("simulate failed: {e}")))?;
+                let v = extract_f64_vec_no_bool(&res, "simulate")
+                    .map_err(|e| SoError::InvalidInput(format!("simulate output invalid: {e}")))?;
+                if v.len() != out.len() {
+                    return Err(SoError::DimensionMismatch {
+                        context: "simulate summary output".to_owned(),
+                        expected: out.len(),
+                        actual: v.len(),
+                    });
+                }
+                out.copy_from_slice(&v);
+                Ok(())
+            })
+        },
+    )
+    .map_err(so_err_to_py)?;
+
+    if let Some(names) = param_names {
+        target = target.with_names(names).map_err(so_err_to_py)?;
+    }
+
+    let inner = py
+        .detach(|| core_sample_smc_abc(&target, &cfg))
+        .map_err(so_err_to_py)?;
+    Ok(PySmcAbcResult { inner })
+}
+
+// ---- Discrete Gibbs & Compound NUTS + Discrete Gibbs ----
+
+fn parse_discrete_kernel(name: &str) -> PyResult<DiscreteKernelKind> {
+    match name.to_ascii_lowercase().as_str() {
+        "standard" | "standard_gibbs" | "standard-gibbs" | "gibbs" => {
+            Ok(DiscreteKernelKind::StandardGibbs)
+        }
+        "metropolized" | "metropolized_gibbs" | "metropolized-gibbs" | "mg" => {
+            Ok(DiscreteKernelKind::MetropolizedGibbs)
+        }
+        other => Err(PyValueError::new_err(format!(
+            "invalid discrete kernel `{other}` (expected 'standard_gibbs' or 'metropolized_gibbs')"
+        ))),
+    }
+}
+
+fn parse_discrete_scan_order(name: &str) -> PyResult<DiscreteScanOrder> {
+    match name.to_ascii_lowercase().as_str() {
+        "systematic" => Ok(DiscreteScanOrder::Systematic),
+        "random_permutation" | "random-permutation" | "permutation" => {
+            Ok(DiscreteScanOrder::RandomPermutation)
+        }
+        "random_coordinate" | "random-coordinate" | "random" => {
+            Ok(DiscreteScanOrder::RandomCoordinate)
+        }
+        other => Err(PyValueError::new_err(format!(
+            "invalid discrete scan_order `{other}` (expected 'systematic', 'random_permutation', or 'random_coordinate')"
+        ))),
+    }
+}
+
+fn parse_single_discrete_domain(obj: &Bound<'_, PyAny>) -> PyResult<DiscreteDomain> {
+    if let Ok(s) = obj.extract::<String>() {
+        return match s.to_ascii_lowercase().as_str() {
+            "binary" | "bool" | "bernoulli" => Ok(DiscreteDomain::Binary),
+            other => Err(PyValueError::new_err(format!(
+                "invalid discrete domain string `{other}` (expected 'binary', int k, (low, high) tuple, or dict)"
+            ))),
+        };
+    }
+    if let Ok(d) = obj.cast::<PyDict>() {
+        let kind_obj = d
+            .get_item("kind")?
+            .ok_or_else(|| PyValueError::new_err("discrete domain dict requires key 'kind'"))?;
+        let kind = kind_obj.extract::<String>()?;
+        return match kind.to_ascii_lowercase().as_str() {
+            "binary" => Ok(DiscreteDomain::Binary),
+            "categorical" | "finite_categorical" => {
+                let k_obj = d
+                    .get_item("k")?
+                    .ok_or_else(|| PyValueError::new_err("categorical domain requires key 'k'"))?;
+                let k = extract_usize_no_bool_py(&k_obj)?;
+                Ok(DiscreteDomain::FiniteCategorical { k })
+            }
+            "bounded_int" | "int" | "range" => {
+                let lo_obj = d.get_item("low")?.ok_or_else(|| {
+                    PyValueError::new_err("bounded_int domain requires key 'low'")
+                })?;
+                let hi_obj = d.get_item("high")?.ok_or_else(|| {
+                    PyValueError::new_err("bounded_int domain requires key 'high'")
+                })?;
+                if is_py_or_np_bool(&lo_obj) || is_py_or_np_bool(&hi_obj) {
+                    return Err(PyTypeError::new_err(
+                        "bounded_int low/high must be integers, not bool",
+                    ));
+                }
+                let low = lo_obj.extract::<i64>()?;
+                let high = hi_obj.extract::<i64>()?;
+                Ok(DiscreteDomain::BoundedInt { low, high })
+            }
+            other => Err(PyValueError::new_err(format!(
+                "invalid discrete domain kind `{other}`"
+            ))),
+        };
+    }
+    if !is_py_or_np_bool(obj)
+        && let Ok(k) = obj.extract::<usize>()
+    {
+        return Ok(DiscreteDomain::FiniteCategorical { k });
+    }
+    if let Ok(pair) = obj.extract::<(i64, i64)>() {
+        return Ok(DiscreteDomain::BoundedInt {
+            low: pair.0,
+            high: pair.1,
+        });
+    }
+    Err(PyTypeError::new_err(
+        "each discrete domain must be 'binary', an integer k, a (low, high) tuple, or a dict",
+    ))
+}
+
+fn parse_discrete_domains(obj: &Bound<'_, PyAny>) -> PyResult<Vec<DiscreteDomain>> {
+    let iter = obj
+        .try_iter()
+        .map_err(|_| PyTypeError::new_err("domains must be a sequence of discrete domain specs"))?;
+    let mut out = Vec::new();
+    for item in iter {
+        out.push(parse_single_discrete_domain(&item?)?);
+    }
+    Ok(out)
+}
+
+fn discrete_domains_to_pylist<'py>(
+    py: Python<'py>,
+    domains: &[DiscreteDomain],
+) -> PyResult<Bound<'py, PyList>> {
+    let list = PyList::empty(py);
+    for dom in domains {
+        let d = PyDict::new(py);
+        match *dom {
+            DiscreteDomain::Binary => {
+                d.set_item("kind", "binary")?;
+                d.set_item("cardinality", 2usize)?;
+            }
+            DiscreteDomain::FiniteCategorical { k } => {
+                d.set_item("kind", "finite_categorical")?;
+                d.set_item("k", k)?;
+                d.set_item("cardinality", k)?;
+            }
+            DiscreteDomain::BoundedInt { low, high } => {
+                d.set_item("kind", "bounded_int")?;
+                d.set_item("low", low)?;
+                d.set_item("high", high)?;
+                d.set_item("cardinality", dom.cardinality())?;
+            }
+        }
+        list.append(d)?;
+    }
+    Ok(list)
+}
+
+fn discrete_diag_to_pylist<'py>(
+    py: Python<'py>,
+    diags: &[DiscreteParamDiagnostics],
+) -> PyResult<Bound<'py, PyList>> {
+    let list = PyList::empty(py);
+    for dg in diags {
+        let d = PyDict::new(py);
+        d.set_item("name", dg.name.as_str())?;
+        d.set_item("values", vec_i64_to_pyarray1(py, dg.values.clone()))?;
+        d.set_item(
+            "marginal_probs",
+            vec_f64_to_pyarray1(py, dg.marginal_probs.clone()),
+        )?;
+        d.set_item(
+            "chain_marginal_probs",
+            vec_vec_f64_to_pyarray2(py, &dg.chain_marginal_probs)?,
+        )?;
+        d.set_item("mode", dg.mode)?;
+        d.set_item("posterior_entropy", dg.posterior_entropy)?;
+        d.set_item("switch_rate", dg.switch_rate)?;
+        d.set_item(
+            "chain_switch_rates",
+            vec_f64_to_pyarray1(py, dg.chain_switch_rates.clone()),
+        )?;
+        d.set_item("max_indicator_r_hat", dg.max_indicator_r_hat)?;
+        d.set_item("min_indicator_ess", dg.min_indicator_ess)?;
+        list.append(d)?;
+    }
+    Ok(list)
+}
+
+fn discrete_draws_to_pyarray3<'py>(
+    py: Python<'py>,
+    draws: &[Vec<Vec<i64>>],
+) -> PyResult<Bound<'py, PyArray3<i64>>> {
+    let n_chains = draws.len();
+    let n_draws = draws.first().map_or(0, Vec::len);
+    let n_params = draws.first().and_then(|c| c.first()).map_or(0, Vec::len);
+    let mut flat = Vec::with_capacity(n_chains * n_draws * n_params);
+    for ch in draws {
+        for row in ch {
+            flat.extend_from_slice(row);
+        }
+    }
+    PyArray1::from_vec(py, flat).reshape([n_chains, n_draws, n_params])
+}
+
+struct PyDiscreteTargetAdapter {
+    domains: Vec<DiscreteDomain>,
+    names: Vec<String>,
+    logp_cond: Py<PyAny>,
+}
+
+impl DiscreteGibbsTarget for PyDiscreteTargetAdapter {
+    fn domains(&self) -> &[DiscreteDomain] {
+        &self.domains
+    }
+
+    fn param_names(&self) -> Vec<String> {
+        self.names.clone()
+    }
+
+    fn logp_conditional(&self, coord: usize, candidate_val: i64, state: &[i64]) -> SoResult<f64> {
+        Python::attach(|py_in| {
+            let st_arr = PyArray1::from_slice(py_in, state);
+            let res = self
+                .logp_cond
+                .bind(py_in)
+                .call1((coord, candidate_val, st_arr))
+                .map_err(|e| SoError::InvalidInput(format!("logp_conditional failed: {e}")))?;
+            res.extract::<f64>().map_err(|e| {
+                SoError::InvalidInput(format!("logp_conditional must return float: {e}"))
+            })
+        })
+    }
+}
+
+const DISCRETE_GIBBS_KEYS: &[&str] = &[
+    "param_names",
+    "domains",
+    "n_chains",
+    "n_draws",
+    "n_warmup",
+    "draws",
+    "diagnostics",
+    "switch_counts",
+];
+
+/// Frozen standalone discrete Gibbs / Metropolized Gibbs sampling result handle.
+#[pyclass(
+    frozen,
+    skip_from_py_object,
+    name = "DiscreteGibbsResult",
+    module = "statoxide.bayes"
+)]
+#[derive(Clone)]
+struct PyDiscreteGibbsResult {
+    inner: DiscreteGibbsResult,
+}
+
+impl PyReadonlyMapping for PyDiscreteGibbsResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(DISCRETE_GIBBS_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("param_names", self.inner.param_names.clone())?;
+        out.set_item(
+            "domains",
+            discrete_domains_to_pylist(py, &self.inner.domains)?,
+        )?;
+        out.set_item("n_chains", self.inner.n_chains)?;
+        out.set_item("n_draws", self.inner.n_draws)?;
+        out.set_item("n_warmup", self.inner.n_warmup)?;
+        out.set_item("draws", discrete_draws_to_pyarray3(py, &self.inner.draws)?)?;
+        out.set_item(
+            "diagnostics",
+            discrete_diag_to_pylist(py, &self.inner.diagnostics)?,
+        )?;
+        out.set_item(
+            "switch_counts",
+            vec_usize_to_pyarray1(py, self.inner.switch_counts.clone())?,
+        )?;
+        Ok(out)
+    }
+}
+
+#[pymethods]
+impl PyDiscreteGibbsResult {
+    #[getter]
+    fn param_names(&self) -> Vec<String> {
+        self.inner.param_names.clone()
+    }
+
+    #[getter]
+    fn domains<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        discrete_domains_to_pylist(py, &self.inner.domains)
+    }
+
+    #[getter]
+    fn n_chains(&self) -> usize {
+        self.inner.n_chains
+    }
+
+    #[getter]
+    fn n_draws(&self) -> usize {
+        self.inner.n_draws
+    }
+
+    #[getter]
+    fn n_warmup(&self) -> usize {
+        self.inner.n_warmup
+    }
+
+    #[getter]
+    fn draws<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray3<i64>>> {
+        discrete_draws_to_pyarray3(py, &self.inner.draws)
+    }
+
+    #[getter]
+    fn diagnostics<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        discrete_diag_to_pylist(py, &self.inner.diagnostics)
+    }
+
+    #[getter]
+    fn switch_counts<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<i64>>> {
+        vec_usize_to_pyarray1(py, self.inner.switch_counts.clone())
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default.as_ref())
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "DiscreteGibbsResult(n_chains={}, n_draws={}, n_params={})",
+            self.inner.n_chains,
+            self.inner.n_draws,
+            self.inner.param_names.len()
+        )
+    }
+}
+
+/// Standalone multi-chain exact discrete Gibbs or Liu (1996) Metropolized Gibbs sampler.
+#[pyfunction]
+#[pyo3(signature = (
+    domains,
+    logp_conditional,
+    *,
+    param_names = None,
+    n_chains = 4,
+    n_warmup = 200,
+    n_draws = 500,
+    n_sweeps_per_draw = 1,
+    kernel = "metropolized_gibbs",
+    scan_order = "systematic",
+    init = None,
+    seed = 42,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors full DiscreteGibbsConfig Python surface"
+)]
+fn sample_discrete_gibbs(
+    py: Python<'_>,
+    domains: &Bound<'_, PyAny>,
+    logp_conditional: &Bound<'_, PyAny>,
+    param_names: Option<Vec<String>>,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] n_chains: usize,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] n_warmup: usize,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] n_draws: usize,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] n_sweeps_per_draw: usize,
+    kernel: &str,
+    scan_order: &str,
+    init: Option<&Bound<'_, PyAny>>,
+    #[pyo3(from_py_with = extract_u64_no_bool_py)] seed: u64,
+) -> PyResult<PyDiscreteGibbsResult> {
+    if !logp_conditional.is_callable() {
+        return Err(PyTypeError::new_err("logp_conditional must be callable"));
+    }
+    let doms = parse_discrete_domains(domains)?;
+    let names = match param_names {
+        Some(ns) => ns,
+        None => (0..doms.len()).map(|j| format!("z[{j}]")).collect(),
+    };
+    let kern = parse_discrete_kernel(kernel)?;
+    let order = parse_discrete_scan_order(scan_order)?;
+    let mut builder = DiscreteGibbsConfig::builder()
+        .with_n_chains(n_chains)
+        .with_n_warmup(n_warmup)
+        .with_n_draws(n_draws)
+        .with_n_sweeps_per_draw(n_sweeps_per_draw)
+        .with_kernel(kern)
+        .with_scan_order(order)
+        .with_seed(seed);
+    if let Some(init_obj) = init.filter(|o| !o.is_none()) {
+        reject_bool_sequence(init_obj, "init")?;
+        builder = builder.with_init(extract_i64_vec(init_obj)?);
+    }
+    let cfg = builder.build().map_err(so_err_to_py)?;
+    let target = PyDiscreteTargetAdapter {
+        domains: doms,
+        names,
+        logp_cond: logp_conditional.clone().unbind(),
+    };
+    let inner = py
+        .detach(|| core_sample_discrete_gibbs(&target, &cfg))
+        .map_err(so_err_to_py)?;
+    Ok(PyDiscreteGibbsResult { inner })
+}
+
+struct PyCompoundTargetAdapter {
+    continuous_dim: usize,
+    continuous_names: Vec<String>,
+    discrete_domains: Vec<DiscreteDomain>,
+    discrete_names: Vec<String>,
+    logp_and_grad: Py<PyAny>,
+    logp_discrete: Py<PyAny>,
+}
+
+impl CompoundTarget for PyCompoundTargetAdapter {
+    fn continuous_dim(&self) -> usize {
+        self.continuous_dim
+    }
+
+    fn continuous_param_names(&self) -> Vec<String> {
+        self.continuous_names.clone()
+    }
+
+    fn discrete_domains(&self) -> &[DiscreteDomain] {
+        &self.discrete_domains
+    }
+
+    fn discrete_param_names(&self) -> Vec<String> {
+        self.discrete_names.clone()
+    }
+
+    fn logp_and_grad_continuous(
+        &self,
+        x_unc: &[f64],
+        z: &[i64],
+        grad_x: &mut [f64],
+    ) -> SoResult<f64> {
+        Python::attach(|py_in| {
+            let x_arr = PyArray1::from_slice(py_in, x_unc);
+            let z_arr = PyArray1::from_slice(py_in, z);
+            let res = self
+                .logp_and_grad
+                .bind(py_in)
+                .call1((x_arr, z_arr))
+                .map_err(|e| {
+                    SoError::InvalidInput(format!("logp_and_grad_continuous failed: {e}"))
+                })?;
+            let (lp, grad_obj): (f64, Bound<'_, PyAny>) = res.extract().map_err(|e| {
+                SoError::InvalidInput(format!(
+                    "logp_and_grad_continuous must return (float, grad_1d): {e}"
+                ))
+            })?;
+            let g = extract_f64_vec_no_bool(&grad_obj, "grad_x")
+                .map_err(|e| SoError::InvalidInput(format!("grad_x invalid: {e}")))?;
+            if g.len() != grad_x.len() {
+                return Err(SoError::DimensionMismatch {
+                    context: "logp_and_grad_continuous grad_x".to_owned(),
+                    expected: grad_x.len(),
+                    actual: g.len(),
+                });
+            }
+            grad_x.copy_from_slice(&g);
+            Ok(lp)
+        })
+    }
+
+    fn logp_discrete_conditional(
+        &self,
+        j: usize,
+        val: i64,
+        x_unc: &[f64],
+        z: &[i64],
+    ) -> SoResult<f64> {
+        Python::attach(|py_in| {
+            let x_arr = PyArray1::from_slice(py_in, x_unc);
+            let z_arr = PyArray1::from_slice(py_in, z);
+            let res = self
+                .logp_discrete
+                .bind(py_in)
+                .call1((j, val, x_arr, z_arr))
+                .map_err(|e| {
+                    SoError::InvalidInput(format!("logp_discrete_conditional failed: {e}"))
+                })?;
+            res.extract::<f64>().map_err(|e| {
+                SoError::InvalidInput(format!("logp_discrete_conditional must return float: {e}"))
+            })
+        })
+    }
+}
+
+const COMPOUND_IDATA_KEYS: &[&str] = &[
+    "continuous",
+    "discrete_param_names",
+    "discrete_domains",
+    "discrete_draws",
+    "discrete_diagnostics",
+];
+
+/// Frozen unified hybrid continuous-NUTS + discrete-Gibbs posterior container.
+#[pyclass(
+    frozen,
+    skip_from_py_object,
+    name = "CompoundInferenceData",
+    module = "statoxide.bayes"
+)]
+#[derive(Clone)]
+struct PyCompoundInferenceData {
+    inner: CompoundInferenceData,
+}
+
+impl PyReadonlyMapping for PyCompoundInferenceData {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(COMPOUND_IDATA_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item(
+            "continuous",
+            Py::new(
+                py,
+                PyInferenceData::from_idata(self.inner.continuous.clone()),
+            )?,
+        )?;
+        out.set_item(
+            "discrete_param_names",
+            self.inner.discrete_param_names.clone(),
+        )?;
+        out.set_item(
+            "discrete_domains",
+            discrete_domains_to_pylist(py, &self.inner.discrete_domains)?,
+        )?;
+        out.set_item(
+            "discrete_draws",
+            discrete_draws_to_pyarray3(py, &self.inner.discrete_draws)?,
+        )?;
+        out.set_item(
+            "discrete_diagnostics",
+            discrete_diag_to_pylist(py, &self.inner.discrete_diagnostics)?,
+        )?;
+        Ok(out)
+    }
+}
+
+#[pymethods]
+impl PyCompoundInferenceData {
+    #[getter]
+    fn continuous(&self) -> PyInferenceData {
+        PyInferenceData::from_idata(self.inner.continuous.clone())
+    }
+
+    #[getter]
+    fn discrete_param_names(&self) -> Vec<String> {
+        self.inner.discrete_param_names.clone()
+    }
+
+    #[getter]
+    fn discrete_domains<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        discrete_domains_to_pylist(py, &self.inner.discrete_domains)
+    }
+
+    #[getter]
+    fn discrete_draws<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray3<i64>>> {
+        discrete_draws_to_pyarray3(py, &self.inner.discrete_draws)
+    }
+
+    #[getter]
+    fn discrete_diagnostics<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        discrete_diag_to_pylist(py, &self.inner.discrete_diagnostics)
+    }
+
+    /// Extract 2D `(n_chains, n_draws)` integer chains for discrete parameter `name`.
+    fn discrete_param_chains<'py>(
+        &self,
+        py: Python<'py>,
+        name: &str,
+    ) -> PyResult<Bound<'py, PyArray2<i64>>> {
+        let chains = self
+            .inner
+            .discrete_param_chains(name)
+            .map_err(so_err_to_py)?;
+        let n_chains = chains.len();
+        let n_draws = chains.first().map_or(0, Vec::len);
+        let mut flat = Vec::with_capacity(n_chains * n_draws);
+        for ch in chains {
+            flat.extend_from_slice(&ch);
+        }
+        PyArray1::from_vec(py, flat).reshape([n_chains, n_draws])
+    }
+
+    /// Extract binary category indicator `1{z[name] == val}` as a composable `PosteriorEstimate`.
+    fn discrete_indicator_estimate(&self, name: &str, val: i64) -> PyResult<PyPosteriorEstimate> {
+        let inner = self
+            .inner
+            .discrete_indicator_estimate(name, val)
+            .map_err(so_err_to_py)?;
+        Ok(PyPosteriorEstimate { inner })
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default.as_ref())
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "CompoundInferenceData(n_chains={}, n_draws={}, n_continuous={}, n_discrete={})",
+            self.inner.continuous.n_chains,
+            self.inner.continuous.n_draws,
+            self.inner.continuous.param_names.len(),
+            self.inner.discrete_param_names.len()
+        )
+    }
+}
+
+/// Compound continuous-NUTS + discrete-Gibbs sampler for hybrid continuous-discrete posteriors.
+#[pyfunction]
+#[pyo3(signature = (
+    continuous_dim,
+    discrete_domains,
+    logp_and_grad_continuous,
+    logp_discrete_conditional,
+    *,
+    continuous_param_names = None,
+    discrete_param_names = None,
+    n_chains = 4,
+    n_warmup = 500,
+    n_draws = 500,
+    target_accept = 0.8,
+    max_treedepth = 10,
+    max_delta_h = 1000.0,
+    mass_matrix = "diagonal",
+    max_rank = None,
+    init_step_size = None,
+    init_continuous = None,
+    init_discrete = None,
+    init_radius = 1.0,
+    discrete_kernel = "metropolized_gibbs",
+    discrete_scan_order = "systematic",
+    n_discrete_sweeps = 1,
+    compute_log_lik = true,
+    seed = 42,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors full CompoundNutsGibbsConfig Python surface"
+)]
+fn sample_compound_nuts_gibbs(
+    py: Python<'_>,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] continuous_dim: usize,
+    discrete_domains: &Bound<'_, PyAny>,
+    logp_and_grad_continuous: &Bound<'_, PyAny>,
+    logp_discrete_conditional: &Bound<'_, PyAny>,
+    continuous_param_names: Option<Vec<String>>,
+    discrete_param_names: Option<Vec<String>>,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] n_chains: usize,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] n_warmup: usize,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] n_draws: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] target_accept: f64,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] max_treedepth: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] max_delta_h: f64,
+    mass_matrix: &str,
+    #[pyo3(from_py_with = extract_opt_usize_no_bool_py)] max_rank: Option<usize>,
+    #[pyo3(from_py_with = extract_opt_f64_no_bool_py)] init_step_size: Option<f64>,
+    init_continuous: Option<&Bound<'_, PyAny>>,
+    init_discrete: Option<&Bound<'_, PyAny>>,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] init_radius: f64,
+    discrete_kernel: &str,
+    discrete_scan_order: &str,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] n_discrete_sweeps: usize,
+    #[pyo3(from_py_with = extract_strict_bool_py)] compute_log_lik: bool,
+    #[pyo3(from_py_with = extract_u64_no_bool_py)] seed: u64,
+) -> PyResult<PyCompoundInferenceData> {
+    if !logp_and_grad_continuous.is_callable() || !logp_discrete_conditional.is_callable() {
+        return Err(PyTypeError::new_err(
+            "logp_and_grad_continuous and logp_discrete_conditional must be callable",
+        ));
+    }
+    let doms = parse_discrete_domains(discrete_domains)?;
+    let c_names = match continuous_param_names {
+        Some(ns) => ns,
+        None => (0..continuous_dim).map(|i| format!("x[{i}]")).collect(),
+    };
+    let d_names = match discrete_param_names {
+        Some(ns) => ns,
+        None => (0..doms.len()).map(|j| format!("z[{j}]")).collect(),
+    };
+    let mm = parse_mass_matrix(mass_matrix, max_rank)?;
+    let dk = parse_discrete_kernel(discrete_kernel)?;
+    let dso = parse_discrete_scan_order(discrete_scan_order)?;
+    let mut cfg = CompoundNutsGibbsConfig {
+        n_chains,
+        n_warmup,
+        n_draws,
+        target_accept,
+        max_treedepth,
+        max_delta_h,
+        mass_matrix: mm,
+        init_step_size,
+        init_continuous: None,
+        init_discrete: None,
+        init_radius,
+        discrete_kernel: dk,
+        discrete_scan_order: dso,
+        n_discrete_sweeps,
+        compute_log_lik,
+        seed,
+    };
+    if let Some(ic) = init_continuous.filter(|o| !o.is_none()) {
+        cfg.init_continuous = Some(extract_f64_vec_no_bool(ic, "init_continuous")?);
+    }
+    if let Some(id) = init_discrete.filter(|o| !o.is_none()) {
+        reject_bool_sequence(id, "init_discrete")?;
+        cfg.init_discrete = Some(extract_i64_vec(id)?);
+    }
+    let target = PyCompoundTargetAdapter {
+        continuous_dim,
+        continuous_names: c_names,
+        discrete_domains: doms,
+        discrete_names: d_names,
+        logp_and_grad: logp_and_grad_continuous.clone().unbind(),
+        logp_discrete: logp_discrete_conditional.clone().unbind(),
+    };
+    let inner = py
+        .detach(|| core_sample_compound_nuts_gibbs(&target, &cfg))
+        .map_err(so_err_to_py)?;
+    Ok(PyCompoundInferenceData { inner })
+}
+
+// ---- Differentiable Numerical Kernels: Gauss-Kronrod GK15 & DOPRI5 ODE RK45 ----
+
+const QUAD_RESULT_KEYS: &[&str] = &[
+    "value",
+    "error_estimate",
+    "raw_error",
+    "max_component_error",
+    "n_evals",
+    "n_subdivisions",
+    "converged",
+];
+
+/// Frozen 15-point Gauss-Kronrod quadrature result handle.
+#[pyclass(
+    frozen,
+    skip_from_py_object,
+    name = "QuadResult",
+    module = "statoxide.bayes"
+)]
+#[derive(Clone)]
+struct PyQuadResult {
+    inner: QuadResult<f64>,
+}
+
+impl PyReadonlyMapping for PyQuadResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(QUAD_RESULT_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("value", self.inner.value)?;
+        out.set_item("error_estimate", self.inner.error_estimate)?;
+        out.set_item("raw_error", self.inner.raw_error)?;
+        out.set_item("max_component_error", self.inner.max_component_error)?;
+        out.set_item("n_evals", self.inner.n_evals)?;
+        out.set_item("n_subdivisions", self.inner.n_subdivisions)?;
+        out.set_item("converged", self.inner.converged)?;
+        Ok(out)
+    }
+}
+
+#[pymethods]
+impl PyQuadResult {
+    #[getter]
+    fn value(&self) -> f64 {
+        self.inner.value
+    }
+
+    #[getter]
+    fn error_estimate(&self) -> f64 {
+        self.inner.error_estimate
+    }
+
+    #[getter]
+    fn raw_error(&self) -> f64 {
+        self.inner.raw_error
+    }
+
+    #[getter]
+    fn max_component_error(&self) -> f64 {
+        self.inner.max_component_error
+    }
+
+    #[getter]
+    fn n_evals(&self) -> usize {
+        self.inner.n_evals
+    }
+
+    #[getter]
+    fn n_subdivisions(&self) -> usize {
+        self.inner.n_subdivisions
+    }
+
+    #[getter]
+    fn converged(&self) -> bool {
+        self.inner.converged
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default.as_ref())
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "QuadResult(value={:.12}, error_estimate={:.3e}, n_evals={})",
+            self.inner.value, self.inner.error_estimate, self.inner.n_evals
+        )
+    }
+}
+
+/// Evaluate a single 15-point Gauss-Kronrod `(G7, K15)` rule on finite interval `[a, b]`.
+#[pyfunction]
+fn quad_gk15(
+    py: Python<'_>,
+    func: &Bound<'_, PyAny>,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] a: f64,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] b: f64,
+) -> PyResult<PyQuadResult> {
+    if !func.is_callable() {
+        return Err(PyTypeError::new_err("func must be callable"));
+    }
+    let f_py: Py<PyAny> = func.clone().unbind();
+    let inner = py
+        .detach(|| {
+            core_quad_gk15(
+                |t: f64| -> SoResult<f64> {
+                    Python::attach(|py_in| {
+                        let v = f_py
+                            .bind(py_in)
+                            .call1((t,))
+                            .map_err(|e| SoError::InvalidInput(format!("integrand failed: {e}")))?;
+                        v.extract::<f64>().map_err(|e| {
+                            SoError::InvalidInput(format!("integrand must return float: {e}"))
+                        })
+                    })
+                },
+                a,
+                b,
+            )
+        })
+        .map_err(so_err_to_py)?;
+    Ok(PyQuadResult { inner })
+}
+
+/// Global adaptive 15-point Gauss-Kronrod `(G7, K15)` quadrature over finite, semi-infinite,
+/// or doubly-infinite domains (`a=None/-inf`, `b=None/+inf`).
+#[pyfunction]
+#[pyo3(signature = (func, a = None, b = None, *, abs_tol = 1e-10, rel_tol = 1e-10, max_subdivisions = 256))]
+fn quad_gk15_adaptive(
+    py: Python<'_>,
+    func: &Bound<'_, PyAny>,
+    #[pyo3(from_py_with = extract_opt_f64_no_bool_py)] a: Option<f64>,
+    #[pyo3(from_py_with = extract_opt_f64_no_bool_py)] b: Option<f64>,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] abs_tol: f64,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] rel_tol: f64,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] max_subdivisions: usize,
+) -> PyResult<PyQuadResult> {
+    if !func.is_callable() {
+        return Err(PyTypeError::new_err("func must be callable"));
+    }
+    let domain = match (a, b) {
+        (None, None) => QuadDomain::Infinite,
+        (Some(av), None) if av.is_infinite() && av.is_sign_negative() => QuadDomain::Infinite,
+        (None, Some(bv)) if bv.is_infinite() && bv.is_sign_positive() => QuadDomain::Infinite,
+        (Some(av), Some(bv))
+            if av.is_infinite()
+                && av.is_sign_negative()
+                && bv.is_infinite()
+                && bv.is_sign_positive() =>
+        {
+            QuadDomain::Infinite
+        }
+        (None, Some(bv)) => QuadDomain::SemiInfiniteLower(bv),
+        (Some(av), Some(bv)) if av.is_infinite() && av.is_sign_negative() => {
+            QuadDomain::SemiInfiniteLower(bv)
+        }
+        (Some(av), None) => QuadDomain::SemiInfiniteUpper(av),
+        (Some(av), Some(bv)) if bv.is_infinite() && bv.is_sign_positive() => {
+            QuadDomain::SemiInfiniteUpper(av)
+        }
+        (Some(av), Some(bv)) => QuadDomain::Finite(av, bv),
+    };
+    let cfg = QuadConfig::builder()
+        .with_abs_tol(abs_tol)
+        .with_rel_tol(rel_tol)
+        .with_max_subdivisions(max_subdivisions)
+        .build()
+        .map_err(so_err_to_py)?;
+    let f_py: Py<PyAny> = func.clone().unbind();
+    let inner = py
+        .detach(|| {
+            core_quad_gk15_adaptive(
+                |t: f64| -> SoResult<f64> {
+                    Python::attach(|py_in| {
+                        let v = f_py
+                            .bind(py_in)
+                            .call1((t,))
+                            .map_err(|e| SoError::InvalidInput(format!("integrand failed: {e}")))?;
+                        v.extract::<f64>().map_err(|e| {
+                            SoError::InvalidInput(format!("integrand must return float: {e}"))
+                        })
+                    })
+                },
+                domain,
+                &cfg,
+            )
+        })
+        .map_err(so_err_to_py)?;
+    Ok(PyQuadResult { inner })
+}
+
+struct PyOdeSystemAdapter {
+    state_dim: usize,
+    param_dim: usize,
+    rhs: Py<PyAny>,
+    jac_y: Option<Py<PyAny>>,
+    jac_theta: Option<Py<PyAny>>,
+    fd_eps: f64,
+}
+
+impl PyOdeSystemAdapter {
+    fn eval_jac_y(&self, t: f64, y: &[f64], theta: &[f64]) -> SoResult<Mat<f64>> {
+        let d = self.state_dim;
+        if let Some(ref jy) = self.jac_y {
+            return Python::attach(|py_in| {
+                let ya = PyArray1::from_slice(py_in, y);
+                let ta = PyArray1::from_slice(py_in, theta);
+                let res = jy
+                    .bind(py_in)
+                    .call1((t, ya, ta))
+                    .map_err(|e| SoError::InvalidInput(format!("jac_y failed: {e}")))?;
+                let mh = extract_design_2d_no_bool(&res, "jac_y")
+                    .map_err(|e| SoError::InvalidInput(format!("jac_y invalid: {e}")))?;
+                let mr = mh
+                    .as_mat_ref()
+                    .map_err(|e| SoError::InvalidInput(format!("jac_y view invalid: {e}")))?;
+                if mr.nrows() != d || mr.ncols() != d {
+                    return Err(SoError::DimensionMismatch {
+                        context: "jac_y shape".to_owned(),
+                        expected: d * d,
+                        actual: mr.nrows() * mr.ncols(),
+                    });
+                }
+                Ok(Mat::from_fn(d, d, |r, c| mr[(r, c)]))
+            });
+        }
+        // Central finite-difference Jacobian df/dy
+        let mut jac = Mat::<f64>::zeros(d, d);
+        let mut y_pert = y.to_vec();
+        let mut f_plus = vec![0.0; d];
+        let mut f_minus = vec![0.0; d];
+        for j in 0..d {
+            let h = self.fd_eps * (1.0 + y[j].abs());
+            y_pert[j] = y[j] + h;
+            self.rhs_f64(t, &y_pert, theta, &mut f_plus)?;
+            y_pert[j] = y[j] - h;
+            self.rhs_f64(t, &y_pert, theta, &mut f_minus)?;
+            y_pert[j] = y[j];
+            let inv_2h = 0.5 / h;
+            for i in 0..d {
+                jac[(i, j)] = (f_plus[i] - f_minus[i]) * inv_2h;
+            }
+        }
+        Ok(jac)
+    }
+
+    fn eval_jac_theta(&self, t: f64, y: &[f64], theta: &[f64]) -> SoResult<Mat<f64>> {
+        let d = self.state_dim;
+        let p = self.param_dim;
+        if p == 0 {
+            return Ok(Mat::<f64>::zeros(d, 0));
+        }
+        if let Some(ref jt) = self.jac_theta {
+            return Python::attach(|py_in| {
+                let ya = PyArray1::from_slice(py_in, y);
+                let ta = PyArray1::from_slice(py_in, theta);
+                let res = jt
+                    .bind(py_in)
+                    .call1((t, ya, ta))
+                    .map_err(|e| SoError::InvalidInput(format!("jac_theta failed: {e}")))?;
+                let mh = extract_design_2d_no_bool(&res, "jac_theta")
+                    .map_err(|e| SoError::InvalidInput(format!("jac_theta invalid: {e}")))?;
+                let mr = mh
+                    .as_mat_ref()
+                    .map_err(|e| SoError::InvalidInput(format!("jac_theta view invalid: {e}")))?;
+                if mr.nrows() != d || mr.ncols() != p {
+                    return Err(SoError::DimensionMismatch {
+                        context: "jac_theta shape".to_owned(),
+                        expected: d * p,
+                        actual: mr.nrows() * mr.ncols(),
+                    });
+                }
+                Ok(Mat::from_fn(d, p, |r, c| mr[(r, c)]))
+            });
+        }
+        let mut jac = Mat::<f64>::zeros(d, p);
+        let mut th_pert = theta.to_vec();
+        let mut f_plus = vec![0.0; d];
+        let mut f_minus = vec![0.0; d];
+        for k in 0..p {
+            let h = self.fd_eps * (1.0 + theta[k].abs());
+            th_pert[k] = theta[k] + h;
+            self.rhs_f64(t, y, &th_pert, &mut f_plus)?;
+            th_pert[k] = theta[k] - h;
+            self.rhs_f64(t, y, &th_pert, &mut f_minus)?;
+            th_pert[k] = theta[k];
+            let inv_2h = 0.5 / h;
+            for i in 0..d {
+                jac[(i, k)] = (f_plus[i] - f_minus[i]) * inv_2h;
+            }
+        }
+        Ok(jac)
+    }
+}
+
+impl OdeSystem for PyOdeSystemAdapter {
+    fn state_dim(&self) -> usize {
+        self.state_dim
+    }
+
+    fn param_dim(&self) -> usize {
+        self.param_dim
+    }
+
+    fn rhs_f64(&self, t: f64, y: &[f64], theta: &[f64], dy: &mut [f64]) -> SoResult<()> {
+        Python::attach(|py_in| {
+            let ya = PyArray1::from_slice(py_in, y);
+            let ta = PyArray1::from_slice(py_in, theta);
+            let res = self
+                .rhs
+                .bind(py_in)
+                .call1((t, ya, ta))
+                .map_err(|e| SoError::InvalidInput(format!("ODE rhs failed: {e}")))?;
+            let v = extract_f64_vec_no_bool(&res, "rhs")
+                .map_err(|e| SoError::InvalidInput(format!("ODE rhs output invalid: {e}")))?;
+            if v.len() != dy.len() {
+                return Err(SoError::DimensionMismatch {
+                    context: "ODE rhs output".to_owned(),
+                    expected: dy.len(),
+                    actual: v.len(),
+                });
+            }
+            dy.copy_from_slice(&v);
+            Ok(())
+        })
+    }
+
+    fn rhs_jvp(
+        &self,
+        t: f64,
+        y: &[f64],
+        y_dot: &[f64],
+        theta: &[f64],
+        theta_dot: &[f64],
+        dy: &mut [f64],
+        jvp: &mut [f64],
+    ) -> SoResult<()> {
+        self.rhs_f64(t, y, theta, dy)?;
+        let jy = self.eval_jac_y(t, y, theta)?;
+        let jt = self.eval_jac_theta(t, y, theta)?;
+        let d = self.state_dim;
+        let p = self.param_dim;
+        for i in 0..d {
+            let mut acc = 0.0_f64;
+            for j in 0..d {
+                acc += jy[(i, j)] * y_dot[j];
+            }
+            for k in 0..p {
+                acc += jt[(i, k)] * theta_dot[k];
+            }
+            jvp[i] = acc;
+        }
+        Ok(())
+    }
+
+    fn rhs_vjp(
+        &self,
+        t: f64,
+        y: &[f64],
+        theta: &[f64],
+        adj_y: &[f64],
+        vjp_y: &mut [f64],
+        vjp_theta: &mut [f64],
+    ) -> SoResult<()> {
+        let jy = self.eval_jac_y(t, y, theta)?;
+        let jt = self.eval_jac_theta(t, y, theta)?;
+        let d = self.state_dim;
+        let p = self.param_dim;
+        for j in 0..d {
+            let mut acc = 0.0_f64;
+            for i in 0..d {
+                acc += jy[(i, j)] * adj_y[i];
+            }
+            vjp_y[j] = acc;
+        }
+        for k in 0..p {
+            let mut acc = 0.0_f64;
+            for i in 0..d {
+                acc += jt[(i, k)] * adj_y[i];
+            }
+            vjp_theta[k] = acc;
+        }
+        Ok(())
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "constructs full OdeConfig from Python keyword parameters"
+)]
+fn build_ode_config(
+    abs_tol: f64,
+    rel_tol: f64,
+    max_steps: usize,
+    init_step: Option<f64>,
+    min_step: f64,
+    max_step: Option<f64>,
+    safety: f64,
+    fac_min: f64,
+    fac_max: f64,
+    sens_in_error_control: bool,
+) -> PyResult<OdeConfig> {
+    let mut b = OdeConfig::builder()
+        .with_abs_tol(abs_tol)
+        .with_rel_tol(rel_tol)
+        .with_max_steps(max_steps)
+        .with_min_step(min_step)
+        .with_max_step(max_step.unwrap_or(f64::INFINITY))
+        .with_safety(safety)
+        .with_fac_min(fac_min)
+        .with_fac_max(fac_max)
+        .with_sens_in_error_control(sens_in_error_control);
+    if let Some(h0) = init_step {
+        b = b.with_init_step(h0);
+    }
+    b.build().map_err(so_err_to_py)
+}
+
+const ODE_SOLUTION_KEYS: &[&str] = &[
+    "t_obs",
+    "y_obs",
+    "t_knots",
+    "y_end",
+    "n_steps",
+    "n_rejected",
+    "n_rhs_evals",
+];
+
+/// Frozen Dormand-Prince RK45 (`DOPRI5`) primal ODE solution handle with 4th-order `CONTD5`
+/// dense Hermite interpolation (`.eval(t)`).
+#[pyclass(
+    frozen,
+    skip_from_py_object,
+    name = "OdeSolution",
+    module = "statoxide.bayes"
+)]
+#[derive(Clone)]
+struct PyOdeSolution {
+    inner: OdeSolution,
+}
+
+impl PyReadonlyMapping for PyOdeSolution {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(ODE_SOLUTION_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("t_obs", vec_f64_to_pyarray1(py, self.inner.t_obs.clone()))?;
+        out.set_item("y_obs", vec_vec_f64_to_pyarray2(py, &self.inner.y_obs)?)?;
+        out.set_item(
+            "t_knots",
+            vec_f64_to_pyarray1(py, self.inner.trajectory.t_knots().to_vec()),
+        )?;
+        out.set_item(
+            "y_end",
+            vec_f64_to_pyarray1(py, self.inner.trajectory.y_end().to_vec()),
+        )?;
+        out.set_item("n_steps", self.inner.trajectory.n_steps())?;
+        out.set_item("n_rejected", self.inner.trajectory.n_rejected())?;
+        out.set_item("n_rhs_evals", self.inner.trajectory.n_rhs_evals())?;
+        Ok(out)
+    }
+}
+
+#[pymethods]
+impl PyOdeSolution {
+    #[getter]
+    fn t_obs<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.t_obs.clone())
+    }
+
+    #[getter]
+    fn y_obs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        vec_vec_f64_to_pyarray2(py, &self.inner.y_obs)
+    }
+
+    #[getter]
+    fn t_knots<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.trajectory.t_knots().to_vec())
+    }
+
+    #[getter]
+    fn y_end<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.trajectory.y_end().to_vec())
+    }
+
+    #[getter]
+    fn n_steps(&self) -> usize {
+        self.inner.trajectory.n_steps()
+    }
+
+    #[getter]
+    fn n_rejected(&self) -> usize {
+        self.inner.trajectory.n_rejected()
+    }
+
+    #[getter]
+    fn n_rhs_evals(&self) -> usize {
+        self.inner.trajectory.n_rhs_evals()
+    }
+
+    /// Evaluate the dense 4th-order `CONTD5` Hermite interpolant `y(t)` at any `t in [t0, t_end]`.
+    fn eval<'py>(
+        &self,
+        py: Python<'py>,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] t: f64,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let v = self.inner.trajectory.eval(t).map_err(so_err_to_py)?;
+        Ok(vec_f64_to_pyarray1(py, v))
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default.as_ref())
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "OdeSolution(n_obs={}, state_dim={}, n_steps={})",
+            self.inner.t_obs.len(),
+            self.inner.trajectory.state_dim(),
+            self.inner.trajectory.n_steps()
+        )
+    }
+}
+
+fn mats_to_pyarray3<'py>(
+    py: Python<'py>,
+    mats: &[Mat<f64>],
+) -> PyResult<Bound<'py, PyArray3<f64>>> {
+    let m = mats.len();
+    let r = mats.first().map_or(0, Mat::nrows);
+    let c = mats.first().map_or(0, Mat::ncols);
+    let mut flat = Vec::with_capacity(m * r * c);
+    for mat in mats {
+        for i in 0..r {
+            for j in 0..c {
+                flat.push(mat[(i, j)]);
+            }
+        }
+    }
+    PyArray1::from_vec(py, flat).reshape([m, r, c])
+}
+
+const ODE_FORWARD_SENS_KEYS: &[&str] = &[
+    "t_obs",
+    "y_obs",
+    "dy_dy0",
+    "dy_dtheta",
+    "n_steps",
+    "n_rejected",
+];
+
+/// Frozen Dormand-Prince RK45 forward sensitivity solution handle.
+#[pyclass(
+    frozen,
+    skip_from_py_object,
+    name = "OdeForwardSensResult",
+    module = "statoxide.bayes"
+)]
+#[derive(Clone)]
+struct PyOdeForwardSensResult {
+    inner: OdeForwardSensResult,
+}
+
+impl PyReadonlyMapping for PyOdeForwardSensResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(ODE_FORWARD_SENS_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("t_obs", vec_f64_to_pyarray1(py, self.inner.t_obs.clone()))?;
+        out.set_item("y_obs", vec_vec_f64_to_pyarray2(py, &self.inner.y_obs)?)?;
+        out.set_item("dy_dy0", mats_to_pyarray3(py, &self.inner.dy_dy0)?)?;
+        out.set_item("dy_dtheta", mats_to_pyarray3(py, &self.inner.dy_dtheta)?)?;
+        out.set_item("n_steps", self.inner.n_steps)?;
+        out.set_item("n_rejected", self.inner.n_rejected)?;
+        Ok(out)
+    }
+}
+
+#[pymethods]
+impl PyOdeForwardSensResult {
+    #[getter]
+    fn t_obs<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.t_obs.clone())
+    }
+
+    #[getter]
+    fn y_obs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        vec_vec_f64_to_pyarray2(py, &self.inner.y_obs)
+    }
+
+    #[getter]
+    fn dy_dy0<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray3<f64>>> {
+        mats_to_pyarray3(py, &self.inner.dy_dy0)
+    }
+
+    #[getter]
+    fn dy_dtheta<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray3<f64>>> {
+        mats_to_pyarray3(py, &self.inner.dy_dtheta)
+    }
+
+    #[getter]
+    fn n_steps(&self) -> usize {
+        self.inner.n_steps
+    }
+
+    #[getter]
+    fn n_rejected(&self) -> usize {
+        self.inner.n_rejected
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default.as_ref())
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "OdeForwardSensResult(n_obs={}, n_steps={})",
+            self.inner.t_obs.len(),
+            self.inner.n_steps
+        )
+    }
+}
+
+const ODE_ADJOINT_KEYS: &[&str] = &[
+    "y_obs",
+    "grad_y0",
+    "grad_theta",
+    "n_forward_steps",
+    "n_backward_steps",
+];
+
+/// Frozen checkpointed continuous reverse adjoint ODE gradient result handle.
+#[pyclass(
+    frozen,
+    skip_from_py_object,
+    name = "OdeAdjointResult",
+    module = "statoxide.bayes"
+)]
+#[derive(Clone)]
+struct PyOdeAdjointResult {
+    inner: OdeAdjointResult,
+}
+
+impl PyReadonlyMapping for PyOdeAdjointResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(ODE_ADJOINT_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("y_obs", vec_vec_f64_to_pyarray2(py, &self.inner.y_obs)?)?;
+        out.set_item(
+            "grad_y0",
+            vec_f64_to_pyarray1(py, self.inner.grad_y0.clone()),
+        )?;
+        out.set_item(
+            "grad_theta",
+            vec_f64_to_pyarray1(py, self.inner.grad_theta.clone()),
+        )?;
+        out.set_item("n_forward_steps", self.inner.n_forward_steps)?;
+        out.set_item("n_backward_steps", self.inner.n_backward_steps)?;
+        Ok(out)
+    }
+}
+
+#[pymethods]
+impl PyOdeAdjointResult {
+    #[getter]
+    fn y_obs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        vec_vec_f64_to_pyarray2(py, &self.inner.y_obs)
+    }
+
+    #[getter]
+    fn grad_y0<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.grad_y0.clone())
+    }
+
+    #[getter]
+    fn grad_theta<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.grad_theta.clone())
+    }
+
+    #[getter]
+    fn n_forward_steps(&self) -> usize {
+        self.inner.n_forward_steps
+    }
+
+    #[getter]
+    fn n_backward_steps(&self) -> usize {
+        self.inner.n_backward_steps
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default.as_ref())
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "OdeAdjointResult(n_forward_steps={}, n_backward_steps={})",
+            self.inner.n_forward_steps, self.inner.n_backward_steps
+        )
+    }
+}
+
+/// Integrate `dy/dt = rhs(t, y, theta)` using explicit 7-stage FSAL Dormand-Prince RK45 (`DOPRI5`)
+/// with 4th-order `CONTD5` dense Hermite interpolation.
+#[pyfunction]
+#[pyo3(signature = (
+    rhs,
+    t0,
+    y0,
+    theta,
+    t_obs,
+    *,
+    abs_tol = 1e-8,
+    rel_tol = 1e-8,
+    max_steps = 100_000,
+    init_step = None,
+    min_step = 1e-15,
+    max_step = None,
+    safety = 0.9,
+    fac_min = 0.2,
+    fac_max = 10.0,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors full OdeConfig hyperparameter surface"
+)]
+fn ode_rk45(
+    py: Python<'_>,
+    rhs: &Bound<'_, PyAny>,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] t0: f64,
+    y0: &Bound<'_, PyAny>,
+    theta: &Bound<'_, PyAny>,
+    t_obs: &Bound<'_, PyAny>,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] abs_tol: f64,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] rel_tol: f64,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] max_steps: usize,
+    #[pyo3(from_py_with = extract_opt_f64_no_bool_py)] init_step: Option<f64>,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] min_step: f64,
+    #[pyo3(from_py_with = extract_opt_f64_no_bool_py)] max_step: Option<f64>,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] safety: f64,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] fac_min: f64,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] fac_max: f64,
+) -> PyResult<PyOdeSolution> {
+    if !rhs.is_callable() {
+        return Err(PyTypeError::new_err("rhs must be callable"));
+    }
+    let y0_vec = extract_f64_vec_no_bool(y0, "y0")?;
+    let th_vec = extract_f64_vec_no_bool(theta, "theta")?;
+    let tobs_vec = extract_f64_vec_no_bool(t_obs, "t_obs")?;
+    let cfg = build_ode_config(
+        abs_tol, rel_tol, max_steps, init_step, min_step, max_step, safety, fac_min, fac_max, true,
+    )?;
+    let sys = PyOdeSystemAdapter {
+        state_dim: y0_vec.len(),
+        param_dim: th_vec.len(),
+        rhs: rhs.clone().unbind(),
+        jac_y: None,
+        jac_theta: None,
+        fd_eps: 1e-7,
+    };
+    let inner = py
+        .detach(|| core_ode_rk45(&sys, t0, &y0_vec, &th_vec, &tobs_vec, &cfg))
+        .map_err(so_err_to_py)?;
+    Ok(PyOdeSolution { inner })
+}
+
+/// Integrate `dy/dt = rhs(t, y, theta)` together with forward sensitivities `dy/dy0` and `dy/dtheta`.
+#[pyfunction]
+#[pyo3(signature = (
+    rhs,
+    t0,
+    y0,
+    theta,
+    t_obs,
+    *,
+    jac_y = None,
+    jac_theta = None,
+    fd_eps = 1e-7,
+    abs_tol = 1e-8,
+    rel_tol = 1e-8,
+    max_steps = 100_000,
+    init_step = None,
+    min_step = 1e-15,
+    max_step = None,
+    safety = 0.9,
+    fac_min = 0.2,
+    fac_max = 10.0,
+    sens_in_error_control = true,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors full OdeConfig + optional analytic Jacobian callbacks"
+)]
+fn ode_rk45_forward_sens(
+    py: Python<'_>,
+    rhs: &Bound<'_, PyAny>,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] t0: f64,
+    y0: &Bound<'_, PyAny>,
+    theta: &Bound<'_, PyAny>,
+    t_obs: &Bound<'_, PyAny>,
+    jac_y: Option<&Bound<'_, PyAny>>,
+    jac_theta: Option<&Bound<'_, PyAny>>,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] fd_eps: f64,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] abs_tol: f64,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] rel_tol: f64,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] max_steps: usize,
+    #[pyo3(from_py_with = extract_opt_f64_no_bool_py)] init_step: Option<f64>,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] min_step: f64,
+    #[pyo3(from_py_with = extract_opt_f64_no_bool_py)] max_step: Option<f64>,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] safety: f64,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] fac_min: f64,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] fac_max: f64,
+    #[pyo3(from_py_with = extract_strict_bool_py)] sens_in_error_control: bool,
+) -> PyResult<PyOdeForwardSensResult> {
+    if !rhs.is_callable() {
+        return Err(PyTypeError::new_err("rhs must be callable"));
+    }
+    let y0_vec = extract_f64_vec_no_bool(y0, "y0")?;
+    let th_vec = extract_f64_vec_no_bool(theta, "theta")?;
+    let tobs_vec = extract_f64_vec_no_bool(t_obs, "t_obs")?;
+    let cfg = build_ode_config(
+        abs_tol,
+        rel_tol,
+        max_steps,
+        init_step,
+        min_step,
+        max_step,
+        safety,
+        fac_min,
+        fac_max,
+        sens_in_error_control,
+    )?;
+    let sys = PyOdeSystemAdapter {
+        state_dim: y0_vec.len(),
+        param_dim: th_vec.len(),
+        rhs: rhs.clone().unbind(),
+        jac_y: jac_y.filter(|o| !o.is_none()).map(|o| o.clone().unbind()),
+        jac_theta: jac_theta
+            .filter(|o| !o.is_none())
+            .map(|o| o.clone().unbind()),
+        fd_eps,
+    };
+    let inner = py
+        .detach(|| core_ode_rk45_forward_sens(&sys, t0, &y0_vec, &th_vec, &tobs_vec, &cfg))
+        .map_err(so_err_to_py)?;
+    Ok(PyOdeForwardSensResult { inner })
+}
+
+/// Compute checkpointed reverse continuous adjoint gradients `grad_y0` and `grad_theta` from
+/// observation adjoints `adj_y_obs` of shape `(len(t_obs), state_dim)`.
+#[pyfunction]
+#[pyo3(signature = (
+    rhs,
+    t0,
+    y0,
+    theta,
+    t_obs,
+    adj_y_obs,
+    *,
+    jac_y = None,
+    jac_theta = None,
+    fd_eps = 1e-7,
+    abs_tol = 1e-8,
+    rel_tol = 1e-8,
+    max_steps = 100_000,
+    init_step = None,
+    min_step = 1e-15,
+    max_step = None,
+    safety = 0.9,
+    fac_min = 0.2,
+    fac_max = 10.0,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors full OdeConfig + optional analytic Jacobian callbacks"
+)]
+fn ode_rk45_adjoint(
+    py: Python<'_>,
+    rhs: &Bound<'_, PyAny>,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] t0: f64,
+    y0: &Bound<'_, PyAny>,
+    theta: &Bound<'_, PyAny>,
+    t_obs: &Bound<'_, PyAny>,
+    adj_y_obs: &Bound<'_, PyAny>,
+    jac_y: Option<&Bound<'_, PyAny>>,
+    jac_theta: Option<&Bound<'_, PyAny>>,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] fd_eps: f64,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] abs_tol: f64,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] rel_tol: f64,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] max_steps: usize,
+    #[pyo3(from_py_with = extract_opt_f64_no_bool_py)] init_step: Option<f64>,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] min_step: f64,
+    #[pyo3(from_py_with = extract_opt_f64_no_bool_py)] max_step: Option<f64>,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] safety: f64,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] fac_min: f64,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] fac_max: f64,
+) -> PyResult<PyOdeAdjointResult> {
+    if !rhs.is_callable() {
+        return Err(PyTypeError::new_err("rhs must be callable"));
+    }
+    let y0_vec = extract_f64_vec_no_bool(y0, "y0")?;
+    let th_vec = extract_f64_vec_no_bool(theta, "theta")?;
+    let tobs_vec = extract_f64_vec_no_bool(t_obs, "t_obs")?;
+    let ah = extract_design_2d_no_bool(adj_y_obs, "adj_y_obs")?;
+    let ar = ah.as_mat_ref()?;
+    let mut adj_rows = Vec::with_capacity(ar.nrows());
+    for r in 0..ar.nrows() {
+        adj_rows.push((0..ar.ncols()).map(|c| ar[(r, c)]).collect());
+    }
+    let cfg = build_ode_config(
+        abs_tol, rel_tol, max_steps, init_step, min_step, max_step, safety, fac_min, fac_max, true,
+    )?;
+    let sys = PyOdeSystemAdapter {
+        state_dim: y0_vec.len(),
+        param_dim: th_vec.len(),
+        rhs: rhs.clone().unbind(),
+        jac_y: jac_y.filter(|o| !o.is_none()).map(|o| o.clone().unbind()),
+        jac_theta: jac_theta
+            .filter(|o| !o.is_none())
+            .map(|o| o.clone().unbind()),
+        fd_eps,
+    };
+    let inner = py
+        .detach(|| core_ode_rk45_adjoint(&sys, t0, &y0_vec, &th_vec, &tobs_vec, &adj_rows, &cfg))
+        .map_err(so_err_to_py)?;
+    Ok(PyOdeAdjointResult { inner })
+}
+
+// ============================================================================
 // Submodule registration
 // ============================================================================
 
@@ -7356,6 +9633,14 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_class::<PyHsgpResult>()?;
     sub.add_class::<PyQuasiseparableGp1dResult>()?;
     sub.add_class::<PySparseGpResult>()?;
+    // Wave C3/D1 SMC-ABC, Compound NUTS+Gibbs, Quad GK15 & ODE RK45 classes
+    sub.add_class::<PySmcAbcResult>()?;
+    sub.add_class::<PyDiscreteGibbsResult>()?;
+    sub.add_class::<PyCompoundInferenceData>()?;
+    sub.add_class::<PyQuadResult>()?;
+    sub.add_class::<PyOdeSolution>()?;
+    sub.add_class::<PyOdeForwardSensResult>()?;
+    sub.add_class::<PyOdeAdjointResult>()?;
     // Module-level MCMC, Sparse Laplace & Formula PPL entrypoints
     sub.add_function(wrap_pyfunction!(sample_walnuts, &sub)?)?;
     sub.add_function(wrap_pyfunction!(sample_mclmc, &sub)?)?;
@@ -7400,6 +9685,15 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_function(wrap_pyfunction!(compare_models, &sub)?)?;
     sub.add_function(wrap_pyfunction!(bayes_factor, &sub)?)?;
     sub.add_function(wrap_pyfunction!(savage_dickey_bf, &sub)?)?;
+    // Wave C3/D1 SMC-ABC, Compound NUTS+Gibbs, Quad GK15 & ODE RK45 entrypoints
+    sub.add_function(wrap_pyfunction!(sample_smc_abc, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(sample_discrete_gibbs, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(sample_compound_nuts_gibbs, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(quad_gk15, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(quad_gk15_adaptive, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(ode_rk45, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(ode_rk45_forward_sens, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(ode_rk45_adjoint, &sub)?)?;
 
     parent.add_submodule(&sub)?;
     py.import("sys")?

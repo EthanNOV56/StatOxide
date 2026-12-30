@@ -20,7 +20,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 default = ["full"]
 full = ["kernel", "domain"]
 kernel = ["special", "linalg", "autodiff", "optim", "dist", "formula", "infer"]
-domain = ["stats", "reg", "panel", "tsa", "learners", "causal", "survival", "multivar", "bayes", "survey"]
+domain = ["stats", "reg", "panel", "tsa", "learners", "causal", "survival", "multivar", "bayes", "survey", "spatial"]
 special = ["dep:so-special"]
 linalg = ["dep:so-linalg"]
 autodiff = ["dep:so-autodiff"]
@@ -38,6 +38,7 @@ survival = ["dep:so-survival"]
 multivar = ["dep:so-multivar"]
 bayes = ["dep:so-bayes"]
 survey = ["dep:so-survey"]
+spatial = ["dep:so-spatial"]
 
 [dependencies]
 so-core.workspace = true
@@ -58,6 +59,7 @@ so-survival = { workspace = true, optional = true }
 so-multivar = { workspace = true, optional = true }
 so-bayes = { workspace = true, optional = true }
 so-survey = { workspace = true, optional = true }
+so-spatial = { workspace = true, optional = true }
 
 [dev-dependencies]
 indexmap.workspace = true

@@ -28,6 +28,18 @@
 //! - [`metrics`]: $O(n \log n)$ exact tie-aware Harrell's $C$-index, Uno et al. (2011) IPCW
 //!   $C$-index, Graf et al. (1999) IPCW Brier score & Integrated Brier Score, and Hung–Chiang
 //!   time-dependent ROC-AUC.
+//! - [`rsf`]: Self-contained Random Survival Forests ([`RandomSurvivalForest`]) with pre-sorted
+//!   column splits, Log-Rank and Log-Rank Score splitting, deterministic Rayon tree streams, OOB
+//!   Harrell $C$-index, and $O(1)$-leaf permutation VIMP.
+//! - [`coxnet`]: Warm-started Elastic-Net Cox regularization paths ([`CoxnetModel`]) with
+//!   sequential strong rules, exact Breslow/Efron working derivatives, KKT verification, and
+//!   stratified $K$-fold Verweij–van Houwelingen cross-validation ([`cv_coxnet`]).
+//! - [`cure`]: Parametric Weibull and semi-parametric Cox Mixture Cure models ([`MixtureCureModel`])
+//!   and Austin–Harrell–van Klaveren survival calibration diagnostics ([`survival_calibration`]).
+//! - [`frailty`]: Exact Gamma and Log-Normal Shared Frailty Cox models ([`SharedFrailtyCox`]) and
+//!   Aalen Additive Hazard Regression ([`AalenAdditiveModel`]).
+//! - [`interval`]: Turnbull NPMLE for interval-, left-, and right-censored survival data
+//!   ([`TurnbullNpmle`]) via hybrid EM-ICM active-set optimization.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(
@@ -47,8 +59,13 @@
 pub mod aft;
 pub mod competing_risks;
 pub mod cox;
+pub mod coxnet;
+pub mod cure;
+pub mod frailty;
+pub mod interval;
 pub mod metrics;
 pub mod nonparametric;
+pub mod rsf;
 pub mod tests_surv;
 pub(crate) mod utils;
 
@@ -64,6 +81,16 @@ pub use cox::{
     StratumBaseline, TieMethod, ZphCovariateRow, ZphTransform, cox_zph_test,
     cox_zph_test_with_coef,
 };
+pub use coxnet::{CoxnetConfig, CoxnetModel, CvCoxnetConfig, CvCoxnetResult, cv_coxnet};
+pub use cure::{
+    CureLatency, MixtureCureConfig, MixtureCureFit, MixtureCureModel, SurvCalibMethod,
+    SurvivalCalibrationResult, survival_calibration,
+};
+pub use frailty::{
+    AalenAdditiveModel, AalenConfig, AalenFit, AalenWeightKind, FrailtyDist, SharedFrailtyConfig,
+    SharedFrailtyCox, SharedFrailtyFit,
+};
+pub use interval::{TurnbullConfig, TurnbullFit, TurnbullInterval, TurnbullNpmle};
 pub use metrics::{
     ConcordanceResult, concordance_index, concordance_index_details, integrated_brier_score,
     ipcw_brier_score, time_dependent_auc, uno_c_index,
@@ -71,6 +98,9 @@ pub use metrics::{
 pub use nonparametric::{
     FlemingHarrington, FlemingHarringtonFit, KaplanMeier, KaplanMeierFit, KmCiMethod, LifeTableRow,
     MedianSurvival, NelsonAalen, NelsonAalenFit, RmstResult,
+};
+pub use rsf::{
+    RandomSurvivalForest, RsfConfig, RsfConfigBuilder, RsfSampleMode, RsfSplitRule, RsfSplitSearch,
 };
 pub use tests_surv::{
     LogRankTestResult, LogRankWeight, logrank_test, logrank_trend_test, weighted_logrank_test,

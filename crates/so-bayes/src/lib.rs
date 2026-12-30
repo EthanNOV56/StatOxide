@@ -26,6 +26,12 @@
 //! - [`smc`]: Adaptive-tempering SMC ([`sample_smc`]) with exact log marginal
 //!   likelihood $\ln \hat{Z}$, systematic resampling, MH/HMC rejuvenation, and
 //!   Bayes factors ([`bayes_factor`]).
+//! - [`smc_abc`]: Likelihood-free Del Moral–Doucet–Jasra (2012) adaptive SMC-ABC
+//!   ([`sample_smc_abc`]) with alive-count weights, log-space Gaussian/Epanechnikov/uniform
+//!   kernels, calibrated summary distances, and deterministic Rayon parallelism.
+//! - [`compound`]: Standalone discrete Gibbs ([`sample_discrete_gibbs`]) with
+//!   cancellation-free Liu (1996) Metropolized Gibbs and hybrid continuous–discrete
+//!   compound NUTS + Gibbs sampling ([`sample_compound_nuts_gibbs`]).
 //! - [`diagnostics`]: Vehtari et al. (2021) Split Rank-Normalized [`r_hat`] and
 //!   FFT [`ess_bulk`] / [`ess_tail`], [`mcse_mean`], [`mcse_sd`], [`hdi`], [`eti`],
 //!   [`bfmi_per_chain`], [`summarize`], Zhang–Stephens GPD [`psis_loo`], [`waic`],
@@ -62,6 +68,7 @@
 )]
 
 pub mod calibration;
+pub mod compound;
 pub mod diagnostics;
 pub mod formula_model;
 pub mod gp;
@@ -69,6 +76,7 @@ pub mod mcmc;
 pub mod model;
 pub mod presets;
 pub mod smc;
+pub mod smc_abc;
 pub mod sparse_laplace;
 pub mod vi;
 
@@ -77,6 +85,12 @@ pub use calibration::{
     LooPitResult, ReferenceMoments, SbcConfig, SbcParamResult, SbcResult, TestedMoment,
     ess_adjusted_bh_test, ess_adjusted_bh_test_from_draws, loo_pit, loo_pit_continuous,
     loo_pit_discrete, loo_pit_discrete_cdf, sbc_check, sbc_from_draws, sbc_from_ranks,
+};
+pub use compound::{
+    CompoundInferenceData, CompoundNutsGibbsConfig, CompoundNutsGibbsConfigBuilder, CompoundTarget,
+    DiscreteDomain, DiscreteGibbsConfig, DiscreteGibbsConfigBuilder, DiscreteGibbsResult,
+    DiscreteGibbsTarget, DiscreteKernelKind, DiscreteParamDiagnostics, DiscreteScanOrder,
+    sample_compound_nuts_gibbs, sample_discrete_gibbs,
 };
 pub use diagnostics::{
     ModelComparisonResult, ModelComparisonRow, ParamSummary, PosteriorSummary, PsisLooResult,
@@ -113,6 +127,10 @@ pub use presets::{
 };
 pub use smc::{
     BayesFactorResult, SmcConfig, SmcKernel, SmcResult, SmcTarget, bayes_factor, sample_smc,
+};
+pub use smc_abc::{
+    AbcDistance, AbcKernel, AbcTarget, ClosureAbcTarget, SmcAbcConfig, SmcAbcConfigBuilder,
+    SmcAbcResult, SmcAbcStopReason, sample_smc_abc,
 };
 pub use sparse_laplace::{
     SparseLaplaceConfig, SparseLaplaceEval, SparseLaplaceResult, eval_marginal_laplace,

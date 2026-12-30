@@ -23,6 +23,7 @@
 
 pub mod ad_logprob;
 pub mod bijector;
+pub mod combinators;
 pub mod continuous;
 pub mod discrete;
 pub mod multivariate;
@@ -35,6 +36,7 @@ pub use ad_logprob::{
     poisson_log_logpmf_var, student_t_logpdf_var,
 };
 pub use bijector::Bijector;
+pub use combinators::{Censored, Mixture, Truncated};
 pub use continuous::{
     Beta, BetaPrime, Cauchy, ChiSquared, Exponential, FisherF, Gamma, GeneralizedError,
     GeneralizedExtremeValue, GeneralizedGamma, GeneralizedPareto, Gompertz, Gumbel, HalfNormal,

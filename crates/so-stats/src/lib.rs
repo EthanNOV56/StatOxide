@@ -23,6 +23,7 @@
 )]
 
 pub mod agreement;
+pub mod applied;
 pub mod conformal;
 pub mod correlation;
 pub mod descriptive;
@@ -31,13 +32,27 @@ pub mod experiments;
 pub mod extended_tests;
 pub mod kde;
 pub mod meta;
+pub mod mice;
 pub mod multiple_testing;
 pub mod nonparametric;
+pub mod online;
 pub mod parametric;
+pub mod qmc;
 pub mod resampling;
 pub mod transform;
 
 pub use agreement::{KappaResult, KappaWeights, cohens_kappa, fleiss_kappa};
+pub use applied::{
+    BarnardResult, BarnardStatistic, BoschlooResult, CronbachAlphaResult, IccResult, IccType,
+    KrippendorffAlphaResult, KrippendorffScale, OaxacaComponent, OaxacaFold, OaxacaReference,
+    OaxacaResult, OaxacaVcov, RmAnovaResult, barnard_exact_2x2, boschloo_exact_2x2, circular_mean,
+    circular_resultant_length, cronbach_alpha, icc, jonckheere_terpstra_test, krippendorff_alpha,
+    oaxaca_blinder, page_trend_test, power_anova_oneway, power_chi2_gof, power_correlation,
+    power_one_sample_mean, power_paired_mean, rayleigh_test, rm_anova, sample_size_anova_oneway,
+    sample_size_chi2_gof, sample_size_correlation, sample_size_one_sample_mean,
+    sample_size_paired_mean, tost_1samp, tost_correlation, tost_paired, tost_two_proportions,
+    watson_williams_test,
+};
 pub use conformal::{
     AciMethod, AciResult, ApsResult, ConformalIntervals, CpsResult, EnsembleAggregation,
     MondrianApsResult, MondrianIntervals, RcpsBound, RcpsResult, aci_conformal,
@@ -76,6 +91,10 @@ pub use extended_tests::{
 };
 pub use kde::{BandwidthRule, Kde1d, KdeNd, KernelKind};
 pub use meta::{MetaAnalysisResult, MetaMethod, meta_analysis};
+pub use mice::{
+    FittedColumnImputer, MiceConfig, MiceConfigBuilder, MiceEngine, MiceImputer, MiceMethod,
+    MiceResult, MiceTrace, PmmMatchType, RfDonorNode, VisitSequence,
+};
 pub use multiple_testing::{
     MultipleTestingMethod, MultipleTestingResult, adjust_pvalues, romano_wolf_stepdown,
 };
@@ -84,12 +103,21 @@ pub use nonparametric::{
     chi2_gof, cochran_q, fisher_exact_2x2, friedman_test, kruskal_wallis, mann_whitney_u,
     mcnemar_test, mood_median_test, runs_test, sign_test, wilcoxon_signed_rank,
 };
+pub use online::{
+    OnlineCov, OnlineGroupBy, OnlineMeanVar, OnlineOls, OnlineOlsResult, OnlineQr, OnlineStat,
+    P2Quantile,
+};
 pub use parametric::{
     LeveneCenter, PostHocComparison, anderson_darling_normal, anova_oneway, bartlett_test,
     cramer_von_mises_1samp, cramer_von_mises_2samp, dagostino_pearson, f_test_var,
     fligner_killeen_test, games_howell, jarque_bera, ks_1samp, ks_2samp, levene_test, shapiro_wilk,
     studentized_range_sf, t_test_1samp, t_test_ind, t_test_rel, tukey_hsd, welch_anova,
     z_test_1samp, z_test_2samp,
+};
+pub use qmc::{
+    HaltonScramble, HaltonSequence, LatinHypercube, LhsMode, MAX_QMC_DIM,
+    MAX_SOBOL_SENSITIVITY_DIM, QmcIntegrateResult, SobolIndicesResult, SobolScramble,
+    SobolSequence, centered_discrepancy, qmc_integrate, qmc_scale, sobol_sensitivity_indices,
 };
 pub use resampling::{
     BootstrapMethod, BootstrapResult, JackknifeResult, PermutationKind, bootstrap_ci,

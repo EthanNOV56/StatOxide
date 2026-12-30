@@ -31,10 +31,11 @@ use so_infer::{
     GeneratedColumn, HacBandwidth, HacSpec, Inference, InferenceComparison, InferenceRequest,
     InferenceStatus, InferenceVcov, JointVcovReport, JointWaldResult, LeafInfo, MStage,
     MStageConfig, PosteriorEstimate, PosteriorIntervalKind, PosteriorStatus, PredictScale,
-    ResamplingPlan, ResamplingScheme, Rows, Sample, SimultaneousCiResult, TimeBlockKind,
+    ResamplingPlan, ResamplingScheme, Rows, RubinConfig, RubinMultivarResult, RubinPool,
+    RubinScalarResult, RubinWaldResult, Sample, SimultaneousCiResult, TimeBlockKind,
     TwoWayPsdPolicy, compare_inference as core_compare_inference,
 };
-use so_linalg::Mat;
+use so_linalg::{Col, Mat};
 use so_panel::{FeOlsConfig, FeOlsModel, PreparedFeOls};
 use so_reg::{
     DesignColumn, GlmModel, GlmStage, GlmStageConfig, LogitModel, LogitStage, OlsModel, OlsStage,
@@ -56,8 +57,8 @@ use crate::numpy_bridge::{
 use crate::panel::extract_fe_groups_opt;
 use crate::reg::{parse_glm_family, resolve_glm_link};
 use crate::result_common::{
-    PyReadonlyMapping, mapping_contains, mapping_get, mapping_getitem, mapping_items, mapping_iter,
-    mapping_keys, mapping_len, mapping_values, parse_missing_policy,
+    PyReadonlyMapping, PySummaryTable, mapping_contains, mapping_get, mapping_getitem,
+    mapping_items, mapping_iter, mapping_keys, mapping_len, mapping_values, parse_missing_policy,
 };
 use crate::survival::parse_tie_method;
 use crate::{conf_int_to_dict, parse_typed_weights, so_err_to_py};
@@ -7539,6 +7540,981 @@ fn weighted_mean_estimate(
     Ok(PyEstimate { inner: est })
 }
 
+// ============================================================================
+// Wave C4: Rubin (1987) / Barnard-Rubin (1999) / D1 & D2 Multiple-Imputation Pooling
+// ============================================================================
+
+fn rubin_status_str(status: InferenceStatus) -> &'static str {
+    match status {
+        InferenceStatus::Ok => "ok",
+        InferenceStatus::Degenerate => "degenerate",
+        InferenceStatus::UnstableDenominator => "unstable_denominator",
+    }
+}
+
+fn parse_rubin_config(
+    alpha: StrictF64,
+    null: StrictF64,
+    df_com: Option<StrictF64>,
+) -> PyResult<RubinConfig> {
+    let mut builder = RubinConfig::builder().with_alpha(alpha.0).with_null(null.0);
+    if let Some(df) = df_com {
+        builder = builder.with_df_com(Some(df.0));
+    }
+    so_core::ConfigBuilder::build(builder).map_err(so_err_to_py)
+}
+
+fn extract_estimate_list(obj: &Bound<'_, PyAny>) -> PyResult<Vec<Estimate>> {
+    if obj.is_instance_of::<PyString>()
+        || obj.is_instance_of::<PyBytes>()
+        || obj.is_instance_of::<PyDict>()
+    {
+        return Err(PyTypeError::new_err(
+            "estimates must be a sequence of statoxide.infer.Estimate objects",
+        ));
+    }
+    let iter = obj.try_iter().map_err(|_| {
+        PyTypeError::new_err("estimates must be a sequence of statoxide.infer.Estimate objects")
+    })?;
+    let mut out = Vec::new();
+    for item in iter {
+        let elem = item?;
+        let est = elem.extract::<PyRef<'_, PyEstimate>>().map_err(|_| {
+            PyTypeError::new_err("every element of estimates must be an Estimate handle")
+        })?;
+        out.push(est.inner.clone());
+    }
+    Ok(out)
+}
+
+fn extract_estimate_vec_list(obj: &Bound<'_, PyAny>) -> PyResult<Vec<EstimateVec>> {
+    if obj.is_instance_of::<PyString>()
+        || obj.is_instance_of::<PyBytes>()
+        || obj.is_instance_of::<PyDict>()
+    {
+        return Err(PyTypeError::new_err(
+            "estimates must be a sequence of statoxide.infer.EstimateVec objects",
+        ));
+    }
+    let iter = obj.try_iter().map_err(|_| {
+        PyTypeError::new_err("estimates must be a sequence of statoxide.infer.EstimateVec objects")
+    })?;
+    let mut out = Vec::new();
+    for item in iter {
+        let elem = item?;
+        let ev = elem.extract::<PyRef<'_, PyEstimateVec>>().map_err(|_| {
+            PyTypeError::new_err("every element of estimates must be an EstimateVec handle")
+        })?;
+        out.push(ev.inner.clone());
+    }
+    Ok(out)
+}
+
+fn extract_q_vecs(q: &Bound<'_, PyAny>) -> PyResult<Vec<Col<f64>>> {
+    reject_numpy_masked(q, "q")?;
+    if let Ok(arr2) = Array2F64::extract(q) {
+        let m_ref = arr2.as_mat_ref()?;
+        let (m, k) = (m_ref.nrows(), m_ref.ncols());
+        let mut out = Vec::with_capacity(m);
+        for l in 0..m {
+            out.push(Col::from_fn(k, |j| m_ref[(l, j)]));
+        }
+        return Ok(out);
+    }
+    if q.is_instance_of::<PyString>()
+        || q.is_instance_of::<PyBytes>()
+        || q.is_instance_of::<PyDict>()
+    {
+        return Err(PyTypeError::new_err(
+            "q must be a 2D (m, k) numeric array or sequence of 1D length-k arrays",
+        ));
+    }
+    let iter = q.try_iter().map_err(|_| {
+        PyTypeError::new_err(
+            "q must be a 2D (m, k) numeric array or sequence of 1D length-k arrays",
+        )
+    })?;
+    let mut out = Vec::new();
+    for item in iter {
+        let elem = item?;
+        let v = extract_strict_1d_f64(&elem, "q[l]")?;
+        let s = v.as_slice()?;
+        out.push(Col::from_fn(s.len(), |j| s[j]));
+    }
+    Ok(out)
+}
+
+fn extract_u_mats(u: &Bound<'_, PyAny>) -> PyResult<Vec<Mat<f64>>> {
+    reject_numpy_masked(u, "u")?;
+    if let Ok(arr3) = u.extract::<PyReadonlyArray3<'_, f64>>() {
+        let shape = arr3.shape();
+        let (m, k1, k2) = (shape[0], shape[1], shape[2]);
+        let view = arr3.as_array();
+        let mut out = Vec::with_capacity(m);
+        for l in 0..m {
+            out.push(Mat::from_fn(k1, k2, |r, c| view[(l, r, c)]));
+        }
+        return Ok(out);
+    }
+    if u.is_instance_of::<PyString>()
+        || u.is_instance_of::<PyBytes>()
+        || u.is_instance_of::<PyDict>()
+    {
+        return Err(PyTypeError::new_err(
+            "u must be a 3D (m, k, k) numeric array or sequence of 2D (k, k) matrices",
+        ));
+    }
+    let iter = u.try_iter().map_err(|_| {
+        PyTypeError::new_err(
+            "u must be a 3D (m, k, k) numeric array or sequence of 2D (k, k) matrices",
+        )
+    })?;
+    let mut out = Vec::new();
+    for item in iter {
+        let elem = item?;
+        validate_numeric_py_input(&elem, "u[l]")?;
+        let mh = extract_design_2d(&elem)?;
+        let mr = mh.as_mat_ref()?;
+        out.push(Mat::from_fn(mr.nrows(), mr.ncols(), |r, c| mr[(r, c)]));
+    }
+    Ok(out)
+}
+
+const RUBIN_SCALAR_KEYS: &[&str] = &[
+    "m",
+    "pooled_estimate",
+    "within_var",
+    "between_var",
+    "total_var",
+    "std_error",
+    "lambda_",
+    "riv",
+    "fmi",
+    "df_old",
+    "df",
+    "df_com",
+    "statistic",
+    "p_value",
+    "conf_int",
+    "alpha",
+    "null",
+    "status",
+    "label",
+];
+
+/// Frozen scalar multiple-imputation pooling result (`RubinPool::pool_scalar` / `pool_estimates`).
+#[pyclass(
+    frozen,
+    skip_from_py_object,
+    name = "RubinScalarResult",
+    module = "statoxide.infer"
+)]
+#[derive(Clone)]
+pub(crate) struct PyRubinScalarResult {
+    inner: RubinScalarResult,
+}
+
+impl PyRubinScalarResult {
+    pub(crate) const fn from_inner(inner: RubinScalarResult) -> Self {
+        Self { inner }
+    }
+}
+
+impl PyReadonlyMapping for PyRubinScalarResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(RUBIN_SCALAR_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("m", self.inner.m)?;
+        out.set_item("pooled_estimate", self.inner.pooled_estimate)?;
+        out.set_item("within_var", self.inner.within_var)?;
+        out.set_item("between_var", self.inner.between_var)?;
+        out.set_item("total_var", self.inner.total_var)?;
+        out.set_item("std_error", self.inner.std_error)?;
+        out.set_item("lambda_", self.inner.lambda)?;
+        out.set_item("riv", self.inner.riv)?;
+        out.set_item("fmi", self.inner.fmi)?;
+        out.set_item("df_old", self.inner.df_old)?;
+        out.set_item("df", self.inner.df)?;
+        out.set_item("df_com", self.inner.df_com)?;
+        out.set_item("statistic", self.inner.statistic)?;
+        out.set_item("p_value", self.inner.p_value)?;
+        match self.inner.conf_int {
+            Some(ci) => out.set_item("conf_int", conf_int_to_dict(py, ci)?)?,
+            None => out.set_item("conf_int", py.None())?,
+        }
+        out.set_item("alpha", self.inner.alpha)?;
+        out.set_item("null", self.inner.null)?;
+        out.set_item("status", rubin_status_str(self.inner.status))?;
+        out.set_item("label", self.inner.label.clone())?;
+        Ok(out)
+    }
+}
+
+#[pymethods]
+impl PyRubinScalarResult {
+    #[getter]
+    fn m(&self) -> usize {
+        self.inner.m
+    }
+
+    #[getter]
+    fn pooled_estimate(&self) -> f64 {
+        self.inner.pooled_estimate
+    }
+
+    #[getter]
+    fn within_var(&self) -> Option<f64> {
+        self.inner.within_var
+    }
+
+    #[getter]
+    fn between_var(&self) -> Option<f64> {
+        self.inner.between_var
+    }
+
+    #[getter]
+    fn total_var(&self) -> Option<f64> {
+        self.inner.total_var
+    }
+
+    #[getter]
+    fn std_error(&self) -> Option<f64> {
+        self.inner.std_error
+    }
+
+    #[getter]
+    fn lambda_(&self) -> Option<f64> {
+        self.inner.lambda
+    }
+
+    #[getter]
+    fn riv(&self) -> Option<f64> {
+        self.inner.riv
+    }
+
+    #[getter]
+    fn fmi(&self) -> Option<f64> {
+        self.inner.fmi
+    }
+
+    #[getter]
+    fn df_old(&self) -> Option<f64> {
+        self.inner.df_old
+    }
+
+    #[getter]
+    fn df(&self) -> Option<f64> {
+        self.inner.df
+    }
+
+    #[getter]
+    fn df_com(&self) -> Option<f64> {
+        self.inner.df_com
+    }
+
+    #[getter]
+    fn statistic(&self) -> Option<f64> {
+        self.inner.statistic
+    }
+
+    #[getter]
+    fn p_value(&self) -> Option<f64> {
+        self.inner.p_value
+    }
+
+    #[getter]
+    fn conf_int(&self) -> Option<PyConfInt> {
+        self.inner.conf_int.map(|inner| PyConfInt { inner })
+    }
+
+    #[getter]
+    fn alpha(&self) -> f64 {
+        self.inner.alpha
+    }
+
+    #[getter]
+    fn null(&self) -> f64 {
+        self.inner.null
+    }
+
+    #[getter]
+    fn status(&self) -> &'static str {
+        rubin_status_str(self.inner.status)
+    }
+
+    #[getter]
+    fn label(&self) -> Option<&str> {
+        self.inner.label.as_deref()
+    }
+
+    /// Extended degrees of freedom (`inf` when `status == 'ok'` and `df` is `None`, else `nan`).
+    fn df_extended(&self) -> f64 {
+        self.inner.df()
+    }
+
+    /// Extended relative increase in variance (`inf` when `status == 'ok'` and `riv` is `None`).
+    fn riv_extended(&self) -> f64 {
+        self.inner.riv()
+    }
+
+    /// Export a structured JSON-finite `EvidenceReport` dict (`schema_version == 1`).
+    #[pyo3(signature = (label = ""), text_signature = "($self, label='')")]
+    fn evidence<'py>(&self, py: Python<'py>, label: &str) -> PyResult<Bound<'py, PyDict>> {
+        let rep = self.inner.to_evidence_report(label);
+        evidence_report_to_pydict(py, &rep)
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default.as_ref())
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "RubinScalarResult(m={}, pooled_estimate={:.6}, status='{}')",
+            self.inner.m,
+            self.inner.pooled_estimate,
+            rubin_status_str(self.inner.status)
+        )
+    }
+}
+
+const RUBIN_WALD_KEYS: &[&str] = &["method", "statistic", "df1", "df2", "p_value", "riv", "m"];
+
+/// Frozen multivariate $D_1$ or $D_2$ pooled Wald test result.
+#[pyclass(
+    frozen,
+    skip_from_py_object,
+    name = "RubinWaldResult",
+    module = "statoxide.infer"
+)]
+#[derive(Clone)]
+pub(crate) struct PyRubinWaldResult {
+    inner: RubinWaldResult,
+}
+
+impl PyReadonlyMapping for PyRubinWaldResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(RUBIN_WALD_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("method", self.inner.method.as_str())?;
+        out.set_item("statistic", self.inner.statistic)?;
+        out.set_item("df1", self.inner.df1)?;
+        out.set_item("df2", self.inner.df2)?;
+        out.set_item("p_value", self.inner.p_value)?;
+        out.set_item("riv", self.inner.riv)?;
+        out.set_item("m", self.inner.m)?;
+        Ok(out)
+    }
+}
+
+#[pymethods]
+impl PyRubinWaldResult {
+    #[getter]
+    fn method(&self) -> &str {
+        self.inner.method.as_str()
+    }
+
+    #[getter]
+    fn statistic(&self) -> f64 {
+        self.inner.statistic
+    }
+
+    #[getter]
+    fn df1(&self) -> f64 {
+        self.inner.df1
+    }
+
+    #[getter]
+    fn df2(&self) -> Option<f64> {
+        self.inner.df2
+    }
+
+    #[getter]
+    fn p_value(&self) -> f64 {
+        self.inner.p_value
+    }
+
+    #[getter]
+    fn riv(&self) -> f64 {
+        self.inner.riv
+    }
+
+    #[getter]
+    fn m(&self) -> usize {
+        self.inner.m
+    }
+
+    /// Extended denominator degrees of freedom (`inf` when `df2` is `None`).
+    fn df2_extended(&self) -> f64 {
+        self.inner.df2()
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default.as_ref())
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "RubinWaldResult(method='{}', statistic={:.6}, df1={:.1}, p_value={:.4e})",
+            self.inner.method, self.inner.statistic, self.inner.df1, self.inner.p_value
+        )
+    }
+}
+
+const RUBIN_MULTIVAR_KEYS: &[&str] = &[
+    "m",
+    "dim",
+    "names",
+    "pooled_estimate",
+    "within_cov",
+    "between_cov",
+    "total_cov",
+    "coords",
+    "alpha",
+    "df_com",
+];
+
+/// Frozen multivariate multiple-imputation pooling result (`RubinPool::pool_multivar` / `pool_estimate_vecs`).
+#[pyclass(
+    frozen,
+    skip_from_py_object,
+    name = "RubinMultivarResult",
+    module = "statoxide.infer"
+)]
+#[derive(Clone)]
+pub(crate) struct PyRubinMultivarResult {
+    inner: RubinMultivarResult,
+}
+
+impl PyRubinMultivarResult {
+    pub(crate) const fn from_inner(inner: RubinMultivarResult) -> Self {
+        Self { inner }
+    }
+}
+
+impl PyReadonlyMapping for PyRubinMultivarResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(RUBIN_MULTIVAR_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("m", self.inner.m)?;
+        out.set_item("dim", self.inner.dim)?;
+        out.set_item("names", self.inner.names.clone())?;
+        let est: Vec<f64> = (0..self.inner.dim)
+            .map(|i| self.inner.pooled_estimate[i])
+            .collect();
+        out.set_item("pooled_estimate", vec_f64_to_pyarray1(py, est))?;
+        out.set_item(
+            "within_cov",
+            mat_to_pyarray2(py, self.inner.within_cov.as_ref())?,
+        )?;
+        out.set_item(
+            "between_cov",
+            mat_to_pyarray2(py, self.inner.between_cov.as_ref())?,
+        )?;
+        out.set_item(
+            "total_cov",
+            mat_to_pyarray2(py, self.inner.total_cov.as_ref())?,
+        )?;
+        let coords = PyList::empty(py);
+        for c in &self.inner.coords {
+            coords.append(Py::new(py, PyRubinScalarResult::from_inner(c.clone()))?)?;
+        }
+        out.set_item("coords", coords)?;
+        out.set_item("alpha", self.inner.alpha)?;
+        out.set_item("df_com", self.inner.df_com)?;
+        Ok(out)
+    }
+}
+
+#[pymethods]
+impl PyRubinMultivarResult {
+    #[getter]
+    fn m(&self) -> usize {
+        self.inner.m
+    }
+
+    #[getter]
+    fn dim(&self) -> usize {
+        self.inner.dim
+    }
+
+    #[getter]
+    fn names(&self) -> Vec<String> {
+        self.inner.names.clone()
+    }
+
+    #[getter]
+    fn pooled_estimate<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        let est: Vec<f64> = (0..self.inner.dim)
+            .map(|i| self.inner.pooled_estimate[i])
+            .collect();
+        vec_f64_to_pyarray1(py, est)
+    }
+
+    #[getter]
+    fn within_cov<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.inner.within_cov.as_ref())
+    }
+
+    #[getter]
+    fn between_cov<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.inner.between_cov.as_ref())
+    }
+
+    #[getter]
+    fn total_cov<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.inner.total_cov.as_ref())
+    }
+
+    #[getter]
+    fn coords(&self) -> Vec<PyRubinScalarResult> {
+        self.inner
+            .coords
+            .iter()
+            .cloned()
+            .map(PyRubinScalarResult::from_inner)
+            .collect()
+    }
+
+    #[getter]
+    fn alpha(&self) -> f64 {
+        self.inner.alpha
+    }
+
+    #[getter]
+    fn df_com(&self) -> Option<f64> {
+        self.inner.df_com
+    }
+
+    /// Render coordinate-wise pooled estimates as a `SummaryTable`.
+    fn summary(&self) -> PySummaryTable {
+        PySummaryTable::new(self.inner.summary_table())
+    }
+
+    /// Multivariate Li-Raghunathan-Rubin (1991) $D_1$ Wald test of $H_0: Q = \text{null}$.
+    #[pyo3(signature = (null = None), text_signature = "($self, null=None)")]
+    fn test_d1(
+        &self,
+        py: Python<'_>,
+        null: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<PyRubinWaldResult> {
+        let null_vec = match null.filter(|o| !o.is_none()) {
+            Some(obj) => extract_strict_1d_f64(obj, "null")?.as_slice()?.to_vec(),
+            None => vec![0.0; self.inner.dim],
+        };
+        let res = py
+            .detach(|| self.inner.test_d1(&null_vec))
+            .map_err(so_err_to_py)?;
+        Ok(PyRubinWaldResult { inner: res })
+    }
+
+    /// Multivariate $D_1$ linear-contrast test of $H_0: C Q = c_0$.
+    #[pyo3(signature = (contrast_mat, c0 = None), text_signature = "($self, contrast_mat, c0=None)")]
+    fn test_d1_contrast(
+        &self,
+        py: Python<'_>,
+        contrast_mat: &Bound<'_, PyAny>,
+        c0: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<PyRubinWaldResult> {
+        validate_numeric_py_input(contrast_mat, "contrast_mat")?;
+        let ch = extract_design_2d(contrast_mat)?;
+        let cr = ch.as_mat_ref()?;
+        let c0_vec = match c0.filter(|o| !o.is_none()) {
+            Some(obj) => extract_strict_1d_f64(obj, "c0")?.as_slice()?.to_vec(),
+            None => vec![0.0; cr.nrows()],
+        };
+        let res = py
+            .detach(|| self.inner.test_d1_contrast(cr, &c0_vec))
+            .map_err(so_err_to_py)?;
+        Ok(PyRubinWaldResult { inner: res })
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default.as_ref())
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "RubinMultivarResult(m={}, dim={})",
+            self.inner.m, self.inner.dim
+        )
+    }
+}
+
+/// Pool $m \ge 2$ scalar point estimates `q` and within-imputation variances `u` via Rubin's
+/// (1987) rules with optional Barnard-Rubin (1999) small-sample `df_com` adjustment.
+#[pyfunction]
+#[pyo3(
+    signature = (q, u, *, alpha = StrictF64(0.05), null = StrictF64(0.0), df_com = None),
+    text_signature = "(q, u, *, alpha=0.05, null=0.0, df_com=None)"
+)]
+fn pool_rubin_scalar(
+    py: Python<'_>,
+    q: &Bound<'_, PyAny>,
+    u: &Bound<'_, PyAny>,
+    alpha: StrictF64,
+    null: StrictF64,
+    df_com: Option<StrictF64>,
+) -> PyResult<PyRubinScalarResult> {
+    let q_arr = extract_strict_1d_f64(q, "q")?;
+    let u_arr = extract_strict_1d_f64(u, "u")?;
+    let qs = q_arr.as_slice()?;
+    let us = u_arr.as_slice()?;
+    let cfg = parse_rubin_config(alpha, null, df_com)?;
+    let inner = py
+        .detach(|| RubinPool::pool_scalar(qs, us, &cfg))
+        .map_err(so_err_to_py)?;
+    Ok(PyRubinScalarResult::from_inner(inner))
+}
+
+/// Pool $m \ge 2$ composable `Estimate` handles evaluated under the requested variance design.
+#[pyfunction]
+#[pyo3(
+    signature = (
+        estimates,
+        vcov = "hc0",
+        *,
+        alpha = StrictF64(0.05),
+        null = StrictF64(0.0),
+        df_com = None,
+        psd_policy = "clip_zero",
+        kernel = None,
+        lags = None,
+        bandwidth = None,
+        auto = None,
+    ),
+    text_signature = "(estimates, vcov='hc0', *, alpha=0.05, null=0.0, df_com=None, psd_policy='clip_zero', kernel=None, lags=None, bandwidth=None, auto=None)"
+)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors full InferenceRequest + RubinConfig Python keyword surface"
+)]
+fn pool_rubin_estimates(
+    py: Python<'_>,
+    estimates: &Bound<'_, PyAny>,
+    vcov: &str,
+    alpha: StrictF64,
+    null: StrictF64,
+    df_com: Option<StrictF64>,
+    psd_policy: &str,
+    kernel: Option<&str>,
+    lags: Option<&Bound<'_, PyAny>>,
+    bandwidth: Option<&Bound<'_, PyAny>>,
+    auto: Option<&str>,
+) -> PyResult<PyRubinScalarResult> {
+    let ests = extract_estimate_list(estimates)?;
+    let req = parse_infer_request(vcov, alpha, null, kernel, lags, bandwidth, auto, psd_policy)?;
+    let cfg = parse_rubin_config(alpha, null, df_com)?;
+    let inner = py
+        .detach(|| RubinPool::pool_estimates(&ests, &req, &cfg))
+        .map_err(so_err_to_py)?;
+    Ok(PyRubinScalarResult::from_inner(inner))
+}
+
+/// Pool $m \ge 2$ parameter vectors `q` and within-imputation covariance matrices `u`.
+#[pyfunction]
+#[pyo3(
+    signature = (q, u, *, names = None, alpha = StrictF64(0.05), null = StrictF64(0.0), df_com = None),
+    text_signature = "(q, u, *, names=None, alpha=0.05, null=0.0, df_com=None)"
+)]
+fn pool_rubin_multivar(
+    py: Python<'_>,
+    q: &Bound<'_, PyAny>,
+    u: &Bound<'_, PyAny>,
+    names: Option<Vec<String>>,
+    alpha: StrictF64,
+    null: StrictF64,
+    df_com: Option<StrictF64>,
+) -> PyResult<PyRubinMultivarResult> {
+    let q_vecs = extract_q_vecs(q)?;
+    let u_mats = extract_u_mats(u)?;
+    let cfg = parse_rubin_config(alpha, null, df_com)?;
+    let inner = py
+        .detach(|| RubinPool::pool_multivar(&q_vecs, &u_mats, names.as_deref(), &cfg))
+        .map_err(so_err_to_py)?;
+    Ok(PyRubinMultivarResult::from_inner(inner))
+}
+
+/// Pool $m \ge 2$ composable `EstimateVec` handles under the requested variance design.
+#[pyfunction]
+#[pyo3(
+    signature = (
+        estimates,
+        vcov = "hc0",
+        *,
+        alpha = StrictF64(0.05),
+        null = StrictF64(0.0),
+        df_com = None,
+        psd_policy = "clip_zero",
+        kernel = None,
+        lags = None,
+        bandwidth = None,
+        auto = None,
+    ),
+    text_signature = "(estimates, vcov='hc0', *, alpha=0.05, null=0.0, df_com=None, psd_policy='clip_zero', kernel=None, lags=None, bandwidth=None, auto=None)"
+)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors full InferenceRequest + RubinConfig Python keyword surface"
+)]
+fn pool_rubin_estimate_vecs(
+    py: Python<'_>,
+    estimates: &Bound<'_, PyAny>,
+    vcov: &str,
+    alpha: StrictF64,
+    null: StrictF64,
+    df_com: Option<StrictF64>,
+    psd_policy: &str,
+    kernel: Option<&str>,
+    lags: Option<&Bound<'_, PyAny>>,
+    bandwidth: Option<&Bound<'_, PyAny>>,
+    auto: Option<&str>,
+) -> PyResult<PyRubinMultivarResult> {
+    let ests = extract_estimate_vec_list(estimates)?;
+    let req = parse_infer_request(vcov, alpha, null, kernel, lags, bandwidth, auto, psd_policy)?;
+    let cfg = parse_rubin_config(alpha, null, df_com)?;
+    let inner = py
+        .detach(|| RubinPool::pool_estimate_vecs(&ests, req.vcov, req.psd_policy, &cfg))
+        .map_err(so_err_to_py)?;
+    Ok(PyRubinMultivarResult::from_inner(inner))
+}
+
+/// Direct multivariate $D_1$ pooled Wald test of $H_0: Q = \text{null}$ across $m \ge 2$
+/// imputation vectors and within-imputation covariance matrices.
+#[pyfunction]
+#[pyo3(
+    signature = (q, u, null = None, *, alpha = StrictF64(0.05), df_com = None),
+    text_signature = "(q, u, null=None, *, alpha=0.05, df_com=None)"
+)]
+fn pool_rubin_d1(
+    py: Python<'_>,
+    q: &Bound<'_, PyAny>,
+    u: &Bound<'_, PyAny>,
+    null: Option<&Bound<'_, PyAny>>,
+    alpha: StrictF64,
+    df_com: Option<StrictF64>,
+) -> PyResult<PyRubinWaldResult> {
+    let q_vecs = extract_q_vecs(q)?;
+    let u_mats = extract_u_mats(u)?;
+    let k = q_vecs.first().map_or(0, Col::len);
+    let null_vec = match null.filter(|o| !o.is_none()) {
+        Some(obj) => extract_strict_1d_f64(obj, "null")?.as_slice()?.to_vec(),
+        None => vec![0.0; k],
+    };
+    let cfg = parse_rubin_config(alpha, StrictF64(0.0), df_com)?;
+    let inner = py
+        .detach(|| RubinPool::pool_d1(&q_vecs, &u_mats, &null_vec, &cfg))
+        .map_err(so_err_to_py)?;
+    Ok(PyRubinWaldResult { inner })
+}
+
+/// Li-Meng-Raghunathan-Rubin (1991) $D_2$ pooled test combining $m \ge 2$ scalar $\chi^2_k$
+/// Wald statistics across imputations.
+#[pyfunction]
+#[pyo3(signature = (d_stats, k), text_signature = "(d_stats, k)")]
+fn pool_rubin_d2(
+    py: Python<'_>,
+    d_stats: &Bound<'_, PyAny>,
+    k: StrictUsize,
+) -> PyResult<PyRubinWaldResult> {
+    let arr = extract_strict_1d_f64(d_stats, "d_stats")?;
+    let ds = arr.as_slice()?;
+    let inner = py
+        .detach(|| RubinPool::pool_d2(ds, k.0))
+        .map_err(so_err_to_py)?;
+    Ok(PyRubinWaldResult { inner })
+}
+
+/// Pool joint Wald $\chi^2_k$ statistics from $m \ge 2$ `EstimateVec` handles via $D_2$.
+#[pyfunction]
+#[pyo3(
+    signature = (
+        estimates,
+        null = None,
+        vcov = "hc0",
+        *,
+        alpha = StrictF64(0.05),
+        psd_policy = "clip_zero",
+        kernel = None,
+        lags = None,
+        bandwidth = None,
+        auto = None,
+    ),
+    text_signature = "(estimates, null=None, vcov='hc0', *, alpha=0.05, psd_policy='clip_zero', kernel=None, lags=None, bandwidth=None, auto=None)"
+)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors full InferenceRequest + D2 Python keyword surface"
+)]
+fn pool_rubin_d2_estimate_vecs(
+    py: Python<'_>,
+    estimates: &Bound<'_, PyAny>,
+    null: Option<&Bound<'_, PyAny>>,
+    vcov: &str,
+    alpha: StrictF64,
+    psd_policy: &str,
+    kernel: Option<&str>,
+    lags: Option<&Bound<'_, PyAny>>,
+    bandwidth: Option<&Bound<'_, PyAny>>,
+    auto: Option<&str>,
+) -> PyResult<PyRubinWaldResult> {
+    let ests = extract_estimate_vec_list(estimates)?;
+    let k = ests.first().map_or(0, EstimateVec::len);
+    let null_vec = match null.filter(|o| !o.is_none()) {
+        Some(obj) => extract_strict_1d_f64(obj, "null")?.as_slice()?.to_vec(),
+        None => vec![0.0; k],
+    };
+    let req = parse_infer_request(
+        vcov,
+        alpha,
+        StrictF64(0.0),
+        kernel,
+        lags,
+        bandwidth,
+        auto,
+        psd_policy,
+    )?;
+    let inner = py
+        .detach(|| RubinPool::pool_d2_estimate_vecs(&ests, &null_vec, req.vcov, alpha.0))
+        .map_err(so_err_to_py)?;
+    Ok(PyRubinWaldResult { inner })
+}
+
 pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult<()> {
     let sub = PyModule::new(py, "infer")?;
     sub.add_class::<PySample>()?;
@@ -7563,6 +8539,9 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_class::<PyLeafInfo>()?;
     sub.add_class::<PyInference>()?;
     sub.add_class::<PyExplanation>()?;
+    sub.add_class::<PyRubinScalarResult>()?;
+    sub.add_class::<PyRubinWaldResult>()?;
+    sub.add_class::<PyRubinMultivarResult>()?;
     sub.add_function(wrap_pyfunction!(sample, &sub)?)?;
     sub.add_function(wrap_pyfunction!(sample_from_ids, &sub)?)?;
     sub.add_function(wrap_pyfunction!(compare_inference, &sub)?)?;
@@ -7571,6 +8550,13 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_function(wrap_pyfunction!(ess_basic_matrix, &sub)?)?;
     sub.add_function(wrap_pyfunction!(hac_mean_test, &sub)?)?;
     sub.add_function(wrap_pyfunction!(weighted_mean_estimate, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(pool_rubin_scalar, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(pool_rubin_estimates, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(pool_rubin_multivar, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(pool_rubin_estimate_vecs, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(pool_rubin_d1, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(pool_rubin_d2, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(pool_rubin_d2_estimate_vecs, &sub)?)?;
     parent.add_submodule(&sub)?;
     Ok(())
 }

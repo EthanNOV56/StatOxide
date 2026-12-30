@@ -278,7 +278,7 @@ fn erfcx_diff_pos(u: f64, v: f64, du: f64) -> f64 {
 }
 
 /// Safeguarded bracketed Newton-bisection solver for $F(x) = p$ with $F$ increasing.
-fn invert_cdf_bracketed<F, D>(
+pub(crate) fn invert_cdf_bracketed<F, D>(
     cdf_fn: F,
     pdf_fn: D,
     p: f64,
@@ -390,7 +390,7 @@ where
 }
 
 /// Safeguarded bracketed Newton-bisection solver for $\bar{F}(x) = q$ with $\bar{F}$ decreasing.
-fn invert_sf_bracketed<F, D>(
+pub(crate) fn invert_sf_bracketed<F, D>(
     sf_fn: F,
     pdf_fn: D,
     q: f64,

@@ -35,6 +35,7 @@ EXPECTED_SUBMODULES = (
     "multivar",
     "bayes",
     "survey",
+    "spatial",
 )
 
 EXPECTED_PY_SUBMODULES = ("bayes_dsl",)

@@ -13,15 +13,15 @@ use pyo3::types::PyDict;
 use rayon::prelude::*;
 use so_core::{SoResult, SoRng};
 use so_dist::{
-    Bernoulli, Beta, BetaBinomial, BetaPrime, Bijector, Binomial, Categorical, Cauchy, ChiSquared,
-    ContinuousDist, ConwayMaxwellPoisson, Dirichlet, DiscreteDist, DiscreteUniform, Exponential,
-    FisherF, Gamma, GeneralizedError, GeneralizedExtremeValue, GeneralizedGamma, GeneralizedPareto,
-    Geometric, Gompertz, Gumbel, HalfNormal, HansenSkewT, Hypergeometric, InverseGamma,
-    InverseGaussian, InverseWishart, Laplace, LkjCorr, LogLogistic, LogNormal, Logistic,
-    MatrixNormal, Multinomial, MultivariateDist, MultivariateNormal, MultivariateStudentT,
-    NegativeBinomial, NoncentralChiSquared, NoncentralF, NoncentralT, Normal, Pareto, Poisson,
-    Rayleigh, Skellam, SkewNormal, StudentT, TruncatedNormal, Uniform, VonMises, Weibull, Wishart,
-    ZeroInflatedNegBin, ZeroInflatedPoisson, Zipf,
+    Bernoulli, Beta, BetaBinomial, BetaPrime, Bijector, Binomial, Categorical, Cauchy, Censored,
+    ChiSquared, ContinuousDist, ConwayMaxwellPoisson, Dirichlet, DiscreteDist, DiscreteUniform,
+    Exponential, FisherF, Gamma, GeneralizedError, GeneralizedExtremeValue, GeneralizedGamma,
+    GeneralizedPareto, Geometric, Gompertz, Gumbel, HalfNormal, HansenSkewT, Hypergeometric,
+    InverseGamma, InverseGaussian, InverseWishart, Laplace, LkjCorr, LogLogistic, LogNormal,
+    Logistic, MatrixNormal, Mixture, Multinomial, MultivariateDist, MultivariateNormal,
+    MultivariateStudentT, NegativeBinomial, NoncentralChiSquared, NoncentralF, NoncentralT, Normal,
+    Pareto, Poisson, Rayleigh, Skellam, SkewNormal, StudentT, Truncated, TruncatedNormal, Uniform,
+    VonMises, Weibull, Wishart, ZeroInflatedNegBin, ZeroInflatedPoisson, Zipf,
 };
 use so_linalg::{Mat, mat_ref_row_major};
 
@@ -442,6 +442,93 @@ fn eval_continuous_impl<D: ContinuousDist + Sync + ?Sized>(
     }
 }
 
+struct DynContinuousDist(Box<dyn ContinuousDist + Send + Sync>);
+
+impl ContinuousDist for DynContinuousDist {
+    fn pdf(&self, x: f64) -> f64 {
+        self.0.pdf(x)
+    }
+
+    fn log_pdf(&self, x: f64) -> f64 {
+        self.0.log_pdf(x)
+    }
+
+    fn cdf(&self, x: f64) -> f64 {
+        self.0.cdf(x)
+    }
+
+    fn sf(&self, x: f64) -> f64 {
+        self.0.sf(x)
+    }
+
+    fn log_cdf(&self, x: f64) -> f64 {
+        self.0.log_cdf(x)
+    }
+
+    fn log_sf(&self, x: f64) -> f64 {
+        self.0.log_sf(x)
+    }
+
+    fn ppf(&self, p: f64) -> f64 {
+        self.0.ppf(p)
+    }
+
+    fn isf(&self, q: f64) -> f64 {
+        self.0.isf(q)
+    }
+
+    fn mean(&self) -> Option<f64> {
+        self.0.mean()
+    }
+
+    fn variance(&self) -> Option<f64> {
+        self.0.variance()
+    }
+
+    fn skewness(&self) -> Option<f64> {
+        self.0.skewness()
+    }
+
+    fn excess_kurtosis(&self) -> Option<f64> {
+        self.0.excess_kurtosis()
+    }
+
+    fn entropy(&self) -> f64 {
+        self.0.entropy()
+    }
+
+    fn support(&self) -> (f64, f64) {
+        self.0.support()
+    }
+
+    fn sample(&self, rng: &mut SoRng) -> f64 {
+        self.0.sample(rng)
+    }
+
+    fn sample_vec(&self, rng: &mut SoRng, n: usize) -> Vec<f64> {
+        self.0.sample_vec(rng, n)
+    }
+}
+
+fn parse_mixture_components(components: &Bound<'_, PyAny>) -> PyResult<Vec<DynContinuousDist>> {
+    let iter = components.try_iter().map_err(|_| {
+        PyValueError::new_err("components must be a sequence of (name, params_dict) tuples")
+    })?;
+    let mut out = Vec::new();
+    for item in iter {
+        let elem = item?;
+        let (comp_name, comp_params): (String, Bound<'_, PyDict>) =
+            elem.extract().map_err(|_| {
+                PyValueError::new_err("each component must be a (name: str, params: dict) tuple")
+            })?;
+        out.push(DynContinuousDist(build_continuous(
+            &comp_name,
+            &comp_params,
+        )?));
+    }
+    Ok(out)
+}
+
 fn build_continuous(
     name: &str,
     params: &Bound<'_, PyDict>,
@@ -704,6 +791,56 @@ fn build_continuous(
             )
             .map_err(so_err_to_py)?,
         ),
+        "truncated" => {
+            let base_name = params
+                .get_item("base_name")?
+                .ok_or_else(|| {
+                    PyValueError::new_err("distribution `truncated` requires `base_name`")
+                })?
+                .extract::<String>()?;
+            let base_params_obj = params.get_item("base_params")?.ok_or_else(|| {
+                PyValueError::new_err("distribution `truncated` requires `base_params`")
+            })?;
+            let base_params = base_params_obj
+                .cast::<PyDict>()
+                .map_err(|_| PyValueError::new_err("`base_params` must be a dict"))?;
+            let inner = DynContinuousDist(build_continuous(&base_name, base_params)?);
+            let lo = opt_f64(params, &["lo", "low", "a"], f64::NEG_INFINITY)?;
+            let hi = opt_f64(params, &["hi", "high", "b"], f64::INFINITY)?;
+            Box::new(Truncated::new(inner, lo, hi).map_err(so_err_to_py)?)
+        }
+        "censored" => {
+            let base_name = params
+                .get_item("base_name")?
+                .ok_or_else(|| {
+                    PyValueError::new_err("distribution `censored` requires `base_name`")
+                })?
+                .extract::<String>()?;
+            let base_params_obj = params.get_item("base_params")?.ok_or_else(|| {
+                PyValueError::new_err("distribution `censored` requires `base_params`")
+            })?;
+            let base_params = base_params_obj
+                .cast::<PyDict>()
+                .map_err(|_| PyValueError::new_err("`base_params` must be a dict"))?;
+            let inner = DynContinuousDist(build_continuous(&base_name, base_params)?);
+            let lo = match params.get_item("lo")? {
+                Some(v) if !v.is_none() => Some(v.extract::<f64>()?),
+                _ => None,
+            };
+            let hi = match params.get_item("hi")? {
+                Some(v) if !v.is_none() => Some(v.extract::<f64>()?),
+                _ => None,
+            };
+            Box::new(Censored::new(inner, lo, hi).map_err(so_err_to_py)?)
+        }
+        "mixture" => {
+            let comps_obj = params.get_item("components")?.ok_or_else(|| {
+                PyValueError::new_err("distribution `mixture` requires `components`")
+            })?;
+            let comps = parse_mixture_components(&comps_obj)?;
+            let weights = req_vec_f64(params, &["weights"], name)?;
+            Box::new(Mixture::new(comps, weights).map_err(so_err_to_py)?)
+        }
         other => {
             return Err(PyValueError::new_err(format!(
                 "unknown continuous distribution `{other}`"
@@ -1503,6 +1640,154 @@ fn lkj_log_normalizer(dim: usize, eta: f64) -> PyResult<f64> {
     Ok(dist.log_normalizer())
 }
 
+/// Evaluate a tail-accurate truncated continuous distribution (`so_dist::Truncated`) over `x` and `probs`.
+#[pyfunction]
+#[pyo3(signature = (base_name, base_params, lo, hi, x, probs = None))]
+fn eval_truncated<'py>(
+    py: Python<'py>,
+    base_name: &str,
+    base_params: &Bound<'py, PyDict>,
+    lo: f64,
+    hi: f64,
+    x: &Bound<'py, PyAny>,
+    probs: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let inner = DynContinuousDist(build_continuous(base_name, base_params)?);
+    let dist = Truncated::new(inner, lo, hi).map_err(so_err_to_py)?;
+    let x_holder = F64Input::extract(x)?;
+    let p_holder = match probs {
+        Some(po) => Some(F64Input::extract(po)?),
+        None => None,
+    };
+    let xs = x_holder.as_slice()?;
+    let ps = match &p_holder {
+        Some(h) => h.as_slice()?,
+        None => &[],
+    };
+    let ln_z = dist.log_normalizer();
+    let res = py.detach(|| eval_continuous_impl(&dist, xs, ps));
+    let out = pack_continuous_output(py, res)?;
+    out.set_item("log_normalizer", ln_z)?;
+    Ok(out)
+}
+
+/// Draw `n_samples` deterministic samples from a truncated continuous distribution (`so_dist::Truncated`).
+#[pyfunction]
+#[pyo3(signature = (base_name, base_params, lo, hi, n_samples, seed = 42))]
+fn sample_truncated<'py>(
+    py: Python<'py>,
+    base_name: &str,
+    base_params: &Bound<'py, PyDict>,
+    lo: f64,
+    hi: f64,
+    n_samples: usize,
+    seed: u64,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let inner = DynContinuousDist(build_continuous(base_name, base_params)?);
+    let dist = Truncated::new(inner, lo, hi).map_err(so_err_to_py)?;
+    let out = py.detach(|| {
+        let mut rng = SoRng::seed(seed);
+        dist.sample_vec(&mut rng, n_samples)
+    });
+    Ok(vec_f64_to_pyarray1(py, out))
+}
+
+/// Evaluate a Tobit / interval-censored continuous distribution (`so_dist::Censored`) over `x` and `probs`.
+#[pyfunction]
+#[pyo3(signature = (base_name, base_params, x, lo = None, hi = None, probs = None))]
+fn eval_censored<'py>(
+    py: Python<'py>,
+    base_name: &str,
+    base_params: &Bound<'py, PyDict>,
+    x: &Bound<'py, PyAny>,
+    lo: Option<f64>,
+    hi: Option<f64>,
+    probs: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let inner = DynContinuousDist(build_continuous(base_name, base_params)?);
+    let dist = Censored::new(inner, lo, hi).map_err(so_err_to_py)?;
+    let x_holder = F64Input::extract(x)?;
+    let p_holder = match probs {
+        Some(po) => Some(F64Input::extract(po)?),
+        None => None,
+    };
+    let xs = x_holder.as_slice()?;
+    let ps = match &p_holder {
+        Some(h) => h.as_slice()?,
+        None => &[],
+    };
+    let res = py.detach(|| eval_continuous_impl(&dist, xs, ps));
+    pack_continuous_output(py, res)
+}
+
+/// Draw `n_samples` deterministic samples from a censored continuous distribution (`so_dist::Censored`).
+#[pyfunction]
+#[pyo3(signature = (base_name, base_params, n_samples, lo = None, hi = None, seed = 42))]
+fn sample_censored<'py>(
+    py: Python<'py>,
+    base_name: &str,
+    base_params: &Bound<'py, PyDict>,
+    n_samples: usize,
+    lo: Option<f64>,
+    hi: Option<f64>,
+    seed: u64,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let inner = DynContinuousDist(build_continuous(base_name, base_params)?);
+    let dist = Censored::new(inner, lo, hi).map_err(so_err_to_py)?;
+    let out = py.detach(|| {
+        let mut rng = SoRng::seed(seed);
+        dist.sample_vec(&mut rng, n_samples)
+    });
+    Ok(vec_f64_to_pyarray1(py, out))
+}
+
+/// Evaluate a finite convex mixture of continuous distributions (`so_dist::Mixture`) over `x` and `probs`.
+#[pyfunction]
+#[pyo3(signature = (components, weights, x, probs = None))]
+fn eval_mixture<'py>(
+    py: Python<'py>,
+    components: &Bound<'py, PyAny>,
+    weights: &Bound<'py, PyAny>,
+    x: &Bound<'py, PyAny>,
+    probs: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let comps = parse_mixture_components(components)?;
+    let w_vec = extract_f64_1d_or_scalar(weights)?;
+    let dist = Mixture::new(comps, w_vec).map_err(so_err_to_py)?;
+    let x_holder = F64Input::extract(x)?;
+    let p_holder = match probs {
+        Some(po) => Some(F64Input::extract(po)?),
+        None => None,
+    };
+    let xs = x_holder.as_slice()?;
+    let ps = match &p_holder {
+        Some(h) => h.as_slice()?,
+        None => &[],
+    };
+    let res = py.detach(|| eval_continuous_impl(&dist, xs, ps));
+    pack_continuous_output(py, res)
+}
+
+/// Draw `n_samples` deterministic ancestral samples from a finite mixture (`so_dist::Mixture`).
+#[pyfunction]
+#[pyo3(signature = (components, weights, n_samples, seed = 42))]
+fn sample_mixture<'py>(
+    py: Python<'py>,
+    components: &Bound<'py, PyAny>,
+    weights: &Bound<'py, PyAny>,
+    n_samples: usize,
+    seed: u64,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let comps = parse_mixture_components(components)?;
+    let w_vec = extract_f64_1d_or_scalar(weights)?;
+    let dist = Mixture::new(comps, w_vec).map_err(so_err_to_py)?;
+    let out = py.detach(|| {
+        let mut rng = SoRng::seed(seed);
+        dist.sample_vec(&mut rng, n_samples)
+    });
+    Ok(vec_f64_to_pyarray1(py, out))
+}
+
 /// Register the `dist` submodule on `parent`.
 pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult<()> {
     let sub = PyModule::new(py, "dist")?;
@@ -1515,6 +1800,12 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_function(wrap_pyfunction!(bijector_forward, &sub)?)?;
     sub.add_function(wrap_pyfunction!(bijector_inverse, &sub)?)?;
     sub.add_function(wrap_pyfunction!(lkj_log_normalizer, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(eval_truncated, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(sample_truncated, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(eval_censored, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(sample_censored, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(eval_mixture, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(sample_mixture, &sub)?)?;
     parent.add_submodule(&sub)?;
     py.import("sys")?
         .getattr("modules")?

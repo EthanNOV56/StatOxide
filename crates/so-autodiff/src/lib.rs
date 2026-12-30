@@ -11,6 +11,12 @@
 //! - [`graph`]: [`GraphBuilder`] -> [`CompiledGraph`] static tape with constant
 //!   folding, dead-code elimination, zero-allocation [`EvalWorkspace`], fused
 //!   vector/Cholesky/likelihood primitives, and exact Forward-over-Reverse HVP.
+//! - [`quad`]: Differentiable 15-point Gauss–Kronrod `(G7, K15)` quadrature over
+//!   `f64`, [`Dual`], [`HyperDual`], and static [`GraphBuilder`] tapes with exact
+//!   Leibniz boundary differentiation.
+//! - [`ode`]: Explicit 7-stage FSAL Dormand–Prince RK45 solver with 4th-order
+//!   Shampine `CONTD5` dense Hermite interpolation, forward sensitivity equations,
+//!   checkpointed reverse continuous adjoints, and [`GraphBuilder::ode_rk45`].
 //! - [`backend`]: [`ComputeBackend`] trait and zero-overhead [`CpuBackend`].
 
 #![forbid(unsafe_code)]
@@ -32,12 +38,22 @@ pub mod backend;
 pub mod dual;
 pub mod dual2;
 pub mod graph;
+pub mod ode;
+pub mod quad;
 pub mod sparse_hessian;
 
 pub use backend::{ComputeBackend, CpuBackend};
 pub use dual::{Dual, HyperDual, forward_grad, forward_hessian, forward_value_grad_hessian};
 pub use dual2::{Dual2, ThirdDirOutput, ThirdDirWorkspace};
 pub use graph::{CompiledGraph, EvalWorkspace, GraphBuilder, Var, lower_tri_index, lower_tri_len};
+pub use ode::{
+    OdeAdjointResult, OdeConfig, OdeConfigBuilder, OdeForwardSensResult, OdeRhs, OdeSolution,
+    OdeSystem, OdeTrajectory, ode_rk45, ode_rk45_adjoint, ode_rk45_forward_sens,
+};
+pub use quad::{
+    GK15_W7, GK15_W15, GK15_X, QuadConfig, QuadConfigBuilder, QuadDomain, QuadResult, QuadScalar,
+    quad_gk15, quad_gk15_adaptive,
+};
 pub use sparse_hessian::{
     DirectRecoveryEntry, SparseHessianPattern, SymmetricStarColoring, powell_toint_star_coloring,
 };

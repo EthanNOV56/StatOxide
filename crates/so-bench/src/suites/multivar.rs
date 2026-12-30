@@ -6,8 +6,11 @@ use so_linalg::{
     Mat, MatRef, mat_ref_col_major, mat_ref_row_major, mat_to_row_major, max_asymmetry,
 };
 use so_multivar::{
-    EvtMethod, GaussianMixture, GevFit, GmmConfig, GmmCovType, GpdFit, Pca, PcaConfig,
-    RandomizedPca, SemConfig, SemModel, SemModelSpec, ledoit_wolf_cov,
+    DifType, EvtMethod, GaussianMixture, GevFit, GmmConfig, GmmCovType, GpdFit, ItemType,
+    MirtConfig, MirtModel, Pca, PcaConfig, RandomizedPca, SemConfig, SemEstimator, SemMissing,
+    SemModel, SemModelSpec, bivariate_normal_cdf, fit_fiml, fit_wlsmv, ledoit_wolf_cov, lr_dif,
+    mantel_haenszel_dif, polychoric_corr, polychoric_matrix, polychoric_matrix_from_mat,
+    polyserial_corr, tetrachoric_corr,
 };
 
 use crate::harness::{BenchCaseResult, RunConfig, run_case};
@@ -414,9 +417,344 @@ fn bench_weighted_pca_row_major(cfg: &RunConfig) -> Result<Option<BenchCaseResul
     )
 }
 
+fn make_fiml_p12_fixture(
+    n: usize,
+    seed: u64,
+) -> Result<(Mat<f64>, SemModelSpec, [&'static str; 12]), String> {
+    let mut rng = SoRng::seed(seed);
+    let mut data = Mat::<f64>::zeros(n, 12);
+    for i in 0..n {
+        let f1 = rng.standard_normal();
+        let f2 = 0.4 * f1 + (1.0 - 0.16_f64).sqrt() * rng.standard_normal();
+        let f3 = 0.3 * f1 + 0.3 * f2 + (1.0 - 0.252_f64).sqrt() * rng.standard_normal();
+        for j in 0..4 {
+            let lam = 0.8 + 0.1 * (j as f64);
+            data[(i, j)] = lam * f1 + 0.6 * rng.standard_normal();
+        }
+        for j in 4..8 {
+            let lam = 0.75 + 0.1 * ((j - 4) as f64);
+            data[(i, j)] = lam * f2 + 0.6 * rng.standard_normal();
+        }
+        for j in 8..12 {
+            let lam = 0.85 + 0.08 * ((j - 8) as f64);
+            data[(i, j)] = lam * f3 + 0.6 * rng.standard_normal();
+        }
+        if i % 6 == 0 {
+            data[(i, 3)] = f64::NAN;
+        }
+        if i % 9 == 0 {
+            data[(i, 7)] = f64::NAN;
+        }
+        if i % 13 == 0 {
+            data[(i, 11)] = f64::NAN;
+        }
+    }
+    let syntax = "f1 =~ x1 + x2 + x3 + x4\nf2 =~ x5 + x6 + x7 + x8\nf3 =~ x9 + x10 + x11 + x12";
+    let spec = SemModelSpec::parse(syntax).map_err(|e| e.to_string())?;
+    let cols = [
+        "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12",
+    ];
+    Ok((data, spec, cols))
+}
+
+fn bench_sem_fiml_n2k_p12_col_major(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let n = if cfg.quick { 500 } else { 2_000 };
+    let (data_mat, spec, cols) = make_fiml_p12_fixture(n, 801)?;
+    let col_buf = mat_to_col_major(data_mat.as_ref());
+    let x_col = mat_ref_col_major(&col_buf, n, 12).map_err(|e| e.to_string())?;
+    let fiml_cfg = SemConfig {
+        missing: SemMissing::Fiml,
+        tol: 1e-7,
+        ..SemConfig::default()
+    };
+    let (warmup, iters) = if cfg.quick { (1, 3) } else { (1, 5) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "sem_fiml_n2k_p12_col_major",
+        warmup,
+        iters,
+        || {
+            let fit =
+                fit_fiml(&spec, black_box(x_col), &cols, &fiml_cfg).map_err(|e| e.to_string())?;
+            if !fit.sem_fit.converged || fit.sem_fit.fit_indices.cfi < 0.90 {
+                return Err(format!(
+                    "sem_fiml_n2k_p12_col_major failed: conv={}, cfi={:.4}",
+                    fit.sem_fit.converged, fit.sem_fit.fit_indices.cfi
+                ));
+            }
+            Ok(Some(fit.sem_fit.fit_indices.rmsea))
+        },
+    )
+}
+
+fn bench_sem_fiml_n2k_p12_row_major(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let n = if cfg.quick { 500 } else { 2_000 };
+    let (data_mat, spec, cols) = make_fiml_p12_fixture(n, 801)?;
+    let row_buf = mat_to_row_major(data_mat.as_ref());
+    let x_row = mat_ref_row_major(&row_buf, n, 12).map_err(|e| e.to_string())?;
+    let fiml_cfg = SemConfig {
+        missing: SemMissing::Fiml,
+        tol: 1e-7,
+        ..SemConfig::default()
+    };
+    let ref_fit = SemModel::fit_fiml(&spec, data_mat.as_ref(), &cols, &fiml_cfg)
+        .map_err(|e| e.to_string())?;
+    let (warmup, iters) = if cfg.quick { (1, 3) } else { (1, 5) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "sem_fiml_n2k_p12_row_major",
+        warmup,
+        iters,
+        || {
+            let fit = SemModel::fit_fiml(&spec, black_box(x_row), &cols, &fiml_cfg)
+                .map_err(|e| e.to_string())?;
+            let max_diff = fit
+                .sem_fit
+                .free_theta
+                .iter()
+                .zip(ref_fit.sem_fit.free_theta.iter())
+                .map(|(&a, &b)| (a - b).abs())
+                .fold(0.0_f64, f64::max);
+            if !max_diff.is_finite() || max_diff > 1e-8 {
+                return Err(format!(
+                    "sem_fiml_n2k_p12_row_major layout parity failed: diff={max_diff:.3e}"
+                ));
+            }
+            Ok(Some(max_diff))
+        },
+    )
+}
+
+fn make_mirt_2d_fixture(n: usize, j_cnt: usize, seed: u64) -> (Mat<f64>, Vec<Vec<bool>>) {
+    let mut rng = SoRng::seed(seed);
+    let mut resp = Mat::<f64>::zeros(n, j_cnt);
+    let half = j_cnt / 2;
+    let mut mask = vec![vec![false, false]; j_cnt];
+    for (j, row) in mask.iter_mut().enumerate() {
+        if j < half {
+            row[0] = true;
+        } else {
+            row[1] = true;
+        }
+    }
+    for i in 0..n {
+        let f1 = rng.standard_normal();
+        let f2 = 0.4 * f1 + (1.0 - 0.16_f64).sqrt() * rng.standard_normal();
+        for j in 0..j_cnt {
+            let eta = if j < half {
+                1.2 * f1 + 0.15 * ((j as f64) - 0.5 * (half as f64))
+            } else {
+                1.2 * f2 + 0.15 * (((j - half) as f64) - 0.5 * (half as f64))
+            };
+            let p = 1.0 / (1.0 + (-eta).exp());
+            resp[(i, j)] = if rng.next_f64() < p { 1.0 } else { 0.0 };
+        }
+    }
+    (resp, mask)
+}
+
+fn bench_mirt_2pl_2d_n2k_j20_col_major(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let (n, j_cnt, n_quad) = if cfg.quick {
+        (400, 10, 7)
+    } else {
+        (2_000, 20, 11)
+    };
+    let (resp_mat, mask) = make_mirt_2d_fixture(n, j_cnt, 802);
+    let col_buf = mat_to_col_major(resp_mat.as_ref());
+    let x_col = mat_ref_col_major(&col_buf, n, j_cnt).map_err(|e| e.to_string())?;
+    let mirt_cfg = MirtConfig {
+        n_factors: 2,
+        item_types: vec![ItemType::TwoPl],
+        factor_mask: Some(mask),
+        estimate_factor_cov: true,
+        n_quad: Some(n_quad),
+        max_iter: if cfg.quick { 40 } else { 100 },
+        tol: 1e-4,
+        ..MirtConfig::default()
+    };
+    let (warmup, iters) = if cfg.quick { (1, 3) } else { (1, 5) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "mirt_2pl_2d_n2k_j20_col_major",
+        warmup,
+        iters,
+        || {
+            let fit = MirtModel::fit(black_box(x_col), &mirt_cfg).map_err(|e| e.to_string())?;
+            if !fit.log_likelihood.is_finite() {
+                return Err("mirt_2pl_2d_n2k_j20_col_major non-finite loglik".to_owned());
+            }
+            Ok(Some(0.0))
+        },
+    )
+}
+
+fn bench_mirt_2pl_2d_n2k_j20_row_major(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let (n, j_cnt, n_quad) = if cfg.quick {
+        (400, 10, 7)
+    } else {
+        (2_000, 20, 11)
+    };
+    let (resp_mat, mask) = make_mirt_2d_fixture(n, j_cnt, 802);
+    let row_buf = mat_to_row_major(resp_mat.as_ref());
+    let x_row = mat_ref_row_major(&row_buf, n, j_cnt).map_err(|e| e.to_string())?;
+    let mirt_cfg = MirtConfig {
+        n_factors: 2,
+        item_types: vec![ItemType::TwoPl],
+        factor_mask: Some(mask),
+        estimate_factor_cov: true,
+        n_quad: Some(n_quad),
+        max_iter: if cfg.quick { 40 } else { 100 },
+        tol: 1e-4,
+        ..MirtConfig::default()
+    };
+    let ref_fit = MirtModel::fit(resp_mat.as_ref(), &mirt_cfg).map_err(|e| e.to_string())?;
+    let (warmup, iters) = if cfg.quick { (1, 3) } else { (1, 5) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "mirt_2pl_2d_n2k_j20_row_major",
+        warmup,
+        iters,
+        || {
+            let fit = MirtModel::fit(black_box(x_row), &mirt_cfg).map_err(|e| e.to_string())?;
+            let diff = (fit.log_likelihood - ref_fit.log_likelihood).abs();
+            if !diff.is_finite() || diff > 1e-8 {
+                return Err(format!(
+                    "mirt_2pl_2d_n2k_j20_row_major layout parity failed: diff={diff:.3e}"
+                ));
+            }
+            Ok(Some(diff))
+        },
+    )
+}
+
+fn bench_wave_c4_multivar_coverage(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let n = if cfg.quick { 240 } else { 500 };
+    let mut rng = SoRng::seed(803);
+    let mut x_cont = Vec::with_capacity(n);
+    let mut x_ord = Vec::with_capacity(n);
+    let mut y_ord = Vec::with_capacity(n);
+    let mut x_bin = Vec::with_capacity(n);
+    let mut y_bin = Vec::with_capacity(n);
+    let mut ord_mat = Mat::<f64>::zeros(n, 4);
+    let mut dif_resp = Mat::<f64>::zeros(n, 5);
+    let focal: Vec<bool> = (0..n).map(|i| i >= n / 2).collect();
+
+    for i in 0..n {
+        let f = rng.standard_normal();
+        let z1 = 0.8 * f + 0.6 * rng.standard_normal();
+        let z2 = 0.8 * f + 0.6 * rng.standard_normal();
+        let z3 = 0.8 * f + 0.6 * rng.standard_normal();
+        let z4 = 0.8 * f + 0.6 * rng.standard_normal();
+        x_cont.push(z1);
+        let c1 = if z1 < -0.5 {
+            0
+        } else if z1 < 0.5 {
+            1
+        } else {
+            2
+        };
+        let c2 = if z2 < -0.5 {
+            0
+        } else if z2 < 0.5 {
+            1
+        } else {
+            2
+        };
+        x_ord.push(c1);
+        y_ord.push(c2);
+        x_bin.push(z1 >= 0.0);
+        y_bin.push(z2 >= 0.0);
+        ord_mat[(i, 0)] = c1 as f64;
+        ord_mat[(i, 1)] = c2 as f64;
+        ord_mat[(i, 2)] = (if z3 < -0.5 {
+            0
+        } else if z3 < 0.5 {
+            1
+        } else {
+            2
+        }) as f64;
+        ord_mat[(i, 3)] = (if z4 < -0.5 {
+            0
+        } else if z4 < 0.5 {
+            1
+        } else {
+            2
+        }) as f64;
+        for j in 0..5 {
+            let p = 1.0 / (1.0 + (-1.1 * f).exp());
+            dif_resp[(i, j)] = if rng.next_f64() < p { 1.0 } else { 0.0 };
+        }
+    }
+    let poly_cols = vec![x_ord.clone(), y_ord.clone()];
+    let spec_ord = SemModelSpec::parse("f =~ x1 + x2 + x3 + x4").map_err(|e| e.to_string())?;
+    let cols_ord = ["x1", "x2", "x3", "x4"];
+    let wlsmv_cfg = SemConfig {
+        estimator: SemEstimator::Wlsmv,
+        ..SemConfig::default()
+    };
+    let dif_cfg = MirtConfig {
+        n_factors: 1,
+        item_types: vec![ItemType::TwoPl],
+        n_quad: Some(9),
+        max_iter: 30,
+        tol: 1e-3,
+        ..MirtConfig::default()
+    };
+    let (warmup, iters) = if cfg.quick { (1, 3) } else { (1, 5) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "wave_c4_multivar_coverage",
+        warmup,
+        iters,
+        || {
+            let bvn = bivariate_normal_cdf(black_box(0.3), black_box(-0.2), black_box(0.75));
+            let pc = polychoric_corr(&x_ord, &y_ord, None).map_err(|e| e.to_string())?;
+            let tc = tetrachoric_corr(&x_bin, &y_bin, Some(0.5)).map_err(|e| e.to_string())?;
+            let ps = polyserial_corr(&x_cont, &y_ord).map_err(|e| e.to_string())?;
+            let pm = polychoric_matrix(&poly_cols, None).map_err(|e| e.to_string())?;
+            let pmm = polychoric_matrix_from_mat(ord_mat.as_ref(), Some(0.5))
+                .map_err(|e| e.to_string())?;
+            let wf = fit_wlsmv(&spec_ord, ord_mat.as_ref(), &cols_ord, &wlsmv_cfg)
+                .map_err(|e| e.to_string())?;
+            let mh =
+                mantel_haenszel_dif(dif_resp.as_ref(), &focal, true).map_err(|e| e.to_string())?;
+            let lr = lr_dif(dif_resp.as_ref(), &focal, &dif_cfg, DifType::Uniform)
+                .map_err(|e| e.to_string())?;
+            if !bvn.is_finite()
+                || !pc.rho.is_finite()
+                || !tc.rho.is_finite()
+                || !ps.rho.is_finite()
+                || !pm.corr[(0, 1)].is_finite()
+                || !pmm.corr[(0, 1)].is_finite()
+                || !wf.wlsmv_chi2.is_finite()
+                || mh.is_empty()
+                || lr.is_empty()
+            {
+                return Err("wave_c4_multivar_coverage produced non-finite output".to_owned());
+            }
+            Ok(Some(0.0))
+        },
+    )
+}
+
 pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
     type CaseFn = fn(&RunConfig) -> Result<Option<BenchCaseResult>, String>;
-    let cases: [CaseFn; 8] = [
+    let cases: [CaseFn; 13] = [
         bench_ledoit_wolf_cov_col_major,
         bench_ledoit_wolf_cov_row_major,
         bench_gmm_full_k3_n5k_p20,
@@ -425,6 +763,11 @@ pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
         bench_gev_gpd_evt_mle,
         bench_weighted_pca_col_major,
         bench_weighted_pca_row_major,
+        bench_sem_fiml_n2k_p12_col_major,
+        bench_sem_fiml_n2k_p12_row_major,
+        bench_mirt_2pl_2d_n2k_j20_col_major,
+        bench_mirt_2pl_2d_n2k_j20_row_major,
+        bench_wave_c4_multivar_coverage,
     ];
     let mut results = Vec::with_capacity(cases.len());
     for func in cases {

@@ -36,6 +36,11 @@ dependencies = [
     "ruptures",
     "mapie",
     "hierarchicalforecast",
+    "libpysal",
+    "esda",
+    "spreg",
+    "mgwr",
+    "pingouin",
 ]
 
 [tool.uv]

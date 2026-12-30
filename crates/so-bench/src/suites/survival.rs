@@ -1,10 +1,13 @@
 use std::hint::black_box;
 
-use so_core::{SoRng, Weights};
+use so_core::{ConfigBuilder, SoRng, Weights};
 use so_linalg::{Mat, MatRef, mat_ref_col_major, mat_ref_row_major, mat_to_row_major};
 use so_survival::{
-    AftConfig, AftFamily, AftModel, CoxConfig, CoxPhModel, FineGrayConfig, FineGrayModel,
-    KaplanMeier, TieMethod, concordance_index,
+    AalenAdditiveModel, AalenConfig, AftConfig, AftFamily, AftModel, CoxConfig, CoxPhModel,
+    CoxnetConfig, CoxnetModel, CureLatency, CvCoxnetConfig, FineGrayConfig, FineGrayModel,
+    FrailtyDist, KaplanMeier, MixtureCureConfig, MixtureCureModel, RandomSurvivalForest,
+    RsfSplitRule, SharedFrailtyConfig, SharedFrailtyCox, SurvCalibMethod, TieMethod,
+    TurnbullConfig, TurnbullNpmle, concordance_index, cv_coxnet, survival_calibration,
 };
 
 use crate::harness::{BenchCaseResult, RunConfig, run_case};
@@ -479,9 +482,308 @@ fn bench_cox_ph_weighted_row_major(cfg: &RunConfig) -> Result<Option<BenchCaseRe
     )
 }
 
+fn bench_rsf_logrank_n5k_t100_col_major(
+    cfg: &RunConfig,
+) -> Result<Option<BenchCaseResult>, String> {
+    let (n, p, n_trees) = if cfg.quick {
+        (600, 10, 20)
+    } else {
+        (5_000, 12, 100)
+    };
+    let (x_mat, durations, events, _) = make_cox_data(n, p, 701);
+    let x_col_buf = mat_to_col_major(x_mat.as_ref());
+    let x_col = mat_ref_col_major(&x_col_buf, n, p).map_err(|e| e.to_string())?;
+    let rsf_cfg = RandomSurvivalForest::builder()
+        .with_n_trees(n_trees)
+        .with_min_node_size(15)
+        .with_split_rule(RsfSplitRule::LogRank)
+        .with_seed(42)
+        .build()
+        .map_err(|e| e.to_string())?;
+    let (warmup, iters) = if cfg.quick { (1, 3) } else { (1, 5) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "rsf_logrank_n5k_t100_col_major",
+        warmup,
+        iters,
+        || {
+            let fit = RandomSurvivalForest::fit(
+                black_box(x_col),
+                black_box(&durations),
+                black_box(&events),
+                &rsf_cfg,
+            )
+            .map_err(|e| e.to_string())?;
+            let risk = fit.predict_risk(x_col).map_err(|e| e.to_string())?;
+            let oob_c = fit.oob_c_index.unwrap_or(0.0);
+            if !oob_c.is_finite() || oob_c < 0.55 || !risk.iter().all(|v| v.is_finite()) {
+                return Err(format!(
+                    "rsf_logrank_n5k_t100_col_major failed: oob_c={oob_c}"
+                ));
+            }
+            Ok(Some(1.0 - oob_c))
+        },
+    )
+}
+
+fn bench_rsf_logrank_n5k_t100_row_major(
+    cfg: &RunConfig,
+) -> Result<Option<BenchCaseResult>, String> {
+    let (n, p, n_trees) = if cfg.quick {
+        (600, 10, 20)
+    } else {
+        (5_000, 12, 100)
+    };
+    let (x_mat, durations, events, _) = make_cox_data(n, p, 701);
+    let x_row_buf = mat_to_row_major(x_mat.as_ref());
+    let x_row = mat_ref_row_major(&x_row_buf, n, p).map_err(|e| e.to_string())?;
+    let rsf_cfg = RandomSurvivalForest::builder()
+        .with_n_trees(n_trees)
+        .with_min_node_size(15)
+        .with_split_rule(RsfSplitRule::LogRank)
+        .with_seed(42)
+        .build()
+        .map_err(|e| e.to_string())?;
+    let ref_fit = RandomSurvivalForest::fit(x_mat.as_ref(), &durations, &events, &rsf_cfg)
+        .map_err(|e| e.to_string())?;
+    let ref_risk = ref_fit
+        .predict_risk(x_mat.as_ref())
+        .map_err(|e| e.to_string())?;
+    let (warmup, iters) = if cfg.quick { (1, 3) } else { (1, 5) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "rsf_logrank_n5k_t100_row_major",
+        warmup,
+        iters,
+        || {
+            let fit = RandomSurvivalForest::fit(
+                black_box(x_row),
+                black_box(&durations),
+                black_box(&events),
+                &rsf_cfg,
+            )
+            .map_err(|e| e.to_string())?;
+            let risk = fit.predict_risk(x_row).map_err(|e| e.to_string())?;
+            let max_diff = risk
+                .iter()
+                .zip(ref_risk.iter())
+                .map(|(&a, &b)| (a - b).abs())
+                .fold(0.0_f64, f64::max);
+            if !max_diff.is_finite() || max_diff > 1e-12 {
+                return Err(format!(
+                    "rsf_logrank_n5k_t100_row_major layout parity failed: diff={max_diff:.3e}"
+                ));
+            }
+            Ok(Some(max_diff))
+        },
+    )
+}
+
+fn bench_coxnet_path50_n5k_p50_col_major(
+    cfg: &RunConfig,
+) -> Result<Option<BenchCaseResult>, String> {
+    let (n, p, n_lam) = if cfg.quick {
+        (800, 20, 20)
+    } else {
+        (5_000, 50, 50)
+    };
+    let (x_mat, durations, events, _) = make_cox_data(n, p, 702);
+    let x_col_buf = mat_to_col_major(x_mat.as_ref());
+    let x_col = mat_ref_col_major(&x_col_buf, n, p).map_err(|e| e.to_string())?;
+    let net_cfg = CoxnetConfig {
+        l1_ratio: 0.8,
+        n_lambdas: n_lam,
+        tie_method: TieMethod::Breslow,
+        tol: 1e-6,
+        ..CoxnetConfig::default()
+    };
+    let (warmup, iters) = if cfg.quick { (1, 3) } else { (1, 5) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "coxnet_path50_n5k_p50_col_major",
+        warmup,
+        iters,
+        || {
+            let fit = CoxnetModel::fit(
+                black_box(x_col),
+                black_box(&durations),
+                black_box(&events),
+                &net_cfg,
+            )
+            .map_err(|e| e.to_string())?;
+            let max_kkt = fit.kkt_violations.iter().copied().fold(0.0_f64, f64::max);
+            if !max_kkt.is_finite() || max_kkt > 1e-3 {
+                return Err(format!(
+                    "coxnet_path50_n5k_p50_col_major KKT failed: max_kkt={max_kkt:.3e}"
+                ));
+            }
+            Ok(Some(max_kkt))
+        },
+    )
+}
+
+fn bench_coxnet_path50_n5k_p50_row_major(
+    cfg: &RunConfig,
+) -> Result<Option<BenchCaseResult>, String> {
+    let (n, p, n_lam) = if cfg.quick {
+        (800, 20, 20)
+    } else {
+        (5_000, 50, 50)
+    };
+    let (x_mat, durations, events, _) = make_cox_data(n, p, 702);
+    let x_row_buf = mat_to_row_major(x_mat.as_ref());
+    let x_row = mat_ref_row_major(&x_row_buf, n, p).map_err(|e| e.to_string())?;
+    let net_cfg = CoxnetConfig {
+        l1_ratio: 0.8,
+        n_lambdas: n_lam,
+        tie_method: TieMethod::Breslow,
+        tol: 1e-6,
+        ..CoxnetConfig::default()
+    };
+    let ref_fit = CoxnetModel::fit(x_mat.as_ref(), &durations, &events, &net_cfg)
+        .map_err(|e| e.to_string())?;
+    let (warmup, iters) = if cfg.quick { (1, 3) } else { (1, 5) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "coxnet_path50_n5k_p50_row_major",
+        warmup,
+        iters,
+        || {
+            let fit = CoxnetModel::fit(
+                black_box(x_row),
+                black_box(&durations),
+                black_box(&events),
+                &net_cfg,
+            )
+            .map_err(|e| e.to_string())?;
+            let mut max_diff = 0.0_f64;
+            for k in 0..n_lam {
+                for j in 0..p {
+                    max_diff = max_diff
+                        .max((fit.coefficients[(j, k)] - ref_fit.coefficients[(j, k)]).abs());
+                }
+            }
+            if !max_diff.is_finite() || max_diff > 1e-9 {
+                return Err(format!(
+                    "coxnet_path50_n5k_p50_row_major layout parity failed: diff={max_diff:.3e}"
+                ));
+            }
+            Ok(Some(max_diff))
+        },
+    )
+}
+
+fn bench_wave_c4_survival_coverage(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let n = if cfg.quick { 200 } else { 400 };
+    let (x, durations, events, _) = make_cox_data(n, 4, 703);
+    let clusters: Vec<usize> = (0..n).map(|i| i % 20).collect();
+    let z = Mat::from_fn(n, 1, |i, _| x[(i, 0)]);
+    let pred_s: Vec<f64> = (0..n)
+        .map(|i| (-0.5 * (0.3 * x[(i, 0)]).exp()).exp().clamp(0.01, 0.99))
+        .collect();
+    let ic_left: Vec<f64> = durations.iter().map(|&t| (t * 0.8).max(0.0)).collect();
+    let ic_right: Vec<f64> = durations
+        .iter()
+        .zip(events.iter())
+        .map(|(&t, &e)| if e { t * 1.2 } else { f64::INFINITY })
+        .collect();
+    let cv_cfg = CvCoxnetConfig {
+        coxnet: CoxnetConfig {
+            n_lambdas: 10,
+            tol: 1e-5,
+            ..CoxnetConfig::default()
+        },
+        n_folds: 3,
+        seed: 7,
+    };
+    let cure_cfg = MixtureCureConfig {
+        latency: CureLatency::Weibull,
+        max_iter: 80,
+        tol: 1e-5,
+        ..MixtureCureConfig::default()
+    };
+    let frailty_cfg = SharedFrailtyConfig {
+        dist: FrailtyDist::Gamma,
+        max_iter: 60,
+        tol: 1e-6,
+        ..SharedFrailtyConfig::default()
+    };
+    let aalen_cfg = AalenConfig::default();
+    let tb_cfg = TurnbullConfig {
+        max_iter: 200,
+        tol: 1e-8,
+        use_icm: true,
+    };
+    let (warmup, iters) = if cfg.quick { (1, 3) } else { (1, 5) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "wave_c4_survival_coverage",
+        warmup,
+        iters,
+        || {
+            let cv = cv_coxnet(black_box(x.as_ref()), &durations, &events, &cv_cfg)
+                .map_err(|e| e.to_string())?;
+            let cure = MixtureCureModel::fit(
+                black_box(x.as_ref()),
+                black_box(z.as_ref()),
+                &durations,
+                &events,
+                &cure_cfg,
+            )
+            .map_err(|e| e.to_string())?;
+            let cal = survival_calibration(
+                &durations,
+                &events,
+                &pred_s,
+                0.5,
+                SurvCalibMethod::NaturalSpline,
+            )
+            .map_err(|e| e.to_string())?;
+            let fr = SharedFrailtyCox::fit(
+                black_box(x.as_ref()),
+                &durations,
+                &events,
+                &clusters,
+                &frailty_cfg,
+            )
+            .map_err(|e| e.to_string())?;
+            let aa =
+                AalenAdditiveModel::fit(black_box(x.as_ref()), &durations, &events, &aalen_cfg)
+                    .map_err(|e| e.to_string())?;
+            let tb = TurnbullNpmle::fit(&ic_left, &ic_right, None, &tb_cfg)
+                .map_err(|e| e.to_string())?;
+            if !cv.lambda_min.is_finite()
+                || !cure.log_likelihood.is_finite()
+                || !cal.ici.is_finite()
+                || !fr.frailty_variance.is_finite()
+                || aa.n_event_times == 0
+                || !tb.log_likelihood.is_finite()
+            {
+                return Err("wave_c4_survival_coverage produced non-finite output".to_owned());
+            }
+            Ok(Some(tb.max_kkt_violation))
+        },
+    )
+}
+
 pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
     type CaseFn = fn(&RunConfig) -> Result<Option<BenchCaseResult>, String>;
-    let cases: [CaseFn; 9] = [
+    let cases: [CaseFn; 14] = [
         bench_kaplan_meier_rmst,
         bench_cox_ph_efron,
         bench_cox_ph_col_major,
@@ -491,6 +793,11 @@ pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
         bench_aft_weibull_mle,
         bench_concordance_index_nlogn,
         bench_fine_gray_competing_risks,
+        bench_rsf_logrank_n5k_t100_col_major,
+        bench_rsf_logrank_n5k_t100_row_major,
+        bench_coxnet_path50_n5k_p50_col_major,
+        bench_coxnet_path50_n5k_p50_row_major,
+        bench_wave_c4_survival_coverage,
     ];
     let mut results = Vec::with_capacity(cases.len());
     for func in cases {

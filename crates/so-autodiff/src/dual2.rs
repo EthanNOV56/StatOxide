@@ -468,6 +468,12 @@ impl CompiledGraph {
                     }
                     ll_sum
                 }
+                CompiledOp::OdeRk45Solve { .. } | CompiledOp::OdeRk45Extract { .. } => {
+                    return Err(SoError::UnsupportedOperation(
+                        "third-order Dual2 contraction through GraphBuilder::ode_rk45 is not supported"
+                            .to_owned(),
+                    ));
+                }
             };
 
             if !val.is_finite() {
@@ -804,6 +810,12 @@ impl CompiledGraph {
                         );
                         adjs[b_idx] += adj * g_j;
                     }
+                }
+                CompiledOp::OdeRk45Solve { .. } | CompiledOp::OdeRk45Extract { .. } => {
+                    return Err(SoError::UnsupportedOperation(
+                        "third-order Dual2 contraction through GraphBuilder::ode_rk45 is not supported"
+                            .to_owned(),
+                    ));
                 }
             }
         }

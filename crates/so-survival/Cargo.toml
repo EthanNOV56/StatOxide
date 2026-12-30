@@ -13,6 +13,7 @@ categories = ["science", "mathematics"]
 keywords = ["survival-analysis", "cox", "kaplan-meier", "competing-risks", "statistics"]
 
 [dependencies]
+rayon.workspace = true
 serde.workspace = true
 so-autodiff.workspace = true
 so-core.workspace = true

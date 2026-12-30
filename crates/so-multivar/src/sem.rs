@@ -59,6 +59,20 @@ pub enum SemEstimator {
     Uls,
     /// Diagonally Weighted Least Squares ($F_{\text{DWLS}}$).
     Dwls,
+    /// Weighted Least Squares Mean and Variance adjusted for ordinal indicators
+    /// (polychoric/tetrachoric correlations + Asparouhov–Muthén 2010 scaled-shifted $\chi^2$).
+    Wlsmv,
+}
+
+/// Missing-data handling strategy for [`SemModel::fit`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SemMissing {
+    /// Complete-case analysis requiring finite inputs (default).
+    #[default]
+    Listwise,
+    /// Full Information Maximum Likelihood over missingness-pattern sufficient statistics.
+    Fiml,
 }
 
 /// Standard error computation strategy for [`SemModel`].
@@ -77,7 +91,7 @@ pub enum SemSeKind {
 /// Configuration for SEM estimation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SemConfig {
-    /// Discrepancy estimator (`Ml`, `Gls`, `Uls`, `Dwls`).
+    /// Discrepancy estimator (`Ml`, `Gls`, `Uls`, `Dwls`, `Wlsmv`).
     pub estimator: SemEstimator,
     /// Standard error method (`Expected`, `Observed`, `Robust`).
     pub se_kind: SemSeKind,
@@ -87,6 +101,9 @@ pub struct SemConfig {
     pub max_iter: usize,
     /// Gradient convergence tolerance (default `1e-9`).
     pub tol: f64,
+    /// Missing-data handling strategy (`Listwise` or `Fiml`; default `Listwise`).
+    #[serde(default)]
+    pub missing: SemMissing,
 }
 
 impl Default for SemConfig {
@@ -97,6 +114,7 @@ impl Default for SemConfig {
             std_lv: false,
             max_iter: 1_000,
             tol: 1e-9,
+            missing: SemMissing::Listwise,
         }
     }
 }
@@ -405,36 +423,36 @@ pub struct SemFit {
 // ============================================================================
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RamMatrixKind {
+pub(crate) enum RamMatrixKind {
     A,
     S,
 }
 
 #[derive(Debug, Clone)]
-struct RamSlot {
-    lhs: String,
-    op: SemOperator,
-    rhs: String,
-    kind: RamMatrixKind,
-    row: usize,
-    col: usize,
-    fixed_value: Option<f64>,
-    free_idx: Option<usize>,
+pub(crate) struct RamSlot {
+    pub(crate) lhs: String,
+    pub(crate) op: SemOperator,
+    pub(crate) rhs: String,
+    pub(crate) kind: RamMatrixKind,
+    pub(crate) row: usize,
+    pub(crate) col: usize,
+    pub(crate) fixed_value: Option<f64>,
+    pub(crate) free_idx: Option<usize>,
 }
 
-struct RamLayout {
-    p: usize,
-    q: usize,
-    m: usize,
-    var_names: Vec<String>,
-    slots: Vec<RamSlot>,
-    n_free: usize,
-    is_variance_param: Vec<bool>,
-    latent_anchor: HashMap<usize, usize>,
+pub(crate) struct RamLayout {
+    pub(crate) p: usize,
+    pub(crate) q: usize,
+    pub(crate) m: usize,
+    pub(crate) var_names: Vec<String>,
+    pub(crate) slots: Vec<RamSlot>,
+    pub(crate) n_free: usize,
+    pub(crate) is_variance_param: Vec<bool>,
+    pub(crate) latent_anchor: HashMap<usize, usize>,
 }
 
 impl RamLayout {
-    fn build(spec: &SemModelSpec, config: &SemConfig) -> SoResult<Self> {
+    pub(crate) fn build(spec: &SemModelSpec, config: &SemConfig) -> SoResult<Self> {
         let p = spec.observed_vars.len();
         let q = spec.latent_vars.len();
         let m = p + q;
@@ -674,7 +692,7 @@ impl RamLayout {
         })
     }
 
-    fn assemble_a_s(&self, theta: &[f64]) -> (Mat<f64>, Mat<f64>) {
+    pub(crate) fn assemble_a_s(&self, theta: &[f64]) -> (Mat<f64>, Mat<f64>) {
         let mut a = Mat::<f64>::zeros(self.m, self.m);
         let mut s = Mat::<f64>::zeros(self.m, self.m);
         for slot in &self.slots {
@@ -696,7 +714,7 @@ impl RamLayout {
         (a, s)
     }
 
-    fn initial_theta(&self, sample_cov: MatRef<'_, f64>, std_lv: bool) -> Vec<f64> {
+    pub(crate) fn initial_theta(&self, sample_cov: MatRef<'_, f64>, std_lv: bool) -> Vec<f64> {
         let mut theta = vec![0.0_f64; self.n_free];
         for slot in &self.slots {
             let Some(idx) = slot.free_idx else {
@@ -742,13 +760,13 @@ impl RamLayout {
     }
 }
 
-struct RamEval {
-    b_mat: Mat<f64>,
-    c_mat: Mat<f64>,
-    sigma: Mat<f64>,
+pub(crate) struct RamEval {
+    pub(crate) b_mat: Mat<f64>,
+    pub(crate) c_mat: Mat<f64>,
+    pub(crate) sigma: Mat<f64>,
 }
 
-fn eval_ram(layout: &RamLayout, theta: &[f64]) -> SoResult<RamEval> {
+pub(crate) fn eval_ram(layout: &RamLayout, theta: &[f64]) -> SoResult<RamEval> {
     let (a, s) = layout.assemble_a_s(theta);
     let m = layout.m;
     let i_minus_a = Mat::from_fn(
@@ -771,7 +789,7 @@ fn eval_ram(layout: &RamLayout, theta: &[f64]) -> SoResult<RamEval> {
 }
 
 /// Vectorize the lower triangle of a $p \times p$ symmetric matrix ($\operatorname{vech}$).
-fn vech(m: MatRef<'_, f64>) -> Vec<f64> {
+pub(crate) fn vech(m: MatRef<'_, f64>) -> Vec<f64> {
     let p = m.nrows();
     let mut out = Vec::with_capacity((p * (p + 1)) / 2);
     for j in 0..p {
@@ -783,7 +801,7 @@ fn vech(m: MatRef<'_, f64>) -> Vec<f64> {
 }
 
 /// Lower-triangle `(row, col)` index pairs in exact `vech` order ($i \ge j$).
-fn vech_pairs(p: usize) -> Vec<(usize, usize)> {
+pub(crate) fn vech_pairs(p: usize) -> Vec<(usize, usize)> {
     let mut pairs = Vec::with_capacity((p * (p + 1)) / 2);
     for j in 0..p {
         for i in j..p {
@@ -793,7 +811,7 @@ fn vech_pairs(p: usize) -> Vec<(usize, usize)> {
     pairs
 }
 
-struct SemObjective<'a> {
+pub(crate) struct SemObjective<'a> {
     layout: &'a RamLayout,
     sample_cov: MatRef<'a, f64>,
     sample_cov_inv: Option<Mat<f64>>,
@@ -865,31 +883,42 @@ impl SemObjective<'_> {
                 }
                 Ok((f, g_sig))
             }
+            SemEstimator::Wlsmv => Err(SoError::InvalidInput(
+                "WLSMV ordinal estimation must be run via SemModel::fit or SemModel::fit_ordinal on raw ordinal data".to_owned(),
+            )),
         }
     }
 
-    fn eval_grad_mats(
+    pub(crate) fn eval_grad_mats(
         &self,
         eval: &RamEval,
         g_sig: MatRef<'_, f64>,
     ) -> SoResult<(Mat<f64>, Mat<f64>)> {
-        let m = self.layout.m;
-        let p = self.layout.p;
-        let mut g_c = Mat::<f64>::zeros(m, m);
-        for j in 0..p {
-            for i in 0..p {
-                g_c[(i, j)] = g_sig[(i, j)];
-            }
-        }
-        // G_S = B^T G_C B
-        let bt_gc = mat_mul(eval.b_mat.as_ref().transpose(), g_c.as_ref())?;
-        let mut g_s = mat_mul(bt_gc.as_ref(), eval.b_mat.as_ref())?;
-        symmetrize(&mut g_s)?;
-        // G_A = 2 * B^T G_C C
-        let bt_gc_c = mat_mul(bt_gc.as_ref(), eval.c_mat.as_ref())?;
-        let g_a = Mat::from_fn(m, m, |i, j| 2.0 * bt_gc_c[(i, j)]);
-        Ok((g_a, g_s))
+        eval_ram_grad_mats(self.layout.m, self.layout.p, eval, g_sig)
     }
+}
+
+/// Compute RAM gradient matrices $(G_A, G_S)$ from symmetric $\partial F / \partial \Sigma$.
+pub(crate) fn eval_ram_grad_mats(
+    m: usize,
+    p: usize,
+    eval: &RamEval,
+    g_sig: MatRef<'_, f64>,
+) -> SoResult<(Mat<f64>, Mat<f64>)> {
+    let mut g_c = Mat::<f64>::zeros(m, m);
+    for j in 0..p {
+        for i in 0..p {
+            g_c[(i, j)] = g_sig[(i, j)];
+        }
+    }
+    // G_S = B^T G_C B
+    let bt_gc = mat_mul(eval.b_mat.as_ref().transpose(), g_c.as_ref())?;
+    let mut g_s = mat_mul(bt_gc.as_ref(), eval.b_mat.as_ref())?;
+    symmetrize(&mut g_s)?;
+    // G_A = 2 * B^T G_C C
+    let bt_gc_c = mat_mul(bt_gc.as_ref(), eval.c_mat.as_ref())?;
+    let g_a = Mat::from_fn(m, m, |i, j| 2.0 * bt_gc_c[(i, j)]);
+    Ok((g_a, g_s))
 }
 
 impl ScalarObjective for SemObjective<'_> {
@@ -934,7 +963,7 @@ impl DiffObjective for SemObjective<'_> {
 
 /// Compute exact analytical derivative matrix $\frac{\partial \Sigma}{\partial \eta} \in \mathbb{R}^{p \times p}$
 /// for a single RAM entry `(kind, row, col)`.
-fn dsigma_entry(
+pub(crate) fn dsigma_entry(
     p: usize,
     b_mat: MatRef<'_, f64>,
     c_mat: MatRef<'_, f64>,
@@ -1035,7 +1064,7 @@ fn empirical_gamma_matrix(data: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
 }
 
 /// Exact 90% RMSEA confidence interval by inverting `nchisq_cdf(chi2, df, lambda) = q`.
-fn rmsea_ci_90(chi2: f64, df: usize, n_obs: usize) -> (f64, f64) {
+pub(crate) fn rmsea_ci_90(chi2: f64, df: usize, n_obs: usize) -> (f64, f64) {
     if df == 0 || n_obs <= 1 {
         return (0.0, 0.0);
     }
@@ -1220,7 +1249,7 @@ fn compute_modification_indices(
 }
 
 /// Align input column names to `spec.observed_vars`, returning source column indices.
-fn align_columns(spec: &SemModelSpec, col_names: &[&str]) -> SoResult<Vec<usize>> {
+pub(crate) fn align_columns(spec: &SemModelSpec, col_names: &[&str]) -> SoResult<Vec<usize>> {
     let mut name_map: HashMap<&str, usize> = HashMap::with_capacity(col_names.len());
     for (idx, &name) in col_names.iter().enumerate() {
         if name_map.insert(name, idx).is_some() {
@@ -1264,6 +1293,12 @@ impl SemModel {
         col_names: &[&str],
         config: &SemConfig,
     ) -> SoResult<SemFit> {
+        if config.estimator == SemEstimator::Wlsmv {
+            return crate::sem_ext::fit_wlsmv(spec, data, col_names, config).map(|w| w.sem_fit);
+        }
+        if config.missing == SemMissing::Fiml {
+            return crate::sem_ext::fit_fiml(spec, data, col_names, config).map(|f| f.sem_fit);
+        }
         validate_data_mat("SemModel::fit", data, 3, 1)?;
         if data.ncols() != col_names.len() {
             return Err(SoError::DimensionMismatch {
@@ -1284,6 +1319,36 @@ impl SemModel {
             Some(aligned_data.as_ref()),
             config,
         )
+    }
+
+    /// Fit an ordinal Structural Equation Model via polychoric/tetrachoric correlations and
+    /// `WLSMV` (Delta parameterization + Asparouhov–Muthén 2010 scaled-shifted $\chi^2$).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError`] on non-ordinal data, non-identified models, or optimization failure.
+    pub fn fit_ordinal(
+        spec: &SemModelSpec,
+        data: MatRef<'_, f64>,
+        col_names: &[&str],
+        config: &SemConfig,
+    ) -> SoResult<crate::sem_ext::WlsmvSemFit> {
+        crate::sem_ext::fit_wlsmv(spec, data, col_names, config)
+    }
+
+    /// Fit a Structural Equation Model with missing data (`NaN`) via Full Information Maximum
+    /// Likelihood (missingness-pattern RAM engine + SQUAREM saturated $H_1$ baseline).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError`] on all-`NaN` rows, infinite inputs, or non-identified models.
+    pub fn fit_fiml(
+        spec: &SemModelSpec,
+        data: MatRef<'_, f64>,
+        col_names: &[&str],
+        config: &SemConfig,
+    ) -> SoResult<crate::sem_ext::FimlSemFit> {
+        crate::sem_ext::fit_fiml(spec, data, col_names, config)
     }
 
     /// Fit a Structural Equation Model from a precomputed $K \times K$ sample covariance matrix
@@ -1576,6 +1641,12 @@ impl SemModel {
                     m_w[(i, i)] = wi;
                 }
                 m_w
+            }
+            SemEstimator::Wlsmv => {
+                return Err(SoError::InvalidInput(
+                    "WLSMV requires raw ordinal data via SemModel::fit or SemModel::fit_ordinal"
+                        .to_owned(),
+                ));
             }
         };
 
@@ -1923,7 +1994,7 @@ fn build_sem_objective<'a>(
             let chol = CholeskySolver::factor(sample_cov)?;
             (Some(chol.inverse()?), chol.log_det())
         }
-        SemEstimator::Uls | SemEstimator::Dwls => (None, 0.0),
+        SemEstimator::Uls | SemEstimator::Dwls | SemEstimator::Wlsmv => (None, 0.0),
     };
 
     let dwls_weights = if estimator == SemEstimator::Dwls {

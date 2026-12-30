@@ -32,6 +32,7 @@ so-multivar.workspace = true
 so-optim.workspace = true
 so-panel.workspace = true
 so-reg.workspace = true
+so-spatial.workspace = true
 so-special.workspace = true
 so-stats.workspace = true
 so-survey.workspace = true

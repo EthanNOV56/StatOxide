@@ -37,6 +37,7 @@
 //! | `multivar` | `domain` | `so-multivar` | PCA/PPCA/SparsePCA, EFA, CCA, lavaan-style SEM, MANOVA, GMM, glasso, copulas, EVT |
 //! | `bayes` | `domain` | `so-bayes` | PPL, NUTS/HMC/Slice/MH, ADVI, Pathfinder, Laplace, SMC, ArviZ diagnostics & PSIS-LOO |
 //! | `survey` | `domain` | `so-survey` | Complex survey Taylor linearization, BRR/Fay/JK/Rao–Wu replicates, calibration, survey GLM/Cox/KM, Fay–Herriot SAE |
+//! | `spatial` | `domain` | `so-spatial` | Spatial weights, Ord sparse Cholesky log-det, ESDA, SAR/SEM/SDM/SARAR/KP-GM, GWR/MGWR, Kriging & 2D FEM SPDE Matérn |
 //!
 //! # Quickstart
 //!
@@ -147,6 +148,10 @@ pub use so_bayes as bayes;
 #[cfg_attr(docsrs, doc(cfg(feature = "survey")))]
 pub use so_survey as survey;
 
+#[cfg(feature = "spatial")]
+#[cfg_attr(docsrs, doc(cfg(feature = "spatial")))]
+pub use so_spatial as spatial;
+
 /// Curated prelude re-exporting high-frequency StatOxide kernel and domain types.
 pub mod prelude {
     pub use so_core::{
@@ -175,9 +180,12 @@ pub mod prelude {
 
     #[cfg(feature = "autodiff")]
     pub use so_autodiff::{
-        CompiledGraph, DirectRecoveryEntry, Dual, Dual2, EvalWorkspace, GraphBuilder, HyperDual,
-        SparseHessianPattern, SymmetricStarColoring, ThirdDirOutput, ThirdDirWorkspace, Var,
-        powell_toint_star_coloring,
+        CompiledGraph, DirectRecoveryEntry, Dual, Dual2, EvalWorkspace, GK15_W7, GK15_W15, GK15_X,
+        GraphBuilder, HyperDual, OdeAdjointResult, OdeConfig, OdeConfigBuilder,
+        OdeForwardSensResult, OdeRhs, OdeSolution, OdeSystem, OdeTrajectory, QuadConfig,
+        QuadConfigBuilder, QuadDomain, QuadResult, QuadScalar, SparseHessianPattern,
+        SymmetricStarColoring, ThirdDirOutput, ThirdDirWorkspace, Var, ode_rk45, ode_rk45_adjoint,
+        ode_rk45_forward_sens, powell_toint_star_coloring, quad_gk15, quad_gk15_adaptive,
     };
 
     #[cfg(feature = "optim")]
@@ -203,8 +211,8 @@ pub mod prelude {
 
     #[cfg(feature = "dist")]
     pub use so_dist::{
-        Beta, Bijector, Binomial, ChiSquared, ContinuousDist, DiscreteDist, FisherF, Gamma,
-        MultivariateDist, MultivariateNormal, Normal, Poisson, StudentT,
+        Beta, Bijector, Binomial, Censored, ChiSquared, ContinuousDist, DiscreteDist, FisherF,
+        Gamma, Mixture, MultivariateDist, MultivariateNormal, Normal, Poisson, StudentT, Truncated,
     };
 
     #[cfg(feature = "formula")]
@@ -228,47 +236,63 @@ pub mod prelude {
         JointVcovReport, JointWaldResult, JointWaldTest, LeafInfo, MStage, MStageBuilder,
         MStageConfig, MeanHacResult, MethodEvidence, PostOptions, PostResult, PostRow,
         PosteriorDrawPlan, PosteriorEstimate, PosteriorIntervalKind, PosteriorStatus, PredictScale,
-        PredictionEval, ResamplingPlan, ResamplingScheme, Rows, RowsClusterCodes, Sample,
-        SimultaneousCiBuilder, SimultaneousCiConfig, SimultaneousCiResult, SingleIndexDesign,
-        SingleIndexPredictor, SlopeEval, SlopeKind, StageIdentity, TimeBlockKind,
-        TostResult as PostTostResult, TwoWayPsdPolicy, UnitChunkedEval, UnverifiedAssumption,
-        UpstreamPullback, VariableShift, VarianceScope, VerifiedCheck, avg_comparisons,
-        avg_comparisons_bootstrap, avg_comparisons_estimates, avg_comparisons_posterior,
-        avg_predictions, avg_predictions_bootstrap, avg_predictions_estimates,
-        avg_predictions_posterior, avg_slopes, avg_slopes_bootstrap, avg_slopes_estimates,
-        avg_slopes_posterior, compare_inference, comparisons, datagrid, datagrid_for_model,
-        hac_mean_test, hypotheses, hypotheses_posterior, predictions, slopes,
+        PredictionEval, ResamplingPlan, ResamplingScheme, Rows, RowsClusterCodes, RubinConfig,
+        RubinConfigBuilder, RubinMultivarResult, RubinPool, RubinScalarResult, RubinWaldResult,
+        Sample, SimultaneousCiBuilder, SimultaneousCiConfig, SimultaneousCiResult,
+        SingleIndexDesign, SingleIndexPredictor, SlopeEval, SlopeKind, StageIdentity,
+        TimeBlockKind, TostResult as PostTostResult, TwoWayPsdPolicy, UnitChunkedEval,
+        UnverifiedAssumption, UpstreamPullback, VariableShift, VarianceScope, VerifiedCheck,
+        avg_comparisons, avg_comparisons_bootstrap, avg_comparisons_estimates,
+        avg_comparisons_posterior, avg_predictions, avg_predictions_bootstrap,
+        avg_predictions_estimates, avg_predictions_posterior, avg_slopes, avg_slopes_bootstrap,
+        avg_slopes_estimates, avg_slopes_posterior, compare_inference, comparisons, datagrid,
+        datagrid_for_model, hac_mean_test, hypotheses, hypotheses_posterior, predictions, slopes,
         weighted_mean_estimate,
     };
 
     #[cfg(feature = "stats")]
     pub use so_stats::{
         AciMethod, AciResult, AdDistribution, AlphaSpending, AndersonKSampResult, ApsResult,
-        BandwidthRule, BootstrapMethod, BootstrapResult, BoxCoxResult, ConformalIntervals,
-        CpsResult, CupedResult, DescribeSummary, DiffEntropyMethod, DunnettResult,
-        EnsembleAggregation, KappaResult, KappaWeights, Kde1d, KdeNd, KendallVariant, KernelKind,
-        LeveneCenter, LillieforsDist, MetaAnalysisResult, MetaMethod, MondrianApsResult,
-        MondrianIntervals, MultipleTestingMethod, MultipleTestingResult, OddsRatioResult,
-        Ols1dResult, PermutationKind, PropCiMethod, QuantileMethod, RcpsBound, RcpsResult,
-        RelativeRiskResult, TieMethod, TostResult, WeightedStatsConfig, WelfordAccumulator,
-        WilcoxonZeroMethod, aci_conformal, adaptive_prediction_sets, adjust_pvalues,
-        anderson_darling_test, anderson_ksamp, anova_oneway, ansari_bradley_test, bootstrap_ci,
+        BandwidthRule, BarnardResult, BarnardStatistic, BootstrapMethod, BootstrapResult,
+        BoschlooResult, BoxCoxResult, ConformalIntervals, CpsResult, CronbachAlphaResult,
+        CupedResult, DescribeSummary, DiffEntropyMethod, DunnettResult, EnsembleAggregation,
+        FittedColumnImputer, HaltonScramble, HaltonSequence, IccResult, IccType, KappaResult,
+        KappaWeights, Kde1d, KdeNd, KendallVariant, KernelKind, KrippendorffAlphaResult,
+        KrippendorffScale, LatinHypercube, LeveneCenter, LhsMode, LillieforsDist, MAX_QMC_DIM,
+        MAX_SOBOL_SENSITIVITY_DIM, MetaAnalysisResult, MetaMethod, MiceConfig, MiceConfigBuilder,
+        MiceEngine, MiceImputer, MiceMethod, MiceResult, MiceTrace, MondrianApsResult,
+        MondrianIntervals, MultipleTestingMethod, MultipleTestingResult, OaxacaComponent,
+        OaxacaFold, OaxacaReference, OaxacaResult, OaxacaVcov, OddsRatioResult, Ols1dResult,
+        OnlineCov, OnlineGroupBy, OnlineMeanVar, OnlineOls, OnlineOlsResult, OnlineQr, OnlineStat,
+        P2Quantile, PermutationKind, PmmMatchType, PropCiMethod, QmcIntegrateResult,
+        QuantileMethod, RcpsBound, RcpsResult, RelativeRiskResult, RfDonorNode, RmAnovaResult,
+        SobolIndicesResult, SobolScramble, SobolSequence, TieMethod, TostResult, VisitSequence,
+        WeightedStatsConfig, WelfordAccumulator, WilcoxonZeroMethod, aci_conformal,
+        adaptive_prediction_sets, adjust_pvalues, anderson_darling_test, anderson_ksamp,
+        anova_oneway, ansari_bradley_test, barnard_exact_2x2, bootstrap_ci,
         bootstrap_mean_with_plan, bootstrap_sd_with_plan, bootstrap_subgroup_mean_with_plan,
         bootstrap_subgroup_sd_with_plan, bootstrap_subgroup_with_plan, bootstrap_with_plan,
-        boxcox_llf, boxcox_transform, bws_test, chatterjee_xi, cohens_kappa,
-        conformal_predictive_system, covariance, cqr_intervals, cupac_lin_ab_test, cuped_ab_test,
-        cv_plus_intervals, describe, differential_entropy, dunnett_test, enbpi_intervals,
-        epps_singleton_2samp, fleiss_kappa, group_sequential_bounds,
-        jackknife_plus_after_bootstrap, jackknife_plus_intervals, kendall_tau, kruskal_wallis,
-        lilliefors_test, mann_whitney_u, mean_abs_dev, mean_estimate, mean_generated,
-        meta_analysis, mondrian_aps, mondrian_conformal_regression, mood_scale_test, msprt_normal,
-        odds_ratio_2x2, ols_1d, pearson_corr, pearson_r, permutation_test, proportion_confint,
-        proportions_ztest, quantile_sorted, r2_oos, rank_data_into, rank_gauss,
-        raps_prediction_sets, rcps_threshold, relative_risk_2x2, residual_mean_estimate,
-        residual_mean_table, shannon_entropy, shapiro_wilk, somers_d, spearman_corr, spearman_r,
-        split_conformal_regression, statistical_power, t_test_1samp, t_test_ind, t_test_rel,
-        tost_ind, tukey_hsd, weighted_conformal_regression, weighted_zscore, wilcoxon_signed_rank,
-        winsorize_bounds, wls_1d, yeojohnson_llf, yeojohnson_transform, zscore,
+        boschloo_exact_2x2, boxcox_llf, boxcox_transform, bws_test, centered_discrepancy,
+        chatterjee_xi, circular_mean, circular_resultant_length, cohens_kappa,
+        conformal_predictive_system, covariance, cqr_intervals, cronbach_alpha, cupac_lin_ab_test,
+        cuped_ab_test, cv_plus_intervals, describe, differential_entropy, dunnett_test,
+        enbpi_intervals, epps_singleton_2samp, fleiss_kappa, group_sequential_bounds, icc,
+        jackknife_plus_after_bootstrap, jackknife_plus_intervals, jonckheere_terpstra_test,
+        kendall_tau, krippendorff_alpha, kruskal_wallis, lilliefors_test, mann_whitney_u,
+        mean_abs_dev, mean_estimate, mean_generated, meta_analysis, mondrian_aps,
+        mondrian_conformal_regression, mood_scale_test, msprt_normal, oaxaca_blinder,
+        odds_ratio_2x2, ols_1d, page_trend_test, pearson_corr, pearson_r, permutation_test,
+        power_anova_oneway, power_chi2_gof, power_correlation, power_one_sample_mean,
+        power_paired_mean, proportion_confint, proportions_ztest, qmc_integrate, qmc_scale,
+        quantile_sorted, r2_oos, rank_data_into, rank_gauss, raps_prediction_sets, rayleigh_test,
+        rcps_threshold, relative_risk_2x2, residual_mean_estimate, residual_mean_table, rm_anova,
+        sample_size_anova_oneway, sample_size_chi2_gof, sample_size_correlation,
+        sample_size_one_sample_mean, sample_size_paired_mean, shannon_entropy, shapiro_wilk,
+        sobol_sensitivity_indices, somers_d, spearman_corr, spearman_r, split_conformal_regression,
+        statistical_power, t_test_1samp, t_test_ind, t_test_rel, tost_1samp, tost_correlation,
+        tost_ind, tost_paired, tost_two_proportions, tukey_hsd, watson_williams_test,
+        weighted_conformal_regression, weighted_zscore, wilcoxon_signed_rank, winsorize_bounds,
+        wls_1d, yeojohnson_llf, yeojohnson_transform, zscore,
     };
 
     #[cfg(feature = "reg")]
@@ -430,68 +454,84 @@ pub mod prelude {
 
     #[cfg(feature = "survival")]
     pub use so_survival::{
-        AalenJohansen, AalenJohansenFit, AftConfig, AftFamily, AftFit, AftModel, ConcordanceResult,
-        CoxConfig, CoxPhFit, CoxPhModel, CoxTimeVarying, CoxTimeVaryingFit, CoxZphResult,
-        FineGrayConfig, FineGrayFit, FineGrayModel, FlemingHarrington, FlemingHarringtonFit,
-        KaplanMeier, KaplanMeierFit, KmCiMethod, LifeTableRow, LogRankTestResult, LogRankWeight,
-        MedianSurvival, NelsonAalen, NelsonAalenFit, RmstResult, RoystonParmarConfig,
-        RoystonParmarFit, RoystonParmarModel, RoystonParmarScale, StratumBaseline,
-        TieMethod as SurvTieMethod, ZphCovariateRow, ZphTransform, concordance_index,
-        concordance_index_details, cox_zph_test, cox_zph_test_with_coef, integrated_brier_score,
-        ipcw_brier_score, logrank_test, logrank_trend_test, time_dependent_auc, uno_c_index,
+        AalenAdditiveModel, AalenConfig, AalenFit, AalenJohansen, AalenJohansenFit,
+        AalenWeightKind, AftConfig, AftFamily, AftFit, AftModel, ConcordanceResult, CoxConfig,
+        CoxPhFit, CoxPhModel, CoxTimeVarying, CoxTimeVaryingFit, CoxZphResult, CoxnetConfig,
+        CoxnetModel, CureLatency, CvCoxnetConfig, CvCoxnetResult, FineGrayConfig, FineGrayFit,
+        FineGrayModel, FlemingHarrington, FlemingHarringtonFit, FrailtyDist, KaplanMeier,
+        KaplanMeierFit, KmCiMethod, LifeTableRow, LogRankTestResult, LogRankWeight, MedianSurvival,
+        MixtureCureConfig, MixtureCureFit, MixtureCureModel, NelsonAalen, NelsonAalenFit,
+        RandomSurvivalForest, RmstResult, RoystonParmarConfig, RoystonParmarFit,
+        RoystonParmarModel, RoystonParmarScale, RsfConfig, RsfConfigBuilder, RsfSampleMode,
+        RsfSplitRule, RsfSplitSearch, SharedFrailtyConfig, SharedFrailtyCox, SharedFrailtyFit,
+        StratumBaseline, SurvCalibMethod, SurvivalCalibrationResult, TieMethod as SurvTieMethod,
+        TurnbullConfig, TurnbullFit, TurnbullInterval, TurnbullNpmle, ZphCovariateRow,
+        ZphTransform, concordance_index, concordance_index_details, cox_zph_test,
+        cox_zph_test_with_coef, cv_coxnet, integrated_brier_score, ipcw_brier_score, logrank_test,
+        logrank_trend_test, survival_calibration, time_dependent_auc, uno_c_index,
         weighted_logrank_test,
     };
 
     #[cfg(feature = "multivar")]
     pub use so_multivar::{
-        BivariateCopula, BivariateCopulaFamily, BoxMResult, CanonicalTest, Cca, EvtMethod,
-        FactorAnalysis, FactorAnalysisConfig, FactorMethod, FactorRotation, FactorScoreMethod,
-        FastIca, FastIcaConfig, GaussianCopula, GaussianMixture, GevFit, GmmConfig, GmmCovType,
-        GmmFitEvaluation, GpdFit, GraphicalLassoResult, HenzeZirklerResult, HotellingResult,
-        IcaAlgorithm, IcaFun, LdaModel, LowOverlapPolicy, LowRankLedoitWolfResult, ManovaResult,
-        ManovaStat, MardiaTestResult, MeanResidualLifePoint, ModificationIndex, Pca, PcaConfig,
-        PlsRegression, ProbabilisticPca, QdaModel, RandomizedPca, ReturnLevelResult, SemConfig,
-        SemEstimator, SemFit, SemFitIndices, SemFormula, SemModel, SemModelSpec, SemOperator,
-        SemParamEstimate, SemSeKind, SemTerm, ShrinkageCovResult, SparsePca, StudentTCopula,
-        TailIndexEstimate, VineCopula, VineCriterion, VineStructure, box_m_test, ewma_cov,
-        graphical_lasso, henze_zirkler_test, hill_estimator, hotelling_t2_1samp,
-        hotelling_t2_2samp, ledoit_wolf_cov, ledoit_wolf_cov_low_rank,
-        ledoit_wolf_cov_low_rank_with_ddof, ledoit_wolf_cov_pairwise_nan,
-        ledoit_wolf_cov_pairwise_nan_with_options, ledoit_wolf_cov_with_ddof, manova,
-        mardia_normality_test, mean_residual_life, oas_cov, pickands_estimator,
-        pseudo_observations, sample_cov_low_rank,
+        BivariateCopula, BivariateCopulaFamily, BoxMResult, CanonicalTest, Cca, DifType,
+        EtsDifFlag, EvtMethod, FactorAnalysis, FactorAnalysisConfig, FactorMethod, FactorRotation,
+        FactorScoreMethod, FastIca, FastIcaConfig, FimlSemFit, GaussianCopula, GaussianMixture,
+        GevFit, GmmConfig, GmmCovType, GmmFitEvaluation, GpdFit, GraphicalLassoResult,
+        HenzeZirklerResult, HotellingResult, IcaAlgorithm, IcaFun, ItemFitSChi2, ItemType,
+        LdaModel, LowOverlapPolicy, LowRankLedoitWolfResult, LrDifRow, M2FitResult, ManovaResult,
+        ManovaStat, MantelHaenszelDifRow, MardiaTestResult, MeanResidualLifePoint, MirtAlgorithm,
+        MirtConfig, MirtFit, MirtItemParams, MirtModel, ModificationIndex, Pca, PcaConfig,
+        PersonScoreResult, PlsRegression, PolychoricMatrixResult, PolychoricResult,
+        PolyserialResult, ProbabilisticPca, QdaModel, RandomizedPca, ReturnLevelResult, SemConfig,
+        SemEstimator, SemFit, SemFitIndices, SemFormula, SemMissing, SemModel, SemModelSpec,
+        SemOperator, SemParamEstimate, SemSeKind, SemTerm, ShrinkageCovResult, SparsePca,
+        StudentTCopula, TailIndexEstimate, VineCopula, VineCriterion, VineStructure, WlsmvSemFit,
+        bivariate_normal_cdf, box_m_test, ewma_cov, fit_fiml, fit_wlsmv, graphical_lasso,
+        henze_zirkler_test, hill_estimator, hotelling_t2_1samp, hotelling_t2_2samp,
+        ledoit_wolf_cov, ledoit_wolf_cov_low_rank, ledoit_wolf_cov_low_rank_with_ddof,
+        ledoit_wolf_cov_pairwise_nan, ledoit_wolf_cov_pairwise_nan_with_options,
+        ledoit_wolf_cov_with_ddof, lr_dif, manova, mantel_haenszel_dif, mardia_normality_test,
+        mean_residual_life, oas_cov, pickands_estimator, polychoric_corr, polychoric_matrix,
+        polychoric_matrix_from_mat, polyserial_corr, pseudo_observations, sample_cov_low_rank,
+        tetrachoric_corr,
     };
 
     #[cfg(feature = "bayes")]
     pub use so_bayes::{
-        AdviConfig, AdviMode, AdviResult, ArdBaseKernel, AutoScalePrior, BayesFactorResult,
-        BayesFamily, BayesFormulaConfig, BayesFormulaModel, BayesLinearConfig, BayesLogisticConfig,
-        BayesRegressionResult, BhCalibrationConfig, BhCalibrationResult, BhParamResult,
-        CalibrationFailure, ClosureLogDensity, CompiledBayesModel, ExactGp, ExactGpConfig,
-        ExactGpConfigBuilder, ExactGpFit, GpKernel, GpPrediction, HierarchicalNormalConfig,
-        HmcConfig, HsgpBasis, HsgpConfig, HsgpConfigBuilder, HsgpFit, HsgpHandle, HsgpKernel,
-        HsgpModel, HsgpPriorSpec, InferenceData, LaplaceConfig, LaplaceResult, LogDensity,
-        LogDensityEval, LooPitConfig, LooPitResult, MarkovKernel1d, MassMatrixKind, MclmcConfig,
-        MclmcDiagnostics, MetropolisConfig, ModelBuilder, ModelComparisonResult,
-        ModelComparisonRow, NutsConfig, Param, ParamSummary, PathfinderConfig, PathfinderResult,
-        PosteriorSummary, PredictiveSamples, PsisLooResult, QuasiseparableGp1d,
-        QuasiseparableGp1dConfig, QuasiseparableGp1dConfigBuilder, QuasiseparableGp1dFit,
-        RandomEffectBlockMeta, RandomEffectsParam, ReferenceMoments, RvHandle, RvVecHandle,
-        SampleStats, SavageDickeyResult, SbcConfig, SbcParamResult, SbcResult, SigmaPrior,
-        SliceConfig, SmcConfig, SmcKernel, SmcResult, SmcTarget, SparseGp, SparseGpConfig,
-        SparseGpConfigBuilder, SparseGpFit, SparseGpMethod, SparseGpObjectiveGrad,
-        SparseLaplaceConfig, SparseLaplaceEval, SparseLaplaceResult, TestedMoment, WaicResult,
-        WalnutsConfig, WeightMethod, bayes_factor, bayesian_linear_regression,
-        bayesian_logistic_regression, bfmi_per_chain, bfmi_per_chain_matrix, compare_models,
-        ess_adjusted_bh_test, ess_adjusted_bh_test_from_draws, ess_bulk, ess_bulk_matrix, ess_tail,
-        ess_tail_matrix, eti, eval_marginal_laplace, fit_advi, fit_hierarchical_normal,
-        fit_laplace, fit_marginal_laplace, fit_pathfinder, hdi, hierarchical_normal_model,
+        AbcDistance, AbcKernel, AbcTarget, AdviConfig, AdviMode, AdviResult, ArdBaseKernel,
+        AutoScalePrior, BayesFactorResult, BayesFamily, BayesFormulaConfig, BayesFormulaModel,
+        BayesLinearConfig, BayesLogisticConfig, BayesRegressionResult, BhCalibrationConfig,
+        BhCalibrationResult, BhParamResult, CalibrationFailure, ClosureAbcTarget,
+        ClosureLogDensity, CompiledBayesModel, CompoundInferenceData, CompoundNutsGibbsConfig,
+        CompoundNutsGibbsConfigBuilder, CompoundTarget, DiscreteDomain, DiscreteGibbsConfig,
+        DiscreteGibbsConfigBuilder, DiscreteGibbsResult, DiscreteGibbsTarget, DiscreteKernelKind,
+        DiscreteParamDiagnostics, DiscreteScanOrder, ExactGp, ExactGpConfig, ExactGpConfigBuilder,
+        ExactGpFit, GpKernel, GpPrediction, HierarchicalNormalConfig, HmcConfig, HsgpBasis,
+        HsgpConfig, HsgpConfigBuilder, HsgpFit, HsgpHandle, HsgpKernel, HsgpModel, HsgpPriorSpec,
+        InferenceData, LaplaceConfig, LaplaceResult, LogDensity, LogDensityEval, LooPitConfig,
+        LooPitResult, MarkovKernel1d, MassMatrixKind, MclmcConfig, MclmcDiagnostics,
+        MetropolisConfig, ModelBuilder, ModelComparisonResult, ModelComparisonRow, NutsConfig,
+        Param, ParamSummary, PathfinderConfig, PathfinderResult, PosteriorSummary,
+        PredictiveSamples, PsisLooResult, QuasiseparableGp1d, QuasiseparableGp1dConfig,
+        QuasiseparableGp1dConfigBuilder, QuasiseparableGp1dFit, RandomEffectBlockMeta,
+        RandomEffectsParam, ReferenceMoments, RvHandle, RvVecHandle, SampleStats,
+        SavageDickeyResult, SbcConfig, SbcParamResult, SbcResult, SigmaPrior, SliceConfig,
+        SmcAbcConfig, SmcAbcConfigBuilder, SmcAbcResult, SmcAbcStopReason, SmcConfig, SmcKernel,
+        SmcResult, SmcTarget, SparseGp, SparseGpConfig, SparseGpConfigBuilder, SparseGpFit,
+        SparseGpMethod, SparseGpObjectiveGrad, SparseLaplaceConfig, SparseLaplaceEval,
+        SparseLaplaceResult, TestedMoment, WaicResult, WalnutsConfig, WeightMethod, bayes_factor,
+        bayesian_linear_regression, bayesian_logistic_regression, bfmi_per_chain,
+        bfmi_per_chain_matrix, compare_models, ess_adjusted_bh_test,
+        ess_adjusted_bh_test_from_draws, ess_bulk, ess_bulk_matrix, ess_tail, ess_tail_matrix, eti,
+        eval_marginal_laplace, fit_advi, fit_hierarchical_normal, fit_laplace,
+        fit_marginal_laplace, fit_pathfinder, hdi, hierarchical_normal_model,
         hierarchical_normal_model_configured, hsgp_rq_spectral_density_quad, hsgp_spectral_density,
         loo_pit, loo_pit_continuous, loo_pit_discrete, loo_pit_discrete_cdf, mcse_mean,
         mcse_mean_matrix, mcse_sd, mcse_sd_matrix, psis_loo, psis_smooth_log_weights, r_hat,
-        r_hat_matrix, sample_hmc, sample_mclmc, sample_metropolis, sample_nuts, sample_slice,
-        sample_smc, sample_walnuts, savage_dickey_bf, sbc_check, sbc_from_draws, sbc_from_ranks,
-        summarize, waic,
+        r_hat_matrix, sample_compound_nuts_gibbs, sample_discrete_gibbs, sample_hmc, sample_mclmc,
+        sample_metropolis, sample_nuts, sample_slice, sample_smc, sample_smc_abc, sample_walnuts,
+        savage_dickey_bf, sbc_check, sbc_from_draws, sbc_from_ranks, summarize, waic,
     };
 
     #[cfg(feature = "survey")]
@@ -504,6 +544,24 @@ pub mod prelude {
         calibrate_greg_replicates, post_stratify, post_stratify_replicates, rake, rake_replicates,
         sae_fay_herriot, svy_coxph, svy_glm, svy_glm_formula, svy_km, svy_mean, svy_quantile,
         svy_ratio, svy_total,
+    };
+
+    #[cfg(feature = "spatial")]
+    pub use so_spatial::{
+        Contiguity, EmpiricalVariogram, EsdaConfig, EsdaConfigBuilder, FemSpdeMatern, GearyResult,
+        GetisOrdGResult, GetisOrdLocalResult, GwrConfig, GwrConfigBuilder, GwrCriterion, GwrFit,
+        GwrKernel, GwrModel, GwrPredictInput, GwrSigmaMode, IslandPolicy, JoinCountStat,
+        JoinCountsResult, JoinSampling, KnnSymmetry, KrigingLooCv, KrigingPrediction, LisaConfig,
+        LisaConfigBuilder, LisaQuadrant, LisaResult, LogDetMethod, LogDetResult, MgwrConfig,
+        MgwrConfigBuilder, MgwrConvergence, MgwrFit, MgwrModel, MoranResult, OrdinaryKriging,
+        SarFit, SarModel, SararFit, SararModel, SdmFit, SdmModel, SemFit as SpatialSemFit,
+        SemModel as SpatialSemModel, SlxFit, SlxModel, SpatialGmConfig, SpatialGmConfigBuilder,
+        SpatialGmFit, SpatialGmMethod, SpatialGmModel, SpatialImpactRow, SpatialImpacts,
+        SpatialLmTests, SpatialMlConfig, SpatialMlConfigBuilder, SpatialPredictInput,
+        SpatialWeights, SpdePosterior, TriangularMesh2d, UniversalKriging, VarianceAssumption,
+        VariogramEstimator, VariogramFit, VariogramModelKind, WeightStyle, bivariate_moran,
+        empirical_variogram, fit_variogram, geary_c, getis_ord_g, getis_ord_gi_star, join_counts,
+        local_moran_lisa, moran_i, spatial_lm_tests, spatial_log_det,
     };
 }
 

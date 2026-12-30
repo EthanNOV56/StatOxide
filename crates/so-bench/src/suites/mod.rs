@@ -15,6 +15,7 @@ pub(crate) mod multivar;
 pub(crate) mod optim;
 pub(crate) mod panel;
 pub(crate) mod reg;
+pub(crate) mod spatial;
 pub(crate) mod special;
 pub(crate) mod stats;
 pub(crate) mod survey;
@@ -140,5 +141,11 @@ pub(crate) const SUITES: &[SuiteEntry] = &[
         crate_name: "so-survey",
         tier: "domain",
         run_fn: survey::run,
+    },
+    SuiteEntry {
+        short_name: "spatial",
+        crate_name: "so-spatial",
+        tier: "domain",
+        run_fn: spatial::run,
     },
 ];

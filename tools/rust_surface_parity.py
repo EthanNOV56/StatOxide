@@ -45,6 +45,7 @@ MATRIX_TAKING_CRATES: tuple[str, ...] = (
     "so-survival",
     "so-multivar",
     "so-survey",
+    "so-spatial",
 )
 
 EXCLUDED_SO_PY_RS_STEMS: frozenset[str] = frozenset(
@@ -295,6 +296,12 @@ TIER_A_STRUCTS_EXACT: frozenset[str] = frozenset(
         # so-survey
         "ReplicateDesign",
         "SurveyDesign",
+        # so-spatial
+        "FemSpdeMatern",
+        "OrdinaryKriging",
+        "SpatialWeights",
+        "TriangularMesh2d",
+        "UniversalKriging",
     }
 )
 

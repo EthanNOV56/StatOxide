@@ -16,6 +16,7 @@ from . import optim as optim
 from . import panel as panel
 from . import post as post
 from . import reg as reg
+from . import spatial as spatial
 from . import special as special
 from . import stats as stats
 from . import survey as survey
@@ -81,6 +82,7 @@ __all__ = [
     "panel",
     "post",
     "reg",
+    "spatial",
     "special",
     "stats",
     "survey",
