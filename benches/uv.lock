@@ -2590,13 +2590,14 @@ wheels = [
 
 [[package]]
 name = "statoxide"
-version = "0.7.0"
+version = "0.8.1"
 source = { editable = "../py-statoxide" }
 
 [package.metadata]
 requires-dist = [
     { name = "maturin", marker = "extra == 'dev'", specifier = ">=1.9,<2.0" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
+    { name = "pytest-cov", marker = "extra == 'dev'", specifier = ">=5.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.6" },
 ]
 provides-extras = ["dev"]
@@ -2632,6 +2633,8 @@ dependencies = [
     { name = "scikit-learn" },
     { name = "scikit-survival" },
     { name = "scipy" },
+    { name = "shap", version = "0.50.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
+    { name = "shap", version = "0.54.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "statoxide" },
     { name = "statsforecast" },
     { name = "statsmodels" },
@@ -2664,6 +2667,7 @@ requires-dist = [
     { name = "scikit-learn" },
     { name = "scikit-survival" },
     { name = "scipy" },
+    { name = "shap" },
     { name = "statoxide", editable = "../py-statoxide" },
     { name = "statsforecast" },
     { name = "statsmodels" },

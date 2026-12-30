@@ -12,9 +12,9 @@
 use numpy::{
     PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3, PyUntypedArrayMethods,
 };
-use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::exceptions::{PyKeyError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyBytes, PyDict, PyList, PyString};
+use pyo3::types::{PyBool, PyBytes, PyDict, PyIterator, PyList, PyString};
 use so_core::{
     CoefficientRow, ConfInt, FitDiagnostics, FixedEffectsDisplay, InterceptPosition, MissingPolicy,
     ModelColumn, SoError, SoResult, StarPreset, SummaryTable, TableFormat, TabularFit,
@@ -758,6 +758,126 @@ pub(crate) trait PyRichFit {
     fn build_to_pandas<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let cols = self.build_tidy(py, true, 0.95)?;
         dict_to_pandas(py, &cols)
+    }
+}
+
+/// Shared read-only `Mapping`-compatibility contract for frozen Python rich result handles.
+///
+/// Implementing this trait lets a `#[pyclass(frozen, mapping, ...)]` handle expose exact
+/// Python read-only `dict` semantics (`__getitem__`, `__contains__`, `__len__`, `__iter__`,
+/// `keys`, `values`, `items`, `get`) alongside `.to_dict()` without requiring
+/// `pyo3/multiple-pymethods`.
+pub(crate) trait PyReadonlyMapping {
+    /// Materialize a fresh plain Python `dict` copy of this handle's public fields.
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>>;
+
+    /// Optional static key list so `__len__`, `__contains__`, `__iter__`, and `keys()`
+    /// execute in O(1) without materializing NumPy arrays.
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        None
+    }
+}
+
+/// Shared `__getitem__` helper for [`PyReadonlyMapping`] handles.
+pub(crate) fn mapping_getitem<'py, T: PyReadonlyMapping>(
+    handle: &T,
+    py: Python<'py>,
+    key: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyAny>> {
+    if let Some(keys) = handle.mapping_keys() {
+        let _ = key.hash()?;
+        let present = key.extract::<&str>().is_ok_and(|s| keys.contains(&s));
+        if !present {
+            return Err(PyKeyError::new_err((key.clone().unbind(),)));
+        }
+    }
+    let dict = handle.mapping_dict(py)?;
+    match dict.get_item(key)? {
+        Some(val) => Ok(val),
+        None => Err(PyKeyError::new_err((key.clone().unbind(),))),
+    }
+}
+
+/// Shared `__contains__` helper for [`PyReadonlyMapping`] handles.
+pub(crate) fn mapping_contains<T: PyReadonlyMapping>(
+    handle: &T,
+    py: Python<'_>,
+    key: &Bound<'_, PyAny>,
+) -> PyResult<bool> {
+    if let Some(keys) = handle.mapping_keys() {
+        let _ = key.hash()?;
+        return Ok(key.extract::<&str>().is_ok_and(|s| keys.contains(&s)));
+    }
+    handle.mapping_dict(py)?.contains(key)
+}
+
+/// Shared `__len__` helper for [`PyReadonlyMapping`] handles.
+pub(crate) fn mapping_len<T: PyReadonlyMapping>(handle: &T, py: Python<'_>) -> PyResult<usize> {
+    if let Some(keys) = handle.mapping_keys() {
+        return Ok(keys.len());
+    }
+    Ok(handle.mapping_dict(py)?.len())
+}
+
+/// Shared `keys()` helper for [`PyReadonlyMapping`] handles.
+pub(crate) fn mapping_keys<'py, T: PyReadonlyMapping>(
+    handle: &T,
+    py: Python<'py>,
+) -> PyResult<Bound<'py, PyList>> {
+    if let Some(keys) = handle.mapping_keys() {
+        return PyList::new(py, keys);
+    }
+    Ok(handle.mapping_dict(py)?.keys())
+}
+
+/// Shared `__iter__` helper for [`PyReadonlyMapping`] handles (iterates over string keys).
+pub(crate) fn mapping_iter<'py, T: PyReadonlyMapping>(
+    handle: &T,
+    py: Python<'py>,
+) -> PyResult<Bound<'py, PyIterator>> {
+    mapping_keys(handle, py)?.try_iter()
+}
+
+/// Shared `values()` helper for [`PyReadonlyMapping`] handles.
+pub(crate) fn mapping_values<'py, T: PyReadonlyMapping>(
+    handle: &T,
+    py: Python<'py>,
+) -> PyResult<Bound<'py, PyList>> {
+    Ok(handle.mapping_dict(py)?.values())
+}
+
+/// Shared `items()` helper for [`PyReadonlyMapping`] handles.
+pub(crate) fn mapping_items<'py, T: PyReadonlyMapping>(
+    handle: &T,
+    py: Python<'py>,
+) -> PyResult<Bound<'py, PyList>> {
+    Ok(handle.mapping_dict(py)?.items())
+}
+
+/// Shared `get(key, default=None)` helper for [`PyReadonlyMapping`] handles.
+pub(crate) fn mapping_get<'py, T: PyReadonlyMapping>(
+    handle: &T,
+    py: Python<'py>,
+    key: &Bound<'py, PyAny>,
+    default: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Bound<'py, PyAny>> {
+    if let Some(keys) = handle.mapping_keys() {
+        let _ = key.hash()?;
+        let present = key.extract::<&str>().is_ok_and(|s| keys.contains(&s));
+        if !present {
+            return Ok(match default {
+                Some(d) => d.clone(),
+                None => py.None().into_bound(py),
+            });
+        }
+    }
+    let dict = handle.mapping_dict(py)?;
+    match dict.get_item(key)? {
+        Some(val) => Ok(val),
+        None => Ok(match default {
+            Some(d) => d.clone(),
+            None => py.None().into_bound(py),
+        }),
     }
 }
 

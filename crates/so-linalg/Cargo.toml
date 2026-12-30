@@ -18,6 +18,8 @@ rayon = ["linearspan/rayon"]
 
 [dependencies]
 linearspan.workspace = true
+linearspan-fft.workspace = true
+linearspan-vml.workspace = true
 so-core.workspace = true
 
 [dev-dependencies]

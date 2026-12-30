@@ -13,7 +13,7 @@ use std::sync::Arc;
 use numpy::{PyArray1, PyArray2, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList};
+use pyo3::types::{PyDict, PyIterator, PyList};
 use so_core::{HacKernel, MissingPolicy, ModelColumn, Table, VcovKind, WeightKind};
 use so_formula::Formula;
 use so_linalg::{Mat, MatRef, col_to_vec};
@@ -40,8 +40,10 @@ use crate::numpy_bridge::{
     vec_f64_to_pyarray1, vec_usize_to_pyarray1, vec_vec_f64_to_pyarray2,
 };
 use crate::result_common::{
-    ParsedVcovOverride, PyRichFit, PySummaryTable, compute_confint_matrix, extract_opt_u64_no_bool,
-    extract_opt_usize_no_bool, predictor_only_encoding, weight_kind_label,
+    ParsedVcovOverride, PyReadonlyMapping, PyRichFit, PySummaryTable, compute_confint_matrix,
+    extract_opt_u64_no_bool, extract_opt_usize_no_bool, mapping_contains, mapping_get,
+    mapping_getitem, mapping_items, mapping_iter, mapping_keys, mapping_len, mapping_values,
+    predictor_only_encoding, weight_kind_label,
 };
 use crate::{
     conf_int_to_dict, conf_ints_to_pylist, hypothesis_test_to_dict, parse_deferred_clusters,
@@ -764,7 +766,7 @@ fn retain_matrix_sample(
 
 /// Frozen linear regression result handle returned by `fit_ols`, `fit_ols_formula`,
 /// `fit_wls`, and `fit_gls`.
-#[pyclass(frozen, name = "LinearResult", module = "statoxide.reg")]
+#[pyclass(frozen, mapping, name = "LinearResult", module = "statoxide.reg")]
 pub(crate) struct PyLinearResult {
     pub(crate) fit: Arc<LinearFit>,
     x_retained: Option<Mat<f64>>,
@@ -1356,16 +1358,49 @@ impl PyLinearResult {
     }
 
     fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let out = linear_fit_to_dict(py, &self.fit)?;
-        match &self.predictions {
-            Some(p) => out.set_item("predictions", linear_prediction_to_dict(py, p)?)?,
-            None => out.set_item("predictions", py.None())?,
-        }
-        match &self.wald_test {
-            Some(w) => out.set_item("wald_test", hypothesis_test_to_dict(py, w.clone())?)?,
-            None => out.set_item("wald_test", py.None())?,
-        }
-        Ok(out)
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default)
     }
 
     fn __str__(&self) -> String {
@@ -1383,8 +1418,23 @@ impl PyLinearResult {
     }
 }
 
+impl PyReadonlyMapping for PyLinearResult {
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = linear_fit_to_dict(py, &self.fit)?;
+        match &self.predictions {
+            Some(p) => out.set_item("predictions", linear_prediction_to_dict(py, p)?)?,
+            None => out.set_item("predictions", py.None())?,
+        }
+        match &self.wald_test {
+            Some(w) => out.set_item("wald_test", hypothesis_test_to_dict(py, w.clone())?)?,
+            None => out.set_item("wald_test", py.None())?,
+        }
+        Ok(out)
+    }
+}
+
 /// Frozen Generalized Linear Model result handle returned by `fit_glm` and `fit_glm_formula`.
-#[pyclass(frozen, name = "GlmResult", module = "statoxide.reg")]
+#[pyclass(frozen, mapping, name = "GlmResult", module = "statoxide.reg")]
 pub(crate) struct PyGlmResult {
     pub(crate) fit: Arc<GlmFit>,
     x_retained: Mat<f64>,
@@ -1933,14 +1983,49 @@ impl PyGlmResult {
     }
 
     fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        glm_fit_to_dict(
-            py,
-            &self.fit,
-            self.ame.as_ref(),
-            self.mem.as_ref(),
-            self.pred_mean.as_deref(),
-            self.pred_linear.as_deref(),
-        )
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default)
     }
 
     fn __str__(&self) -> String {
@@ -1955,6 +2040,19 @@ impl PyGlmResult {
             self.fit.n_obs,
             self.fit.coefficients.len(),
             self.fit.converged,
+        )
+    }
+}
+
+impl PyReadonlyMapping for PyGlmResult {
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        glm_fit_to_dict(
+            py,
+            &self.fit,
+            self.ame.as_ref(),
+            self.mem.as_ref(),
+            self.pred_mean.as_deref(),
+            self.pred_linear.as_deref(),
         )
     }
 }

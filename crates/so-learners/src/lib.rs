@@ -26,6 +26,8 @@ pub mod forest;
 pub mod gbdt;
 pub mod grf;
 pub mod linear_learners;
+pub mod shap;
+pub mod survival_gbdt;
 pub mod traits;
 pub mod tree;
 pub(crate) mod utils;
@@ -35,8 +37,8 @@ pub use forest::{
     RandomForestRegressorFactory, SparseForestWeights,
 };
 pub use gbdt::{
-    GbdtConfig, GbdtLoss, HistGbdtClassifier, HistGbdtClassifierFactory, HistGbdtRegressor,
-    HistGbdtRegressorFactory,
+    GbdtConfig, GbdtConfigBuilder, GbdtLoss, HistGbdtClassifier, HistGbdtClassifierFactory,
+    HistGbdtRegressor, HistGbdtRegressorFactory,
 };
 pub use grf::{
     GrfCausalForest, GrfConfig, GrfIvForest, GrfPrediction, GrfQuantileForest, GrfRegressionForest,
@@ -46,6 +48,14 @@ pub use linear_learners::{
     FittedSplineGamClassifier, FittedSplineGamRegressor, PenalizedLogitLearner, RidgeLearner,
     SplineBasisKind, SplineGamLearner,
 };
+pub use shap::{
+    InterventionalTreeShapExplainer, TreeShapAlgorithm, TreeShapExplainer, TreeShapInteractions,
+    TreeShapValues,
+};
+pub use survival_gbdt::{
+    HistGbdtSurvival, SurvivalAftDist, SurvivalGbdtConfig, SurvivalGbdtConfigBuilder,
+    SurvivalGbdtLoss, SurvivalTieMethod,
+};
 pub use traits::{ClassifierFactory, LearnerSpec, Predictor, ProbPredictor, RegressorFactory};
 pub use tree::{
     DecisionTreeClassifier, DecisionTreeClassifierFactory, DecisionTreeRegressor,
@@ -54,3 +64,5 @@ pub use tree::{
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_wave_a5;

@@ -4,18 +4,33 @@
 use std::f64::consts::PI;
 
 use so_core::{HacKernel, SoError, SoResult};
-use so_linalg::{accurate_mean, group_sum_slice_coded_into, l2_norm};
+use so_linalg::{
+    accurate_mean, group_sum_slice_coded_into, l2_norm, neumaier_sum, pow2_exponent,
+    scale_by_pow2_exp, two_prod,
+};
 use so_special::NeumaierSum;
 
-use crate::estimate::{Cr0RestrictionKind, EstimateInner};
-use crate::infer::{HacBandwidth, HacSpec, InferenceVcov};
+use crate::estimate::{Cr0RestrictionKind, EstimateInner, LeafRecord};
+use crate::infer::{HacBandwidth, HacSpec, InferenceVcov, TwoWayPsdPolicy};
+use crate::sample::SampleInner;
+use crate::support::Support;
 
-/// Reusable $O(G)$ / $O(T)$ scratch buffers for CR0, HAC, and Driscoll–Kraay reductions.
+/// Reusable $O(G)$ / $O(T)$ scratch buffers for CR0, TwoWayCluster, HAC, and Driscoll–Kraay reductions.
 #[derive(Debug, Default)]
 pub(crate) struct ClusterScratch {
     sums: Vec<f64>,
+    sums2: Vec<f64>,
+    sums12: Vec<f64>,
     comp: Vec<so_linalg::NeumaierSum>,
     norm_buf: Vec<f64>,
+    cgm_terms: Vec<f64>,
+}
+
+/// Resolved two-way CGM variance metadata produced during 1D reduction.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TwoWayReductionMeta {
+    pub(crate) raw_var: f64,
+    pub(crate) was_clipped: bool,
 }
 
 /// Resolved HAC / Driscoll–Kraay metadata produced during reduction for audit explanations.
@@ -210,7 +225,7 @@ fn auto_bandwidth_newey_west_1d(c_norm: &[f64], kernel: HacKernel) -> SoResult<f
 }
 
 #[inline]
-fn floor_cap_lag(bw: f64, max_possible: usize) -> usize {
+pub(crate) fn floor_cap_lag(bw: f64, max_possible: usize) -> usize {
     if bw >= max_possible as f64 {
         max_possible
     } else if bw <= 0.0 {
@@ -268,8 +283,8 @@ pub(crate) fn validate_hac_spec_for_periods(
     Ok(())
 }
 
-fn validate_hac_design(
-    inner: &EstimateInner,
+pub(crate) fn validate_hac_design_sample(
+    sample: &SampleInner,
     spec: HacSpec,
     driscoll_kraay: bool,
 ) -> SoResult<usize> {
@@ -278,7 +293,7 @@ fn validate_hac_design(
     } else {
         "HAC"
     };
-    let Some(ta) = inner.sample().time_axis_index() else {
+    let Some(ta) = sample.time_axis_index() else {
         return Err(SoError::InvalidInput(format!(
             "{mode_name} requires a root Sample with an attached TimeAxis"
         )));
@@ -306,6 +321,14 @@ fn validate_hac_design(
     Ok(t_periods)
 }
 
+fn validate_hac_design(
+    inner: &EstimateInner,
+    spec: HacSpec,
+    driscoll_kraay: bool,
+) -> SoResult<usize> {
+    validate_hac_design_sample(inner.sample(), spec, driscoll_kraay)
+}
+
 /// Compute the overflow- and underflow-checked Euclidean norm $\|x\|_2$ of `terms`.
 ///
 /// Distinguishes confirmed exact zeros (all entries equal to `0.0`) from numerical
@@ -326,31 +349,33 @@ pub(crate) fn scaled_se_checked(terms: &[f64]) -> SoResult<f64> {
     Ok(se)
 }
 
-/// Validate that `inner` has at least one statistical leaf and satisfies all design
-/// requirements for `vcov`. Returns the number of active clusters on the union support
-/// when root cluster labels exist.
-pub(crate) fn validate_design_inner(
-    inner: &EstimateInner,
+/// Validate that a set of participating leaves and their union support on `sample`
+/// satisfy all design requirements for `vcov`. Returns the number of active primary
+/// clusters on the union support when root cluster labels exist.
+pub(crate) fn validate_design_leaves(
+    sample: &SampleInner,
+    leaves: &[LeafRecord],
+    union_support: &Support,
     vcov: InferenceVcov,
 ) -> SoResult<Option<usize>> {
-    if inner.leaves().is_empty() {
+    if leaves.is_empty() {
         return Err(SoError::InvalidInput(
             "inference requires an estimate with at least one statistical leaf".to_owned(),
         ));
     }
 
-    let union_clusters = inner.active_clusters();
+    let union_clusters = sample.count_clusters_in_indices(union_support.iter_ones());
     match vcov {
         InferenceVcov::Hc0 => {}
         InferenceVcov::Cr0 => {
-            if inner.sample().clusters().is_none() {
+            if sample.clusters().is_none() {
                 return Err(SoError::InvalidInput(
                     "CR0 variance requires cluster labels on the root Sample".to_owned(),
                 ));
             }
 
             let mut first_uncertainty: Option<(&str, &str)> = None;
-            for leaf_record in inner.leaves() {
+            for leaf_record in leaves {
                 let leaf_label = leaf_record.label();
                 if let Some(restriction) = leaf_record.cr0_restriction() {
                     match restriction.kind {
@@ -400,15 +425,112 @@ pub(crate) fn validate_design_inner(
                 )));
             }
         }
+        InferenceVcov::TwoWayCluster => {
+            if sample.clusters().is_none() || sample.second_clusters().is_none() {
+                return Err(SoError::InvalidInput(
+                    "TwoWayCluster variance requires both primary and second cluster axes on the root Sample"
+                        .to_owned(),
+                ));
+            }
+
+            let mut first_uncertainty: Option<(&str, &str)> = None;
+            for leaf_record in leaves {
+                let leaf_label = leaf_record.label();
+                for restriction in [
+                    leaf_record.cr0_restriction(),
+                    leaf_record.second_cr0_restriction(),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    match restriction.kind {
+                        Cr0RestrictionKind::InsufficientIndependentClusters {
+                            effective_clusters,
+                        } => {
+                            return Err(SoError::InsufficientObservations {
+                                context: format!(
+                                    "TwoWayCluster rejected for participating leaf `{leaf_label}`: {}",
+                                    restriction.reason
+                                ),
+                                required: 2,
+                                actual: effective_clusters,
+                            });
+                        }
+                        Cr0RestrictionKind::NumericalUncertainty => {
+                            if first_uncertainty.is_none() {
+                                first_uncertainty = Some((leaf_label, restriction.reason.as_str()));
+                            }
+                        }
+                    }
+                }
+                let leaf_c1 = leaf_record.active_clusters().unwrap_or(0);
+                if leaf_c1 < 2 {
+                    return Err(SoError::InsufficientObservations {
+                        context: format!(
+                            "TwoWayCluster requires at least 2 active primary clusters for participating leaf `{leaf_label}`"
+                        ),
+                        required: 2,
+                        actual: leaf_c1,
+                    });
+                }
+                let leaf_c2 = leaf_record.active_second_clusters().unwrap_or(0);
+                if leaf_c2 < 2 {
+                    return Err(SoError::InsufficientObservations {
+                        context: format!(
+                            "TwoWayCluster requires at least 2 active second-axis clusters for participating leaf `{leaf_label}`"
+                        ),
+                        required: 2,
+                        actual: leaf_c2,
+                    });
+                }
+            }
+
+            let active1 = union_clusters.unwrap_or(0);
+            if active1 < 2 {
+                return Err(SoError::InsufficientObservations {
+                    context: "TwoWayCluster requires at least 2 active primary clusters on active support"
+                        .to_owned(),
+                    required: 2,
+                    actual: active1,
+                });
+            }
+            let active2 = sample
+                .count_second_clusters_in_indices(union_support.iter_ones())
+                .unwrap_or(0);
+            if active2 < 2 {
+                return Err(SoError::InsufficientObservations {
+                    context: "TwoWayCluster requires at least 2 active second-axis clusters on active support"
+                        .to_owned(),
+                    required: 2,
+                    actual: active2,
+                });
+            }
+
+            if let Some((leaf_label, reason)) = first_uncertainty {
+                return Err(SoError::NumericalInstability(format!(
+                    "TwoWayCluster rejected for participating leaf `{leaf_label}`: {reason}"
+                )));
+            }
+        }
         InferenceVcov::Hac(spec) => {
-            let _ = validate_hac_design(inner, spec, false)?;
+            let _ = validate_hac_design_sample(sample, spec, false)?;
         }
         InferenceVcov::DriscollKraay(spec) => {
-            let _ = validate_hac_design(inner, spec, true)?;
+            let _ = validate_hac_design_sample(sample, spec, true)?;
         }
     }
 
     Ok(union_clusters)
+}
+
+/// Validate that `inner` has at least one statistical leaf and satisfies all design
+/// requirements for `vcov`. Returns the number of active clusters on the union support
+/// when root cluster labels exist.
+pub(crate) fn validate_design_inner(
+    inner: &EstimateInner,
+    vcov: InferenceVcov,
+) -> SoResult<Option<usize>> {
+    validate_design_leaves(inner.sample(), inner.leaves(), inner.support(), vcov)
 }
 
 /// L1-resident tile width for streaming multi-lag HAC reductions.
@@ -1273,18 +1395,315 @@ fn reduce_hac_se_with_meta(
     }
 }
 
-/// Compute the raw HC0, one-way CR0, HAC, or Driscoll–Kraay standard error of `inner`
-/// along with optional resolved HAC metadata using reusable scratch.
+/// Exact cancellation-protected 1D Cameron–Gelbach–Miller (2011) two-way cluster reduction:
+/// $V_{12} = V_1 + V_2 - V_{1 \cap 2}$ evaluated via power-of-two equilibration and a single
+/// 2176-bit `neumaier_sum` superaccumulator over all `two_prod` limbs so nested clusters
+/// ($c_1 \subset c_2 \implies S^{(12)} \equiv S^{(1)}$) cancel to exact 0 ULP.
+fn reduce_two_way_cluster_1d(
+    contrib: &[f64],
+    sample: &SampleInner,
+    policy: TwoWayPsdPolicy,
+    scratch: &mut ClusterScratch,
+) -> SoResult<(f64, TwoWayReductionMeta)> {
+    let Some(c1) = sample.clusters() else {
+        return Err(SoError::InvalidInput(
+            "TwoWayCluster variance requires primary cluster labels on the root Sample".to_owned(),
+        ));
+    };
+    let Some(c2) = sample.second_clusters() else {
+        return Err(SoError::InvalidInput(
+            "TwoWayCluster variance requires second cluster labels on the root Sample".to_owned(),
+        ));
+    };
+    let Some(c12) = sample.cluster_intersections() else {
+        return Err(SoError::InvalidInput(
+            "TwoWayCluster variance requires cluster intersection codes on the root Sample"
+                .to_owned(),
+        ));
+    };
+
+    let g1 = c1.n_clusters;
+    let g2 = c2.n_clusters;
+    let g12 = c12.n_clusters;
+
+    // Exact 0-ULP nested-cluster short-circuit:
+    // Because c12 = (c1, c2), g12 == g1 iff c1 refines c2 (so S_1^2 - S_12^2 === 0 identically),
+    // and g12 == g2 iff c2 refines c1 (so S_2^2 - S_12^2 === 0 identically).
+    if g12 == g1 || g12 == g2 {
+        let surviving = if g12 == g1 { c2 } else { c1 };
+        let g = surviving.n_clusters;
+        if scratch.sums.len() != g {
+            scratch.sums.resize(g, 0.0);
+        }
+        if scratch.comp.len() < g {
+            scratch.comp.resize(g, so_linalg::NeumaierSum::new());
+        }
+        group_sum_slice_coded_into(
+            contrib,
+            &surviving.codes,
+            &mut scratch.sums,
+            &mut scratch.comp[..g],
+        )?;
+        let se = l2_norm(&scratch.sums);
+        if !se.is_finite() {
+            return Err(SoError::NumericalInstability(
+                "TwoWayCluster nested-cluster standard error overflowed".to_owned(),
+            ));
+        }
+        return Ok((
+            se,
+            TwoWayReductionMeta {
+                raw_var: se * se,
+                was_clipped: false,
+            },
+        ));
+    }
+
+    let max_g = g1.max(g2).max(g12);
+
+    if scratch.sums.len() != g1 {
+        scratch.sums.resize(g1, 0.0);
+    }
+    if scratch.sums2.len() != g2 {
+        scratch.sums2.resize(g2, 0.0);
+    }
+    if scratch.sums12.len() != g12 {
+        scratch.sums12.resize(g12, 0.0);
+    }
+
+    // Fast fused single-pass scatter over all 3 axes with strict conditioning and CGM
+    // cancellation guards; falls back to exact Neumaier + two_prod replay whenever needed.
+    if contrib.len() == c1.codes.len()
+        && contrib.len() == c2.codes.len()
+        && contrib.len() == c12.codes.len()
+    {
+        scratch.sums.fill(0.0);
+        scratch.sums2.fill(0.0);
+        scratch.sums12.fill(0.0);
+
+        let mut col_abs_sum = 0.0_f64;
+        let mut col_max_abs = 0.0_f64;
+        let s1 = &mut scratch.sums[..g1];
+        let s2 = &mut scratch.sums2[..g2];
+        let s12 = &mut scratch.sums12[..g12];
+
+        for (((&v, &i1), &i2), &i12) in contrib
+            .iter()
+            .zip(c1.codes.iter())
+            .zip(c2.codes.iter())
+            .zip(c12.codes.iter())
+        {
+            let av = v.abs();
+            col_abs_sum += av;
+            if av > col_max_abs {
+                col_max_abs = av;
+            }
+            if i1 < g1 && i2 < g2 && i12 < g12 {
+                s1[i1] += v;
+                s2[i2] += v;
+                s12[i12] += v;
+            }
+        }
+
+        if col_max_abs == 0.0 {
+            return Ok((
+                0.0,
+                TwoWayReductionMeta {
+                    raw_var: 0.0,
+                    was_clipped: false,
+                },
+            ));
+        }
+        if col_max_abs > 1e-120 && col_max_abs < 1e120 && col_abs_sum.is_finite() {
+            let mut s_max = 0.0_f64;
+            let mut all_finite = true;
+            for &v in s1.iter().chain(s2.iter()).chain(s12.iter()) {
+                if !v.is_finite() {
+                    all_finite = false;
+                    break;
+                }
+                let av = v.abs();
+                if av > s_max {
+                    s_max = av;
+                }
+            }
+            if all_finite
+                && s_max > 1e-120
+                && s_max < 1e120
+                && col_max_abs <= 1e4 * s_max
+                && col_abs_sum * 16.0 * f64::EPSILON <= 1e-11 * s_max
+            {
+                let v1 = dot4_self(s1);
+                let v2 = dot4_self(s2);
+                let v12 = dot4_self(s12);
+                let raw_var = (v1 + v2) - v12;
+                let err_est =
+                    ((g1 as f64).sqrt() * v1 + (g2 as f64).sqrt() * v2 + (g12 as f64).sqrt() * v12)
+                        * 8.0
+                        * f64::EPSILON;
+                if raw_var.is_finite() && raw_var > 0.0 && err_est <= 1e-12 * raw_var {
+                    let se = raw_var.sqrt();
+                    if se.is_finite() && se > 0.0 {
+                        return Ok((
+                            se,
+                            TwoWayReductionMeta {
+                                raw_var,
+                                was_clipped: false,
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    if scratch.comp.len() < max_g {
+        scratch.comp.resize(max_g, so_linalg::NeumaierSum::new());
+    }
+
+    group_sum_slice_coded_into(
+        contrib,
+        &c1.codes,
+        &mut scratch.sums,
+        &mut scratch.comp[..g1],
+    )?;
+    group_sum_slice_coded_into(
+        contrib,
+        &c2.codes,
+        &mut scratch.sums2,
+        &mut scratch.comp[..g2],
+    )?;
+    group_sum_slice_coded_into(
+        contrib,
+        &c12.codes,
+        &mut scratch.sums12,
+        &mut scratch.comp[..g12],
+    )?;
+
+    let mut max_abs = 0.0_f64;
+    for &v in scratch
+        .sums
+        .iter()
+        .chain(scratch.sums2.iter())
+        .chain(scratch.sums12.iter())
+    {
+        if !v.is_finite() {
+            return Err(SoError::NumericalInstability(
+                "TwoWayCluster cluster sum overflowed to non-finite value".to_owned(),
+            ));
+        }
+        let av = v.abs();
+        if av > max_abs {
+            max_abs = av;
+        }
+    }
+    if max_abs == 0.0 {
+        return Ok((
+            0.0,
+            TwoWayReductionMeta {
+                raw_var: 0.0,
+                was_clipped: false,
+            },
+        ));
+    }
+
+    let e0 = pow2_exponent(exact_pow2_scale(max_abs));
+    let n_terms = 2usize.checked_mul(g1 + g2 + g12).ok_or_else(|| {
+        SoError::NumericalInstability("TwoWayCluster term count overflow".to_owned())
+    })?;
+    scratch.cgm_terms.clear();
+    if scratch.cgm_terms.capacity() < n_terms {
+        scratch.cgm_terms.reserve(n_terms - scratch.cgm_terms.len());
+    }
+
+    for &v in &scratch.sums {
+        if v != 0.0 {
+            let u = scale_by_pow2_exp(v, -e0);
+            let (hi, lo) = two_prod(u, u);
+            scratch.cgm_terms.push(hi);
+            scratch.cgm_terms.push(lo);
+        }
+    }
+    for &v in &scratch.sums2 {
+        if v != 0.0 {
+            let u = scale_by_pow2_exp(v, -e0);
+            let (hi, lo) = two_prod(u, u);
+            scratch.cgm_terms.push(hi);
+            scratch.cgm_terms.push(lo);
+        }
+    }
+    for &v in &scratch.sums12 {
+        if v != 0.0 {
+            let u = scale_by_pow2_exp(v, -e0);
+            let (hi, lo) = two_prod(u, u);
+            scratch.cgm_terms.push(-hi);
+            scratch.cgm_terms.push(-lo);
+        }
+    }
+
+    let v_tilde = neumaier_sum(&scratch.cgm_terms)?;
+    if !v_tilde.is_finite() {
+        return Err(SoError::NumericalInstability(
+            "TwoWayCluster CGM variance sum overflowed to non-finite value".to_owned(),
+        ));
+    }
+    if v_tilde == 0.0 {
+        return Ok((
+            0.0,
+            TwoWayReductionMeta {
+                raw_var: 0.0,
+                was_clipped: false,
+            },
+        ));
+    }
+
+    let raw_var = scale_by_pow2_exp(v_tilde, e0.saturating_mul(2));
+    if v_tilde < 0.0 {
+        return match policy {
+            TwoWayPsdPolicy::ClipZero => Ok((
+                0.0,
+                TwoWayReductionMeta {
+                    raw_var,
+                    was_clipped: true,
+                },
+            )),
+            TwoWayPsdPolicy::RawUnclipped | TwoWayPsdPolicy::StrictReject => {
+                Err(SoError::NumericalInstability(format!(
+                    "TwoWayCluster raw CGM variance was negative ({raw_var:.6e}) under {policy:?}"
+                )))
+            }
+        };
+    }
+
+    let se = scale_by_pow2_exp(v_tilde.sqrt(), e0);
+    if !se.is_finite() || se == 0.0 {
+        return Err(SoError::NumericalInstability(
+            "TwoWayCluster standard error overflowed or underflowed to non-finite/zero value"
+                .to_owned(),
+        ));
+    }
+    Ok((
+        se,
+        TwoWayReductionMeta {
+            raw_var,
+            was_clipped: false,
+        },
+    ))
+}
+
+/// Compute the raw HC0, one-way CR0, two-way CGM cluster, HAC, or Driscoll–Kraay standard error
+/// of `inner` along with optional resolved HAC and two-way cluster metadata using reusable scratch.
 ///
 /// Assumes [`validate_design_inner`] has already been checked for `inner` (or its parent
 /// expression containing all leaves of `inner`).
-pub(crate) fn reduce_se_with_meta(
+pub(crate) fn reduce_se_with_meta_and_policy(
     inner: &EstimateInner,
     vcov: InferenceVcov,
+    psd_policy: TwoWayPsdPolicy,
     scratch: &mut ClusterScratch,
-) -> SoResult<(f64, Option<HacReductionMeta>)> {
+) -> SoResult<(f64, Option<HacReductionMeta>, Option<TwoWayReductionMeta>)> {
     match vcov {
-        InferenceVcov::Hc0 => Ok((scaled_se_checked(inner.contributions())?, None)),
+        InferenceVcov::Hc0 => Ok((scaled_se_checked(inner.contributions())?, None, None)),
         InferenceVcov::Cr0 => {
             let Some(clusters) = inner.sample().clusters() else {
                 return Err(SoError::InvalidInput(
@@ -1295,33 +1714,54 @@ pub(crate) fn reduce_se_with_meta(
             if scratch.sums.len() != g {
                 scratch.sums.resize(g, 0.0);
             }
-            scratch.comp.resize(g, so_linalg::NeumaierSum::new());
+            if scratch.comp.len() < g {
+                scratch.comp.resize(g, so_linalg::NeumaierSum::new());
+            }
             group_sum_slice_coded_into(
                 inner.contributions(),
                 &clusters.codes,
                 &mut scratch.sums,
-                &mut scratch.comp,
+                &mut scratch.comp[..g],
             )?;
-            Ok((scaled_se_checked(&scratch.sums)?, None))
+            Ok((scaled_se_checked(&scratch.sums)?, None, None))
+        }
+        InferenceVcov::TwoWayCluster => {
+            let (se, meta) = reduce_two_way_cluster_1d(
+                inner.contributions(),
+                inner.sample(),
+                psd_policy,
+                scratch,
+            )?;
+            Ok((se, None, Some(meta)))
         }
         InferenceVcov::Hac(spec) => {
             let (se, meta) = reduce_hac_se_with_meta(inner, spec, false, scratch)?;
-            Ok((se, Some(meta)))
+            Ok((se, Some(meta), None))
         }
         InferenceVcov::DriscollKraay(spec) => {
             let (se, meta) = reduce_hac_se_with_meta(inner, spec, true, scratch)?;
-            Ok((se, Some(meta)))
+            Ok((se, Some(meta), None))
         }
     }
 }
 
-/// Compute the raw HC0, CR0, HAC, or Driscoll–Kraay standard error of `inner`.
+/// Compute the raw HC0, CR0, TwoWayCluster, HAC, or Driscoll–Kraay standard error of `inner`.
+pub(crate) fn reduce_se_inner_with_policy(
+    inner: &EstimateInner,
+    vcov: InferenceVcov,
+    psd_policy: TwoWayPsdPolicy,
+    scratch: &mut ClusterScratch,
+) -> SoResult<f64> {
+    reduce_se_with_meta_and_policy(inner, vcov, psd_policy, scratch).map(|(se, _, _)| se)
+}
+
+#[cfg(test)]
 pub(crate) fn reduce_se_inner(
     inner: &EstimateInner,
     vcov: InferenceVcov,
     scratch: &mut ClusterScratch,
 ) -> SoResult<f64> {
-    reduce_se_with_meta(inner, vcov, scratch).map(|(se, _)| se)
+    reduce_se_inner_with_policy(inner, vcov, TwoWayPsdPolicy::ClipZero, scratch)
 }
 
 #[cfg(test)]

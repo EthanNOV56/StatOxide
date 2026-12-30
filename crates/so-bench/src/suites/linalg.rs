@@ -3,6 +3,8 @@
 use std::hint::black_box;
 
 use so_core::SoRng;
+use so_linalg::fft::autocovariance_rfft;
+use so_linalg::vml::{vml_exp_into, vml_ln_into};
 use so_linalg::{
     CholeskySolver, ColPivQrSolver, HdfeSlopeSpec, HdfeSpec, LuSolver, Mat, MatRef, SparseCholesky,
     SparseCsc, SparseSelInv, SvdSolver, SymEigSolver, SymbolicSparseCholesky, Workspace,
@@ -766,9 +768,127 @@ fn bench_sparse_cholesky_selinv_trace(cfg: &RunConfig) -> Result<Option<BenchCas
     )
 }
 
+fn bench_vml_exp_into(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let n = if cfg.quick { 65_536 } else { 262_144 };
+    let mut rng = SoRng::seed(1414);
+    let src: Vec<f64> = (0..n).map(|_| rng.standard_normal() * 4.0).collect();
+    let check_idx: Vec<usize> = (0..64).map(|k| (k * n) / 64).collect();
+    let expected: Vec<f64> = check_idx.iter().map(|&i| src[i].exp()).collect();
+    let mut dst = vec![0.0_f64; n];
+    let (warmup, iters) = if cfg.quick { (2, 7) } else { (3, 15) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "vml_exp_into",
+        warmup,
+        iters,
+        || {
+            vml_exp_into(black_box(&src), black_box(&mut dst)).map_err(|e| e.to_string())?;
+            let max_rel_err = check_idx
+                .iter()
+                .zip(expected.iter())
+                .map(|(&i, &ref_y)| (dst[i] - ref_y).abs() / ref_y.abs().max(1.0))
+                .fold(0.0_f64, f64::max);
+            if !max_rel_err.is_finite() || max_rel_err > 1e-13 {
+                return Err(format!(
+                    "vml_exp_into accuracy failed: max_rel_err={max_rel_err:.3e}"
+                ));
+            }
+            Ok(Some(max_rel_err))
+        },
+    )
+}
+
+fn bench_vml_ln_into(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let n = if cfg.quick { 65_536 } else { 262_144 };
+    let mut rng = SoRng::seed(1515);
+    let src: Vec<f64> = (0..n)
+        .map(|_| (2.0 * rng.standard_normal()).exp())
+        .collect();
+    let check_idx: Vec<usize> = (0..64).map(|k| (k * n) / 64).collect();
+    let expected: Vec<f64> = check_idx.iter().map(|&i| src[i].ln()).collect();
+    let mut dst = vec![0.0_f64; n];
+    let (warmup, iters) = if cfg.quick { (2, 7) } else { (3, 15) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "vml_ln_into",
+        warmup,
+        iters,
+        || {
+            vml_ln_into(black_box(&src), black_box(&mut dst)).map_err(|e| e.to_string())?;
+            let max_rel_err = check_idx
+                .iter()
+                .zip(expected.iter())
+                .map(|(&i, &ref_y)| (dst[i] - ref_y).abs() / ref_y.abs().max(1.0))
+                .fold(0.0_f64, f64::max);
+            if !max_rel_err.is_finite() || max_rel_err > 1e-13 {
+                return Err(format!(
+                    "vml_ln_into accuracy failed: max_rel_err={max_rel_err:.3e}"
+                ));
+            }
+            Ok(Some(max_rel_err))
+        },
+    )
+}
+
+fn bench_autocovariance_rfft(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let n = if cfg.quick { 4_096 } else { 32_768 };
+    let mut rng = SoRng::seed(1616);
+    let x: Vec<f64> = (0..n)
+        .map(|i| ((i as f64) * 0.07).sin() + 0.5 * rng.standard_normal())
+        .collect();
+    let mean = x.iter().sum::<f64>() / (n as f64);
+    let check_lags = [0usize, 1, 7, 31];
+    let expected: Vec<f64> = check_lags
+        .iter()
+        .map(|&lag| {
+            let mut acc = 0.0_f64;
+            for t in 0..(n - lag) {
+                acc += (x[t] - mean) * (x[t + lag] - mean);
+            }
+            acc / (n as f64)
+        })
+        .collect();
+    let (warmup, iters) = if cfg.quick { (2, 7) } else { (3, 15) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "autocovariance_rfft",
+        warmup,
+        iters,
+        || {
+            let ac = autocovariance_rfft(black_box(&x)).map_err(|e| e.to_string())?;
+            if ac.len() != n {
+                return Err(format!(
+                    "autocovariance_rfft length mismatch: got {}, expected {n}",
+                    ac.len()
+                ));
+            }
+            let max_err = check_lags
+                .iter()
+                .zip(expected.iter())
+                .map(|(&lag, &ref_v)| (ac[lag] - ref_v).abs())
+                .fold(0.0_f64, f64::max);
+            if !max_err.is_finite() || max_err > 1e-11 {
+                return Err(format!(
+                    "autocovariance_rfft accuracy failed: max_abs_err={max_err:.3e}"
+                ));
+            }
+            Ok(Some(max_err))
+        },
+    )
+}
+
 pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
     type CaseFn = fn(&RunConfig) -> Result<Option<BenchCaseResult>, String>;
-    let cases: [(&str, CaseFn); 16] = [
+    let cases: [(&str, CaseFn); 19] = [
         ("gram_xtx_dense", bench_gram_xtx_dense),
         ("gram_xtx_col_major", bench_gram_xtx_col_major),
         ("gram_xtx_row_major", bench_gram_xtx_row_major),
@@ -791,6 +911,9 @@ pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
             "shrink_off_diagonal_in_place",
             bench_shrink_off_diagonal_in_place,
         ),
+        ("vml_exp_into", bench_vml_exp_into),
+        ("vml_ln_into", bench_vml_ln_into),
+        ("autocovariance_rfft", bench_autocovariance_rfft),
     ];
 
     let mut out = Vec::with_capacity(cases.len());

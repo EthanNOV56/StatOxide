@@ -1759,6 +1759,11 @@ impl PosteriorEstimate {
         self.had_ratio
     }
 
+    #[inline]
+    pub(crate) fn draws_flat(&self) -> &[f64] {
+        &self.draws
+    }
+
     /// Pooled posterior mean across all $C \cdot D$ draws.
     #[must_use]
     pub fn mean(&self) -> f64 {
@@ -2408,7 +2413,7 @@ mod tests {
         assert!((p_sub_div.mean() - 2.695).abs() < 1e-6);
     }
 
-    /// Direct reference implementation matching the original `autocovariance_fft` + `sort_by`
+    /// Direct reference implementation matching `so_linalg::fft::autocovariance_rfft` + `sort_by`
     /// Bulk-ESS algorithm verbatim for parity testing.
     fn reference_ess_bulk(draws: &[f64], n_chains: usize, n_draws: usize) -> f64 {
         let half = n_draws / 2;
@@ -2472,7 +2477,7 @@ mod tests {
                 *dst = (pre_scale * x - scaled_global_mean) / pow2;
             }
             means.push(accurate_mean(&ch_norm).unwrap_or(0.0));
-            let ac = so_special::autocovariance_fft(&ch_norm);
+            let ac = so_linalg::fft::autocovariance_rfft(&ch_norm).unwrap_or_default();
             w_acc.add(ac[0] * scale);
             acovs.push(ac);
         }

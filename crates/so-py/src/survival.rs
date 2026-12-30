@@ -13,7 +13,7 @@ use std::sync::Arc;
 use numpy::{PyArray1, PyArray2};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList};
+use pyo3::types::{PyDict, PyIterator, PyList};
 use so_core::{ColumnView, MissingPolicy, ModelColumn, SoError, Table};
 use so_linalg::{Mat, mat_vec_mul, validate_finite_mat};
 use so_survival::{
@@ -31,9 +31,10 @@ use crate::numpy_bridge::{
     is_tabular_object, mat_to_pyarray2, vec_f64_to_pyarray1, vec_usize_to_pyarray1,
 };
 use crate::result_common::{
-    ParsedVcovOverride, PyRichFit, PySummaryTable, compute_confint_matrix, extract_f64_no_bool_py,
-    extract_opt_usize_no_bool, extract_usize_no_bool_py, parse_opt_missing_policy,
-    predictor_only_encoding, weight_kind_label,
+    ParsedVcovOverride, PyReadonlyMapping, PyRichFit, PySummaryTable, compute_confint_matrix,
+    extract_f64_no_bool_py, extract_opt_usize_no_bool, extract_usize_no_bool_py, mapping_contains,
+    mapping_get, mapping_getitem, mapping_items, mapping_iter, mapping_keys, mapping_len,
+    mapping_values, parse_opt_missing_policy, predictor_only_encoding, weight_kind_label,
 };
 use crate::{
     conf_int_to_dict, conf_ints_to_pylist, hypothesis_test_to_dict, parse_typed_weights,
@@ -514,7 +515,7 @@ fn cox_ph_fit_to_dict<'py>(
 }
 
 /// Frozen Cox Proportional Hazards result handle returned by `fit_cox_ph` and `fit_cox_ph_formula`.
-#[pyclass(frozen, name = "CoxPhResult", module = "statoxide.survival")]
+#[pyclass(frozen, mapping, name = "CoxPhResult", module = "statoxide.survival")]
 pub(crate) struct PyCoxPhResult {
     pub(crate) fit: Arc<CoxPhFit>,
     pred_ph: Option<Vec<f64>>,
@@ -938,13 +939,49 @@ impl PyCoxPhResult {
     }
 
     fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        cox_ph_fit_to_dict(
-            py,
-            &self.fit,
-            self.pred_ph.as_deref(),
-            self.pred_lp.as_deref(),
-            self.pred_surv.as_ref(),
-        )
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default)
     }
 
     fn __str__(&self) -> String {
@@ -959,6 +996,18 @@ impl PyCoxPhResult {
             self.fit.coefficients.len(),
             self.fit.concordance,
             tie_method_label(self.fit.tie_method),
+        )
+    }
+}
+
+impl PyReadonlyMapping for PyCoxPhResult {
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        cox_ph_fit_to_dict(
+            py,
+            &self.fit,
+            self.pred_ph.as_deref(),
+            self.pred_lp.as_deref(),
+            self.pred_surv.as_ref(),
         )
     }
 }
@@ -1129,7 +1178,7 @@ fn aft_fit_to_dict<'py>(
 
 /// Frozen parametric Accelerated Failure Time (AFT) result handle returned by `fit_aft` and
 /// `fit_aft_formula`.
-#[pyclass(frozen, name = "AftResult", module = "statoxide.survival")]
+#[pyclass(frozen, mapping, name = "AftResult", module = "statoxide.survival")]
 pub(crate) struct PyAftResult {
     pub(crate) fit: Arc<AftFit>,
     pred_median: Option<Vec<f64>>,
@@ -1538,13 +1587,49 @@ impl PyAftResult {
     }
 
     fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        aft_fit_to_dict(
-            py,
-            &self.fit,
-            self.pred_median.as_deref(),
-            self.pred_exp.as_deref(),
-            self.pred_surv.as_ref(),
-        )
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default)
     }
 
     fn __str__(&self) -> String {
@@ -1559,6 +1644,18 @@ impl PyAftResult {
             self.fit.n_events,
             self.fit.params.len(),
             self.fit.log_likelihood,
+        )
+    }
+}
+
+impl PyReadonlyMapping for PyAftResult {
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        aft_fit_to_dict(
+            py,
+            &self.fit,
+            self.pred_median.as_deref(),
+            self.pred_exp.as_deref(),
+            self.pred_surv.as_ref(),
         )
     }
 }

@@ -15,7 +15,7 @@ use std::sync::Arc;
 use numpy::{PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList};
+use pyo3::types::{PyDict, PyIterator, PyList};
 use so_core::{
     ColumnView, HypothesisTest, MissingPolicy, ModelColumn, OwnedColumn, Table, TableFormat,
     TableView, Weights,
@@ -47,12 +47,13 @@ use crate::numpy_bridge::{
 };
 use crate::reg::{parse_glm_family, parse_scale_method, resolve_glm_link};
 use crate::result_common::{
-    ParsedVcovOverride, PyRichFit, PySummaryTable, compute_confint_matrix,
+    ParsedVcovOverride, PyReadonlyMapping, PyRichFit, PySummaryTable, compute_confint_matrix,
     extract_array1_f64_no_bool, extract_design_2d_no_bool, extract_f64_no_bool_py,
     extract_opt_f64_no_bool_py, extract_opt_strict_bool_py, extract_opt_usize_no_bool,
     extract_opt_usize_no_bool_py, extract_strict_bool_py, extract_u64_no_bool_py,
-    extract_usize_no_bool_py, extract_usize_vec_no_bool, is_py_or_np_bool, predictor_only_encoding,
-    weight_kind_label,
+    extract_usize_no_bool_py, extract_usize_vec_no_bool, is_py_or_np_bool, mapping_contains,
+    mapping_get, mapping_getitem, mapping_items, mapping_iter, mapping_keys, mapping_len,
+    mapping_values, predictor_only_encoding, weight_kind_label,
 };
 use crate::{
     conf_int_to_dict, conf_ints_to_pylist, hypothesis_test_to_dict, parse_deferred_clusters,
@@ -1046,7 +1047,7 @@ fn extract_panel_pred_input<'py>(
 
 /// Frozen multi-way HDFE Panel OLS / WLS result handle returned by `fit_fe_ols`,
 /// `fit_fe_ols_formula`, `fit_fe_ols_multi`, and `PreparedFeOls.fit_outcome(s)`.
-#[pyclass(frozen, name = "FeOlsResult", module = "statoxide.panel")]
+#[pyclass(frozen, mapping, name = "FeOlsResult", module = "statoxide.panel")]
 pub(crate) struct PyFeOlsResult {
     pub(crate) fit: Arc<FeOlsFit>,
     wald_test: Option<HypothesisTest>,
@@ -1445,7 +1446,49 @@ impl PyFeOlsResult {
     }
 
     fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        fe_ols_fit_to_dict(py, &self.fit, self.wald_test.as_ref())
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default)
     }
 
     fn __str__(&self) -> String {
@@ -1676,8 +1719,14 @@ fn iv_fit_to_dict<'py>(
     Ok(out)
 }
 
+impl PyReadonlyMapping for PyFeOlsResult {
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        fe_ols_fit_to_dict(py, &self.fit, self.wald_test.as_ref())
+    }
+}
+
 /// Frozen Instrumental Variables result handle returned by `fit_iv` and `fit_iv_formula`.
-#[pyclass(frozen, name = "IvResult", module = "statoxide.panel")]
+#[pyclass(frozen, mapping, name = "IvResult", module = "statoxide.panel")]
 pub(crate) struct PyIvResult {
     pub(crate) fit: Arc<IvFit>,
     wald_test: Option<HypothesisTest>,
@@ -2032,7 +2081,49 @@ impl PyIvResult {
     }
 
     fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        iv_fit_to_dict(py, &self.fit, self.wald_test.as_ref())
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default)
     }
 
     fn __str__(&self) -> String {
@@ -2048,6 +2139,12 @@ impl PyIvResult {
             self.fit.n_endog,
             self.fit.n_excl_instruments,
         )
+    }
+}
+
+impl PyReadonlyMapping for PyIvResult {
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        iv_fit_to_dict(py, &self.fit, self.wald_test.as_ref())
     }
 }
 

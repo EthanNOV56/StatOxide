@@ -38,6 +38,7 @@
 mod estimate;
 mod evidence;
 mod infer;
+mod joint;
 pub mod post;
 mod posterior;
 mod reduce;
@@ -66,12 +67,18 @@ pub fn weighted_mean_estimate(
     Estimate::weighted_mean(rows, y, weights, missing)
 }
 pub use evidence::{
-    CheckOutcome, EVIDENCE_SCHEMA_VERSION, EvidenceParadigm, EvidenceReport, MethodEvidence,
-    UnverifiedAssumption, VerifiedCheck,
+    COMPARISON_SCHEMA_VERSION, CheckOutcome, DesignDiscrepancyEntry, EVIDENCE_SCHEMA_VERSION,
+    EvidenceParadigm, EvidenceReport, InferenceComparison, MethodEvidence, UnverifiedAssumption,
+    VerifiedCheck, compare_inference,
 };
 pub use infer::{
     DenominatorCheck, Explanation, HacBandwidth, HacSpec, Inference, InferenceRequest,
-    InferenceStatus, InferenceVcov, MeanHacResult, finish_inference_from_se, hac_mean_test,
+    InferenceStatus, InferenceVcov, MeanHacResult, TwoWayPsdPolicy, finish_inference_from_se,
+    hac_mean_test,
+};
+pub use joint::{
+    EstimateVec, JointVcovReport, JointWaldResult, SimultaneousCiBuilder, SimultaneousCiConfig,
+    SimultaneousCiResult,
 };
 pub use post::{
     AvgPredictionEval, ComposablePostStage, ContrastKind, DataGridOptions, DataGridResult,
@@ -97,4 +104,6 @@ pub use resample::{
     collect_bootstrap_outcomes, draw_time_block_replicate_indices, fill_time_block_indices,
 };
 pub use sample::{Rows, RowsClusterCodes, Sample};
-pub use stage::{GeneratedColumn, StageIdentity, UpstreamPullback};
+pub use stage::{
+    GeneratedColumn, MStage, MStageBuilder, MStageConfig, StageIdentity, UpstreamPullback,
+};

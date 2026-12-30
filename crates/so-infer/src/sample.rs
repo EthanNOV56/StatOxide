@@ -294,6 +294,8 @@ impl UnitIdStorage {
 pub(crate) struct SampleInner {
     unit_ids: UnitIdStorage,
     clusters: Option<ClusterIndex>,
+    clusters2: Option<ClusterIndex>,
+    clusters_inter: Option<ClusterIndex>,
     time_axis: Option<TimeAxisIndex>,
 }
 
@@ -319,6 +321,26 @@ impl SampleInner {
     }
 
     #[inline]
+    pub(crate) fn second_clusters(&self) -> Option<&ClusterIndex> {
+        self.clusters2.as_ref()
+    }
+
+    #[inline]
+    pub(crate) fn n_second_clusters(&self) -> Option<usize> {
+        self.clusters2.as_ref().map(|c| c.n_clusters)
+    }
+
+    #[inline]
+    pub(crate) fn cluster_intersections(&self) -> Option<&ClusterIndex> {
+        self.clusters_inter.as_ref()
+    }
+
+    #[inline]
+    pub(crate) fn n_cluster_intersections(&self) -> Option<usize> {
+        self.clusters_inter.as_ref().map(|c| c.n_clusters)
+    }
+
+    #[inline]
     pub(crate) fn time_axis(&self) -> Option<&[i64]> {
         self.time_axis.as_ref().map(TimeAxisIndex::as_slice)
     }
@@ -328,12 +350,10 @@ impl SampleInner {
         self.time_axis.as_ref()
     }
 
-    /// Count the number of distinct root clusters represented among `root_indices`.
-    pub(crate) fn count_clusters_in_indices(
-        &self,
+    pub(crate) fn count_clusters_in_index(
+        clusters: &ClusterIndex,
         root_indices: impl IntoIterator<Item = usize>,
-    ) -> Option<usize> {
-        let clusters = self.clusters.as_ref()?;
+    ) -> usize {
         let g = clusters.n_clusters;
         if g <= 64 {
             let mut mask = 0_u64;
@@ -342,7 +362,7 @@ impl SampleInner {
                     mask |= 1_u64 << code;
                 }
             }
-            return Some(mask.count_ones() as usize);
+            return mask.count_ones() as usize;
         }
         let mut seen = vec![0_u64; g.div_ceil(64)];
         let mut count = 0usize;
@@ -358,7 +378,34 @@ impl SampleInner {
                 }
             }
         }
-        Some(count)
+        count
+    }
+
+    /// Count the number of distinct primary root clusters represented among `root_indices`.
+    pub(crate) fn count_clusters_in_indices(
+        &self,
+        root_indices: impl IntoIterator<Item = usize>,
+    ) -> Option<usize> {
+        let clusters = self.clusters.as_ref()?;
+        Some(Self::count_clusters_in_index(clusters, root_indices))
+    }
+
+    /// Count the number of distinct secondary root clusters represented among `root_indices`.
+    pub(crate) fn count_second_clusters_in_indices(
+        &self,
+        root_indices: impl IntoIterator<Item = usize>,
+    ) -> Option<usize> {
+        let clusters = self.clusters2.as_ref()?;
+        Some(Self::count_clusters_in_index(clusters, root_indices))
+    }
+
+    /// Count the number of distinct `(c1, c2)` intersection cells represented among `root_indices`.
+    pub(crate) fn count_cluster_intersections_in_indices(
+        &self,
+        root_indices: impl IntoIterator<Item = usize>,
+    ) -> Option<usize> {
+        let clusters = self.clusters_inter.as_ref()?;
+        Some(Self::count_clusters_in_index(clusters, root_indices))
     }
 }
 
@@ -377,6 +424,8 @@ impl fmt::Debug for Sample {
         f.debug_struct("Sample")
             .field("n_units", &self.n_units())
             .field("n_clusters", &self.n_clusters())
+            .field("n_second_clusters", &self.n_second_clusters())
+            .field("n_cluster_intersections", &self.n_cluster_intersections())
             .field("has_time_axis", &self.has_time_axis())
             .finish()
     }
@@ -434,9 +483,116 @@ impl Sample {
             inner: Arc::new(SampleInner {
                 unit_ids: unit_id_storage,
                 clusters,
+                clusters2: None,
+                clusters_inter: None,
                 time_axis: None,
             }),
         })
+    }
+
+    /// Attach a second root-aligned cluster axis (for Cameron–Gelbach–Miller two-way
+    /// clustering) and precompute exact relabeling-invariant `(c1, c2)` intersection codes.
+    ///
+    /// This is a **root-construction builder** returning a fresh [`Sample`] root identity
+    /// (distinct from any previously cloned [`Sample`] or derived [`Rows`] handles). Chain
+    /// `Sample::new(ids, Some(c1))?.with_second_cluster(c2)?` before deriving [`Rows`] or
+    /// [`crate::Estimate`] handles.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::InvalidInput`] if no primary `cluster_ids` were provided on
+    /// [`Sample::new`], or [`SoError::DimensionMismatch`] if `cluster2_ids.len() != self.n_units()`.
+    pub fn with_second_cluster(self, cluster2_ids: &[i64]) -> SoResult<Self> {
+        let Some(ref primary) = self.inner.clusters else {
+            return Err(SoError::InvalidInput(
+                "Sample::with_second_cluster requires primary cluster_ids on Sample::new"
+                    .to_owned(),
+            ));
+        };
+        let n = self.n_units();
+        if cluster2_ids.len() != n {
+            return Err(SoError::DimensionMismatch {
+                context: "Sample::with_second_cluster".to_owned(),
+                expected: n,
+                actual: cluster2_ids.len(),
+            });
+        }
+
+        let mut label2_to_code: HashMap<i64, usize> = HashMap::new();
+        let mut codes2 = Vec::with_capacity(n);
+        for &label in cluster2_ids {
+            let next_code = label2_to_code.len();
+            let code = *label2_to_code.entry(label).or_insert(next_code);
+            codes2.push(code);
+        }
+        let n_clusters2 = label2_to_code.len();
+
+        let g1 = primary.n_clusters;
+        let mut codes_inter = Vec::with_capacity(n);
+        let n_inter =
+            if let Some(table_len) = g1.checked_mul(n_clusters2).filter(|&len| len <= 1_000_000) {
+                let mut pair_table = vec![usize::MAX; table_len];
+                let mut next_code = 0usize;
+                for (&c1, &c2) in primary.codes.iter().zip(codes2.iter()) {
+                    let slot = &mut pair_table[c1 * n_clusters2 + c2];
+                    let code = if *slot == usize::MAX {
+                        let assigned = next_code;
+                        next_code += 1;
+                        *slot = assigned;
+                        assigned
+                    } else {
+                        *slot
+                    };
+                    codes_inter.push(code);
+                }
+                next_code
+            } else {
+                let mut pair_to_code: HashMap<(usize, usize), usize> = HashMap::with_capacity(n);
+                for (&c1, &c2) in primary.codes.iter().zip(codes2.iter()) {
+                    let next_code = pair_to_code.len();
+                    let code = *pair_to_code.entry((c1, c2)).or_insert(next_code);
+                    codes_inter.push(code);
+                }
+                pair_to_code.len()
+            };
+
+        let mut inner = match Arc::try_unwrap(self.inner) {
+            Ok(owned) => owned,
+            Err(shared) => (*shared).clone(),
+        };
+        inner.clusters2 = Some(ClusterIndex {
+            codes: codes2.into_boxed_slice(),
+            n_clusters: n_clusters2,
+        });
+        inner.clusters_inter = Some(ClusterIndex {
+            codes: codes_inter.into_boxed_slice(),
+            n_clusters: n_inter,
+        });
+        Ok(Self {
+            inner: Arc::new(inner),
+        })
+    }
+
+    /// Return `true` if a second cluster axis was attached via [`Sample::with_second_cluster`].
+    #[inline]
+    #[must_use]
+    pub fn has_second_cluster(&self) -> bool {
+        self.inner.clusters2.is_some()
+    }
+
+    /// Return the number of distinct second-axis clusters $G_2$, if attached.
+    #[inline]
+    #[must_use]
+    pub fn n_second_clusters(&self) -> Option<usize> {
+        self.inner.n_second_clusters()
+    }
+
+    /// Return the number of distinct `(c1, c2)` intersection cells $G_{12}$, if a second
+    /// cluster axis was attached.
+    #[inline]
+    #[must_use]
+    pub fn n_cluster_intersections(&self) -> Option<usize> {
+        self.inner.n_cluster_intersections()
     }
 
     /// Attach an explicit integer timestamp axis (e.g. epoch seconds/days or regular
@@ -938,7 +1094,44 @@ impl Rows {
     #[must_use]
     pub fn cluster_codes(&self) -> Option<RowsClusterCodes<'_>> {
         let codes = self.sample.clusters()?.codes.as_ref();
-        Some(match &self.order {
+        Some(self.codes_iter_for(codes))
+    }
+
+    /// Return the total number of distinct second-axis clusters $G_{2,\text{root}}$ in the root
+    /// sample, or `None` if no second cluster axis was attached.
+    #[inline]
+    #[must_use]
+    pub fn root_n_second_clusters(&self) -> Option<usize> {
+        self.sample.n_second_clusters()
+    }
+
+    /// Return a read-only exact-size iterator yielding the dense zero-based root second-axis
+    /// cluster code (`< root_n_second_clusters()`) in this selection's exact row order.
+    #[must_use]
+    pub fn second_cluster_codes(&self) -> Option<RowsClusterCodes<'_>> {
+        let codes = self.sample.second_clusters()?.codes.as_ref();
+        Some(self.codes_iter_for(codes))
+    }
+
+    /// Return the total number of distinct `(c1, c2)` intersection cells $G_{12,\text{root}}$
+    /// in the root sample, or `None` if no second cluster axis was attached.
+    #[inline]
+    #[must_use]
+    pub fn root_n_cluster_intersections(&self) -> Option<usize> {
+        self.sample.n_cluster_intersections()
+    }
+
+    /// Return a read-only exact-size iterator yielding the dense zero-based root `(c1, c2)`
+    /// intersection code (`< root_n_cluster_intersections()`) in this selection's exact row order.
+    #[must_use]
+    pub fn cluster_intersection_codes(&self) -> Option<RowsClusterCodes<'_>> {
+        let codes = self.sample.cluster_intersections()?.codes.as_ref();
+        Some(self.codes_iter_for(codes))
+    }
+
+    #[inline]
+    fn codes_iter_for<'a>(&'a self, codes: &'a [usize]) -> RowsClusterCodes<'a> {
+        match &self.order {
             RowOrder::Identity => RowsClusterCodes {
                 root_codes: codes,
                 order: ClusterCodesOrder::Identity {
@@ -950,7 +1143,7 @@ impl Rows {
                 root_codes: codes,
                 order: ClusterCodesOrder::Mapped { indices, pos: 0 },
             },
-        })
+        }
     }
 
     /// Compose an explicit local index list (such as `so_formula::DesignMatrix::kept_rows`)

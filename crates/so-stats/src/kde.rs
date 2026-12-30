@@ -3,7 +3,7 @@
 //! - [`Kde1d`]: Six canonical kernels (`Gaussian`, `Epanechnikov`, `Triangular`,
 //!   `Biweight`, `Cosine`, `Uniform`), Scott / Silverman / Sheather–Jones plug-in
 //!   bandwidth selection (`so_optim::brent_root`), exact evaluation, and
-//!   $O(N + M \log M)$ FFT-binned convolution (`evaluate_grid_fft` via `so_special::fft`).
+//!   $O(N + M \log M)$ FFT-binned convolution (`evaluate_grid_fft` via `so_linalg::fft`).
 //! - [`KdeNd`]: Multivariate Gaussian KDE with Cholesky-factored Scott/Silverman
 //!   covariance bandwidth matrix and zero-allocation triangular Mahalanobis solves.
 
@@ -11,12 +11,13 @@ use std::f64::consts::{FRAC_PI_2, PI};
 
 use serde::{Deserialize, Serialize};
 use so_core::{SoError, SoResult, validate_finite_slice, validate_positive};
+use so_linalg::fft::{convolve_circular_rfft, raw_autocorrelation_rfft};
 use so_linalg::{
     CholeskySolver, Mat, MatRef, l2_norm, mat_scal_in_place, solve_lower_in_place,
     validate_finite_mat,
 };
 use so_optim::brent_root;
-use so_special::{Complex64, NeumaierSum, fft, ifft, logsumexp, norm_ppf};
+use so_special::{NeumaierSum, logsumexp, norm_ppf};
 
 use crate::correlation::cov_matrix;
 use crate::descriptive::{
@@ -164,20 +165,14 @@ fn linear_bin_1d(data: &[f64], grid_min: f64, delta: f64, n_bins: usize) -> Vec<
 }
 
 /// FFT-accelerated bin-count autocorrelation $A_d = \sum_{k=0}^{M-1-d} c_k c_{k+d}$ ($d = 0..M$).
-fn bin_autocorrelation_fft(counts: &[f64]) -> Vec<f64> {
-    let m = counts.len();
-    let p = (2 * m).next_power_of_two();
-    let mut buf = vec![Complex64::zero(); p];
-    for (slot, &c) in buf.iter_mut().zip(counts.iter()) {
-        slot.re = c;
+fn bin_autocorrelation_fft(counts: &[f64]) -> SoResult<Vec<f64>> {
+    let mut conv = raw_autocorrelation_rfft(counts)?;
+    for v in &mut conv {
+        if *v < 0.0 {
+            *v = 0.0;
+        }
     }
-    let spec = fft(&buf);
-    let power: Vec<Complex64> = spec
-        .iter()
-        .map(|z| Complex64::from_real(z.norm_sqr()))
-        .collect();
-    let conv = ifft(&power);
-    conv.iter().take(m).map(|z| z.re.max(0.0)).collect()
+    Ok(conv)
 }
 
 /// Gaussian 4th derivative $\phi^{(4)}(u) = (u^4 - 6u^2 + 3)\phi(u)$.
@@ -217,7 +212,7 @@ fn eval_psi_binned(autocorr: &[f64], delta: f64, n: f64, alpha: f64, order: usiz
 }
 
 /// Sheather & Jones (1991) solve-the-equation (STE) Gaussian-kernel plug-in bandwidth.
-fn sheather_jones_bandwidth(sorted: &[f64], sd: f64, iqr_val: f64) -> f64 {
+fn sheather_jones_bandwidth(sorted: &[f64], sd: f64, iqr_val: f64) -> SoResult<f64> {
     let n = sorted.len() as f64;
     let iqr_scale = if iqr_val > 0.0 {
         iqr_val / (2.0 * norm_ppf(0.75))
@@ -231,20 +226,20 @@ fn sheather_jones_bandwidth(sorted: &[f64], sd: f64, iqr_val: f64) -> f64 {
     let x_max = sorted[sorted.len() - 1];
     let span = x_max - x_min;
     if span <= 0.0 || sigma <= 0.0 {
-        return h_silv;
+        return Ok(h_silv);
     }
 
     let m = 512usize;
     let delta = span / ((m - 1) as f64);
     let counts = linear_bin_1d(sorted, x_min, delta, m);
-    let autocorr = bin_autocorrelation_fft(&counts);
+    let autocorr = bin_autocorrelation_fft(&counts)?;
 
     let b = 1.23 * sigma * n.powf(-1.0 / 9.0);
     let a = 1.24 * sigma * n.powf(-1.0 / 7.0);
     let td = -eval_psi_binned(&autocorr, delta, n, b, 6);
     let sd_hat = eval_psi_binned(&autocorr, delta, n, a, 4);
     if td <= 0.0 || sd_hat <= 0.0 || !td.is_finite() || !sd_hat.is_finite() {
-        return h_silv;
+        return Ok(h_silv);
     }
 
     let r_phi = 0.5 / PI.sqrt();
@@ -276,11 +271,11 @@ fn sheather_jones_bandwidth(sorted: &[f64], sd: f64, iqr_val: f64) -> f64 {
         }
     }
 
-    if flo * fhi <= 0.0 {
+    Ok(if flo * fhi <= 0.0 {
         brent_root(residual, lo, hi, 1e-10 * h_silv, 100).unwrap_or(h_silv)
     } else {
         h_silv
-    }
+    })
 }
 
 /// Univariate kernel density estimator supporting exact evaluation and FFT-binned grid evaluation.
@@ -334,7 +329,7 @@ impl Kde1d {
                     BandwidthRule::SheatherJones => {
                         let iqr_val = quantile_sorted_unchecked(&sorted, 0.75, QuantileMethod::R7)
                             - quantile_sorted_unchecked(&sorted, 0.25, QuantileMethod::R7);
-                        sheather_jones_bandwidth(&sorted, sd, iqr_val)
+                        sheather_jones_bandwidth(&sorted, sd, iqr_val)?
                     }
                     BandwidthRule::Fixed(h) => h,
                 };
@@ -379,7 +374,7 @@ impl Kde1d {
     }
 
     /// Fast $O(N + M \log M)$ FFT-binned density evaluation on a uniform grid
-    /// `[min, max]` of `n_grid >= 2` points using `so_special::fft` / `ifft`.
+    /// `[min, max]` of `n_grid >= 2` points using `so_linalg::fft::convolve_circular_rfft`.
     ///
     /// Automatically pads the internal convolution grid when data extend beyond
     /// `[min, max]` so boundary leakage is avoided.
@@ -437,37 +432,32 @@ impl Kde1d {
         let ext_min = min - (pad_left as f64) * delta;
         let counts = linear_bin_1d(&self.data, ext_min, delta, ext_len);
 
-        let p = (2 * ext_len).next_power_of_two();
-        let mut sig = vec![Complex64::zero(); p];
-        for (slot, &c) in sig.iter_mut().zip(counts.iter()) {
-            slot.re = c;
-        }
+        let min_pad = ext_len.checked_mul(2).ok_or_else(|| {
+            SoError::InvalidInput("evaluate_grid_fft padding overflow".to_owned())
+        })?;
+        let p = min_pad.checked_next_power_of_two().ok_or_else(|| {
+            SoError::InvalidInput("evaluate_grid_fft padding overflow".to_owned())
+        })?;
+        let mut sig = vec![0.0_f64; p];
+        sig[..ext_len].copy_from_slice(&counts);
 
         let scale = 1.0 / ((self.data.len() as f64) * self.bandwidth);
         let inv_h = 1.0 / self.bandwidth;
-        let mut kern = vec![Complex64::zero(); p];
-        kern[0] = Complex64::from_real(scale * self.kernel.eval(0.0));
+        let mut kern = vec![0.0_f64; p];
+        kern[0] = scale * self.kernel.eval(0.0);
         for d in 1..ext_len {
             let k_val = scale * self.kernel.eval((d as f64) * delta * inv_h);
             if k_val != 0.0 {
-                let c = Complex64::from_real(k_val);
-                kern[d] = c;
-                kern[p - d] = c;
+                kern[d] = k_val;
+                kern[p - d] = k_val;
             }
         }
 
-        let sig_f = fft(&sig);
-        let kern_f = fft(&kern);
-        let prod: Vec<Complex64> = sig_f
-            .iter()
-            .zip(kern_f.iter())
-            .map(|(&a, &b)| a * b)
-            .collect();
-        let conv = ifft(&prod);
+        let conv = convolve_circular_rfft(&sig, &kern)?;
 
         let density: Vec<f64> = conv[pad_left..pad_left + n_grid]
             .iter()
-            .map(|z| z.re.max(0.0))
+            .map(|&v| v.max(0.0))
             .collect();
         Ok((grid, density))
     }
@@ -665,6 +655,20 @@ mod tests {
         // Epanechnikov kernel works cleanly
         let kde_ep = Kde1d::fit(&data, KernelKind::Epanechnikov, BandwidthRule::Silverman).unwrap();
         assert!(kde_ep.evaluate(0.0) > 0.3);
+
+        // RFFT bin autocorrelation matches direct O(M^2) sum within energy-scaled 1e-12 tolerance.
+        let counts = linear_bin_1d(&data, -4.0, 8.0 / 63.0, 64);
+        let ac_rfft = bin_autocorrelation_fft(&counts).unwrap();
+        let energy = ac_rfft[0].max(1.0);
+        for (d, &got) in ac_rfft.iter().enumerate() {
+            let exact: f64 = (0..counts.len() - d)
+                .map(|k| counts[k] * counts[k + d])
+                .sum();
+            assert!(
+                (got - exact).abs() <= 1e-12 * energy,
+                "lag {d}: got={got}, exact={exact}, energy={energy}"
+            );
+        }
     }
 
     #[test]

@@ -15,6 +15,8 @@
 //!   [`FitDiagnostics`], [`CoefficientRow`], and [`SummaryTable`] contracts with Serde support.
 //! - [`table`] — narrow [`TabularFit`] trait and multi-model publication [`ModelTable`] / [`etable`]
 //!   renderers (`Console`, `Markdown`, `Latex`, `Html`, `Typst`).
+//! - [`model`] — unified zero-dependency [`Predictable`], [`PostEstimable`], and [`ConfigBuilder`]
+//!   ergonomics traits shared across StatOxide domains.
 //!
 //! # Example
 //!
@@ -56,6 +58,7 @@
 pub mod data;
 pub mod error;
 pub mod inference;
+pub mod model;
 pub mod policy;
 pub mod rng;
 pub mod table;
@@ -66,6 +69,7 @@ pub use inference::{
     Alternative, CoefficientRow, ConfInt, FitDiagnostics, HacKernel, HypothesisTest, SummaryTable,
     VcovKind,
 };
+pub use model::{ConfigBuilder, PostEstimable, Predictable};
 pub use policy::{
     MissingPolicy, validate_finite_slice, validate_non_empty, validate_non_negative,
     validate_positive, validate_probability,

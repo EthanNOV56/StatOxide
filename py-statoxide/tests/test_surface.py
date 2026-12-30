@@ -735,7 +735,7 @@ def test_rich_result_handles_stub_parity_and_surface_contract() -> None:
     w_a = rng.uniform(0.5, 2.5, size=n)
     X = np.column_stack([np.ones(n), x1, x2])
 
-    # 2. LinearResult: zero __getitem__ shim, frozen, refit-free vcov/confint, predict intervals
+    # 2. LinearResult: frozen read-only mapping, refit-free vcov/confint, predict intervals
     lin = so.reg.fit_ols_formula(
         "y ~ x1 + x2",
         {"y": y, "x1": x1, "x2": x2},
@@ -743,8 +743,9 @@ def test_rich_result_handles_stub_parity_and_surface_contract() -> None:
         weight_type="analytic",
     )
     assert isinstance(lin, so.reg.LinearResult)
+    np.testing.assert_array_equal(lin["coefficients"], lin.coefficients)
     with pytest.raises(TypeError):
-        _ = lin["coefficients"]  # type: ignore[index]
+        lin["coefficients"] = np.zeros(3)  # type: ignore[index]
     with pytest.raises(AttributeError):
         lin.r_squared = 0.0  # type: ignore[misc]
 
@@ -828,8 +829,9 @@ def test_rich_result_handles_stub_parity_and_surface_contract() -> None:
         "y ~ x1 + x2", {"y": y_bin, "x1": x1, "x2": x2}, family="binomial", link="logit"
     )
     assert isinstance(glm, so.reg.GlmResult)
+    np.testing.assert_array_equal(glm["coefficients"], glm.coefficients)
     with pytest.raises(TypeError):
-        _ = glm["coefficients"]  # type: ignore[index]
+        glm["coefficients"] = np.zeros(3)  # type: ignore[index]
     glm_hc3 = so.reg.fit_glm_formula(
         "y ~ x1 + x2",
         {"y": y_bin, "x1": x1, "x2": x2},
@@ -853,8 +855,9 @@ def test_rich_result_handles_stub_parity_and_surface_contract() -> None:
         "y ~ x1 + x2 | ent + tim", {"y": y_fe, "x1": x1, "x2": x2, "ent": ent, "tim": tim}
     )
     assert isinstance(fe, so.panel.FeOlsResult)
+    np.testing.assert_array_equal(fe["coefficients"], fe.coefficients)
     with pytest.raises(TypeError):
-        _ = fe["coefficients"]  # type: ignore[index]
+        fe["coefficients"] = np.zeros(2)  # type: ignore[index]
     fe_cl = so.panel.fit_fe_ols_formula(
         "y ~ x1 + x2 | ent + tim",
         {"y": y_fe, "x1": x1, "x2": x2, "ent": ent, "tim": tim},
@@ -886,8 +889,9 @@ def test_rich_result_handles_stub_parity_and_surface_contract() -> None:
         {"y": y_iv, "x1": x1, "endog": endog, "z1": z1, "z2": z2},
     )
     assert isinstance(iv, so.panel.IvResult)
+    np.testing.assert_array_equal(iv["coefficients"], iv.coefficients)
     with pytest.raises(TypeError):
-        _ = iv["coefficients"]  # type: ignore[index]
+        iv["coefficients"] = np.zeros(3)  # type: ignore[index]
     assert iv.vcov().shape == (3, 3)
     with pytest.raises((ValueError, so.StatOxideError)):
         iv.vcov("hc3")

@@ -1779,6 +1779,7 @@ mod phase4b {
                 n_replicates,
                 seed,
                 has_jackknife_acceleration,
+                ..
             } => {
                 assert_eq!(*scheme, ResamplingScheme::OneWayCluster);
                 assert_eq!(*ci_method, BootstrapCiMethod::Bca);
@@ -1917,6 +1918,7 @@ mod phase4b {
                 r_hat,
                 ess_bulk,
                 ess_tail,
+                ..
             } => {
                 assert_eq!(*interval_kind, PosteriorIntervalKind::ShortestHpd);
                 assert_eq!(*status, PosteriorStatus::Ok);

@@ -26,6 +26,7 @@ use so_core::{
 use so_dist::{ContinuousDist, Exponential, LogLogistic, LogNormal, Weibull};
 use so_formula::{DualDesignEval, Formula, FormulaEncoding, NaturalSplineBasis};
 use so_infer::{HypothesisTarget, PredictScale, SingleIndexDesign, SingleIndexPredictor};
+use so_linalg::vml::vml_ln_into;
 use so_linalg::{
     CholeskySolver, Col, ColPivQrSolver, Mat, MatRef, Par, PrevalidatedMat, ProductWorkspace, axpy,
     col_ref_from_slice, inf_norm, invert_symmetric_spd, l2_norm, mat_mul, mat_mul_t, mat_vec_mul,
@@ -3092,26 +3093,37 @@ impl AftModel {
                 .all(|o| matches!(o, CensorObs::Exact(_) | CensorObs::Right(_)));
 
         let (theta_eq, ll, vcov_eq, converged, iterations) = if can_use_fast_newton {
-            let mut log_t = Vec::with_capacity(n_active);
+            let mut t_vals = Vec::with_capacity(n_active);
             let mut is_exact = Vec::with_capacity(n_active);
-            for &o in &obs_act {
-                match o {
-                    CensorObs::Exact(t) => {
-                        log_t.push(t.ln());
-                        is_exact.push(true);
-                    }
-                    CensorObs::Right(t) => {
-                        log_t.push(t.ln());
-                        is_exact.push(false);
-                    }
+            for (idx, &o) in obs_act.iter().enumerate() {
+                let (t, exact) = match o {
+                    CensorObs::Exact(t) => (t, true),
+                    CensorObs::Right(t) => (t, false),
                     CensorObs::Left(_) | CensorObs::Interval(_, _) => {
                         return Err(SoError::UnsupportedOperation(
                             "unexpected left/interval observation in exact/right AFT fast path"
                                 .to_owned(),
                         ));
                     }
+                };
+                if !t.is_finite() {
+                    return Err(SoError::NonFiniteInput {
+                        name: "durations".to_owned(),
+                        index: idx,
+                    });
                 }
+                if t <= 0.0 {
+                    return Err(SoError::InvalidInput(format!(
+                        "AFT durations must be strictly positive, got {t} at index {idx}"
+                    )));
+                }
+                t_vals.push(t);
+                is_exact.push(exact);
             }
+            let mut log_t = vec![0.0_f64; n_active];
+            vml_ln_into(&t_vals, &mut log_t)?;
+            validate_finite_slice("log_t", &log_t)?;
+            drop(t_vals);
 
             let x0 = init_loc_scale_theta_from_log_t(
                 x_opt_owned.as_ref(),

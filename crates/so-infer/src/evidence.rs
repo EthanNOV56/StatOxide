@@ -22,20 +22,30 @@
 
 use serde::{Deserialize, Serialize};
 use so_core::{ConfInt, SoError, SoResult};
+use so_linalg::accurate_mean;
+use so_special::NeumaierSum;
 
-use crate::estimate::LeafInfo;
-use crate::infer::{DenominatorCheck, Explanation, InferenceStatus, InferenceVcov};
+use crate::estimate::{Estimate, LeafInfo};
+use crate::infer::{
+    DenominatorCheck, Explanation, InferenceRequest, InferenceStatus, InferenceVcov,
+};
 use crate::posterior::{PosteriorEstimate, PosteriorIntervalKind, PosteriorStatus};
-use crate::resample::{BootstrapCiMethod, BootstrapEstimate, BootstrapStatus, ResamplingScheme};
+use crate::resample::{
+    BootstrapCiMethod, BootstrapEstimate, BootstrapStatus, ResamplingScheme, centered_unit_scale,
+};
 
-/// Frozen JSON schema version for [`EvidenceReport`] across the `0.5` series.
+/// Frozen JSON schema version for single-design [`EvidenceReport`] across the `0.5`–`0.9` series.
 pub const EVIDENCE_SCHEMA_VERSION: u32 = 1;
+
+/// Frozen JSON schema version for multi-design / cross-paradigm [`InferenceComparison`].
+pub const COMPARISON_SCHEMA_VERSION: u32 = 2;
 
 /// Kernel-emitted first-order [`VerifiedCheck`] codes reserved against opposite-category collision.
 pub(crate) const RESERVED_KERNEL_CHECK_CODES: &[&str] = &[
     "shared_root_sample",
     "finite_contributions_and_precision_bound",
     "cluster_support_and_loco_rank",
+    "two_way_cluster_psd",
     "time_axis_regularity",
     "upstream_stage_pullback",
     "denominator_stability",
@@ -48,6 +58,7 @@ pub(crate) const RESERVED_KERNEL_ASSUMPTION_CODES: &[&str] = &[
     "asymptotic_normal_adequacy",
     "unit_independence",
     "cluster_independence_and_many_clusters",
+    "two_way_cluster_independence_and_many_clusters",
     "weak_stationarity_and_mixing_decay",
     "large_t_cross_sectional_mixing",
 ];
@@ -117,6 +128,15 @@ pub enum MethodEvidence {
         excluded_root_units: usize,
         /// Active root clusters represented on the union support, when cluster labels exist.
         union_active_clusters: Option<usize>,
+        /// Active second-axis clusters on union support for `TwoWayCluster`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        union_active_second_clusters: Option<usize>,
+        /// Active `(c1, c2)` intersection cells on union support for `TwoWayCluster`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        union_active_intersections: Option<usize>,
+        /// Whether two-way CGM variance required zero-floor PSD clipping.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        two_way_psd_clipped: Option<bool>,
         /// Number of distinct regular calendar periods $T$ for `Hac` / `DriscollKraay`.
         time_periods: Option<usize>,
         /// Resolved continuous kernel bandwidth $b$ when HAC / Driscoll–Kraay reduction ran.
@@ -152,6 +172,21 @@ pub enum MethodEvidence {
         seed: u64,
         /// Whether delete-1 jackknife values/deltas were attached for BCa acceleration.
         has_jackknife_acceleration: bool,
+        /// Scale-invariant sample skewness of bootstrap replicates when regular.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replicate_skewness: Option<f64>,
+        /// BCa bias-correction parameter $z_0 = \Phi^{-1}(p_0)$ when strictly interior.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bca_z0: Option<f64>,
+        /// BCa jackknife acceleration parameter $\hat{a}$ when available and non-degenerate.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bca_acceleration: Option<f64>,
+        /// Bowley interval asymmetry $(U + L - 2\hat{\theta}) / (U - L) \in [-1, 1]$.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ci_bowley_asymmetry: Option<f64>,
+        /// Interval arm ratio $(U - \hat{\theta}) / (\hat{\theta} - L)$ when strictly interior.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ci_arm_ratio: Option<f64>,
     },
     /// Joint Bayesian posterior metadata.
     Posterior {
@@ -177,6 +212,15 @@ pub enum MethodEvidence {
         ess_bulk: Option<f64>,
         /// Multi-chain quantile Tail-ESS (`None` if `n_draws < 4`).
         ess_tail: Option<f64>,
+        /// Scale-invariant sample skewness of pooled posterior draws when regular.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        draw_skewness: Option<f64>,
+        /// Bowley credible interval asymmetry $(U + L - 2\hat{\theta}) / (U - L) \in [-1, 1]$.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ci_bowley_asymmetry: Option<f64>,
+        /// Credible interval arm ratio $(U - \hat{\theta}) / (\hat{\theta} - L)$ when strictly interior.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ci_arm_ratio: Option<f64>,
     },
 }
 
@@ -221,6 +265,57 @@ fn assumption(code: &str, domain_scope: &str, statement: &str) -> UnverifiedAssu
         domain_scope: domain_scope.to_owned(),
         statement: statement.to_owned(),
     }
+}
+
+/// Scale-invariant sample skewness $\sqrt{n}\sum u_i^3 / (\sum u_i^2)^{3/2}$ on centered
+/// unit-scaled draws $u_i = (v_i - \bar{v}) / \max |v_j - \bar{v}|$.
+fn sample_skewness_unit_scaled(values: &[f64]) -> Option<f64> {
+    let n = values.len();
+    if n < 3 {
+        return None;
+    }
+    let mean = accurate_mean(values).ok()?;
+    let (max_abs, pre_scale) = centered_unit_scale(values, mean);
+    if !max_abs.is_finite() || max_abs <= 0.0 {
+        return None;
+    }
+    let scaled_mean = pre_scale * mean;
+    let mut sum2 = NeumaierSum::new();
+    let mut sum3 = NeumaierSum::new();
+    for &v in values {
+        let u = (pre_scale * v - scaled_mean) / max_abs;
+        let u2 = u * u;
+        sum2.add(u2);
+        sum3.add(u2 * u);
+    }
+    let s2 = sum2.sum();
+    if !s2.is_finite() || s2 <= 0.0 {
+        return None;
+    }
+    let skew = (n as f64).sqrt() * sum3.sum() / (s2 * s2.sqrt());
+    skew.is_finite().then_some(skew)
+}
+
+/// Compute `(ci_bowley_asymmetry, ci_arm_ratio)` without `2 * est` cancellation.
+fn ci_asymmetry_metrics(estimate: f64, interval: Option<ConfInt>) -> (Option<f64>, Option<f64>) {
+    let Some(ci) = interval else {
+        return (None, None);
+    };
+    let width = ci.upper - ci.lower;
+    if !width.is_finite() || width <= 0.0 {
+        return (None, None);
+    }
+    let upper_arm = ci.upper - estimate;
+    let lower_arm = estimate - ci.lower;
+    let bowley = ((upper_arm - lower_arm) / width).clamp(-1.0, 1.0);
+    let bowley_opt = bowley.is_finite().then_some(bowley);
+    let arm_ratio_opt = if lower_arm > 0.0 && upper_arm > 0.0 {
+        let r = upper_arm / lower_arm;
+        r.is_finite().then_some(r)
+    } else {
+        None
+    };
+    (bowley_opt, arm_ratio_opt)
 }
 
 /// Project a validated [`Explanation`] into a structured [`EvidenceReport`] with zero
@@ -272,6 +367,33 @@ pub(crate) fn build_first_order_evidence(explanation: &Explanation) -> EvidenceR
                     explanation.union_active_clusters.unwrap_or(0),
                 ),
             ));
+        }
+        InferenceVcov::TwoWayCluster => {
+            verified_checks.push(check(
+                "cluster_support_and_loco_rank",
+                CheckOutcome::Passed,
+                format!(
+                    "verified two-way cluster labels with >= 2 active clusters along both axes per leaf ({} primary, {} second-axis, {} intersections on union support)",
+                    explanation.union_active_clusters.unwrap_or(0),
+                    snap.union_active_second_clusters.unwrap_or(0),
+                    snap.union_active_intersections.unwrap_or(0),
+                ),
+            ));
+            if snap.two_way_psd_clipped == Some(true) {
+                verified_checks.push(check(
+                    "two_way_cluster_psd",
+                    CheckOutcome::Warning,
+                    "raw two-way Cameron-Gelbach-Miller variance was negative and floored to 0.0 under TwoWayPsdPolicy::ClipZero"
+                        .to_owned(),
+                ));
+            } else {
+                verified_checks.push(check(
+                    "two_way_cluster_psd",
+                    CheckOutcome::Passed,
+                    "raw two-way Cameron-Gelbach-Miller variance was non-negative without PSD clipping"
+                        .to_owned(),
+                ));
+            }
         }
         InferenceVcov::Hac(spec) => {
             let detail = match (
@@ -387,6 +509,13 @@ pub(crate) fn build_first_order_evidence(explanation: &Explanation) -> EvidenceR
                 "Clusters are mutually independent with arbitrary within-cluster dependence, many-cluster CLT holds, and no single cluster dominates.",
             ));
         }
+        InferenceVcov::TwoWayCluster => {
+            unverified_assumptions.push(assumption(
+                "two_way_cluster_independence_and_many_clusters",
+                "two_way_cluster_cgm",
+                "Cluster groups are independent across both non-nested dimensions with arbitrary within-cluster dependence and many clusters along min(G1, G2).",
+            ));
+        }
         InferenceVcov::Hac(_) => {
             unverified_assumptions.push(assumption(
                 "weak_stationarity_and_mixing_decay",
@@ -431,6 +560,9 @@ pub(crate) fn build_first_order_evidence(explanation: &Explanation) -> EvidenceR
             union_support_len: explanation.union_support_len,
             excluded_root_units: snap.excluded_root_units,
             union_active_clusters: explanation.union_active_clusters,
+            union_active_second_clusters: snap.union_active_second_clusters,
+            union_active_intersections: snap.union_active_intersections,
+            two_way_psd_clipped: snap.two_way_psd_clipped,
             time_periods: snap.time_periods,
             resolved_hac_bandwidth: snap.resolved_hac_bandwidth,
             resolved_hac_max_lag: snap.resolved_hac_max_lag,
@@ -617,6 +749,15 @@ pub(crate) fn build_bootstrap_evidence(
         ),
     ];
 
+    let (replicate_skewness, bca_z0, bca_acceleration) = if status == BootstrapStatus::Ok {
+        let skew = sample_skewness_unit_scaled(estimate.replicates());
+        let (z0, acc) = estimate.bca_diagnostics();
+        (skew, z0, acc)
+    } else {
+        (None, None, None)
+    };
+    let (ci_bowley_asymmetry, ci_arm_ratio) = ci_asymmetry_metrics(estimate.estimate(), interval);
+
     Ok(EvidenceReport {
         schema_version: EVIDENCE_SCHEMA_VERSION,
         label: label_str,
@@ -634,6 +775,11 @@ pub(crate) fn build_bootstrap_evidence(
             n_replicates: plan.n_replicates(),
             seed: plan.seed(),
             has_jackknife_acceleration: estimate.has_jackknife(),
+            replicate_skewness,
+            bca_z0,
+            bca_acceleration,
+            ci_bowley_asymmetry,
+            ci_arm_ratio,
         },
         verified_checks,
         unverified_assumptions,
@@ -846,6 +992,13 @@ pub(crate) fn build_posterior_evidence(
         ));
     }
 
+    let draw_skewness = if status == PosteriorStatus::Ok {
+        sample_skewness_unit_scaled(estimate.draws_flat())
+    } else {
+        None
+    };
+    let (ci_bowley_asymmetry, ci_arm_ratio) = ci_asymmetry_metrics(point_summary, interval);
+
     Ok(EvidenceReport {
         schema_version: EVIDENCE_SCHEMA_VERSION,
         label: estimate.label().to_owned(),
@@ -865,9 +1018,427 @@ pub(crate) fn build_posterior_evidence(
             r_hat: r_hat_opt,
             ess_bulk: ess_bulk_opt,
             ess_tail: ess_tail_opt,
+            draw_skewness,
+            ci_bowley_asymmetry,
+            ci_arm_ratio,
         },
         verified_checks,
         unverified_assumptions,
+        diagnostics,
+    })
+}
+
+// ============================================================================
+// Multi-Design & Cross-Paradigm Discrepancy Comparison (Schema v2)
+// ============================================================================
+
+/// Single evaluated inference design entry inside [`InferenceComparison`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DesignDiscrepancyEntry {
+    /// Descriptive design identifier (e.g. `"HC0"`, `"CR0"`, `"TwoWayCluster"`, `"Bootstrap(bca)"`).
+    pub design_label: String,
+    /// Inference paradigm for this entry.
+    pub paradigm: EvidenceParadigm,
+    /// Point estimate (or posterior summary).
+    pub estimate: f64,
+    /// Standard error or posterior SD (`None` when withheld).
+    pub std_error_or_sd: Option<f64>,
+    /// Confidence or credible interval (`None` when withheld).
+    pub interval: Option<ConfInt>,
+    /// Whether `interval` strictly excludes `null` (`None` when interval is withheld).
+    pub excludes_null: Option<bool>,
+    /// Ratio $\mathrm{SE}_d / \mathrm{SE}_{\text{base}}$ relative to the baseline design.
+    pub se_inflation_ratio: Option<f64>,
+    /// Variance design effect $(\mathrm{SE}_d / \mathrm{SE}_{\text{base}})^2$.
+    pub variance_design_effect: Option<f64>,
+    /// Interval width ratio $(U_d - L_d) / (U_{\text{base}} - L_{\text{base}})$.
+    pub ci_width_ratio: Option<f64>,
+    /// Interval Intersection-over-Union (IoU) against the baseline interval in `[0, 1]`.
+    pub ci_iou_vs_baseline: Option<f64>,
+    /// Standardized point-summary shift $|\hat{\theta}_d - \hat{\theta}_{\text{base}}| / \mathrm{SE}_{\text{base}}$.
+    pub standardized_center_shift: Option<f64>,
+    /// Bowley interval asymmetry $(U + L - 2\hat{\theta}) / (U - L) \in [-1, 1]$.
+    pub ci_bowley_asymmetry: Option<f64>,
+    /// Interval arm ratio $(U - \hat{\theta}) / (\hat{\theta} - L)$ when strictly interior.
+    pub ci_arm_ratio: Option<f64>,
+    /// Sample skewness of bootstrap replicates or posterior draws (when applicable).
+    pub skewness: Option<f64>,
+    /// Full underlying single-design [`EvidenceReport`] (`schema_version == 1`).
+    pub report: EvidenceReport,
+}
+
+/// Multi-design and cross-paradigm inference comparison report (`COMPARISON_SCHEMA_VERSION = 2`).
+///
+/// Compares two or more variance designs (and optionally paired bootstrap and/or Bayesian
+/// posterior reports) for the same estimand, quantifying SE inflation, interval overlap,
+/// asymmetry, and decision/status discordance without exposing raw data.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InferenceComparison {
+    /// Frozen comparison schema version ([`COMPARISON_SCHEMA_VERSION`] `= 2`).
+    pub schema_version: u32,
+    /// Descriptive label of the target estimand.
+    pub label: String,
+    /// Design label of `entries[0]` used as the discrepancy baseline.
+    pub baseline_design: String,
+    /// Two-sided significance level $\alpha \in (0, 1)$ used for intervals and null exclusion.
+    pub alpha: f64,
+    /// Hypothesized scalar null $h_0$ used to check decision discordance.
+    pub null: f64,
+    /// Maximum finite SE inflation ratio $\max_d (\mathrm{SE}_d / \mathrm{SE}_{\text{base}})$.
+    pub max_se_inflation_ratio: Option<f64>,
+    /// Minimum finite SE inflation ratio $\min_d (\mathrm{SE}_d / \mathrm{SE}_{\text{base}})$.
+    pub min_se_inflation_ratio: Option<f64>,
+    /// Minimum interval IoU relative to baseline across all designs with intervals.
+    pub min_ci_iou: Option<f64>,
+    /// Maximum absolute Bowley CI asymmetry across all designs with intervals.
+    pub max_abs_ci_asymmetry: Option<f64>,
+    /// `true` iff at least one design's interval excludes `null` and another contains `null`.
+    pub rejection_discordance: bool,
+    /// `true` iff designs disagree on whether inference is regular vs degenerate/withheld.
+    pub status_discordance: bool,
+    /// Ordered evaluated design entries (`entries[0]` is baseline).
+    pub entries: Vec<DesignDiscrepancyEntry>,
+    /// Automated discrepancy checks (`cluster_or_serial_se_inflation`,
+    /// `inference_decision_discordance`, `denominator_stability_across_designs`,
+    /// `skewness_or_asymmetry_departure`).
+    pub verified_checks: Vec<VerifiedCheck>,
+    /// Actionable cross-design diagnostic notes.
+    pub diagnostics: Vec<String>,
+}
+
+fn first_order_design_label(req: &InferenceRequest) -> String {
+    match req.vcov {
+        InferenceVcov::Hc0 => "HC0".to_owned(),
+        InferenceVcov::Cr0 => "CR0".to_owned(),
+        InferenceVcov::TwoWayCluster => "TwoWayCluster".to_owned(),
+        InferenceVcov::Hac(spec) => format!("HAC({})", spec.kernel),
+        InferenceVcov::DriscollKraay(spec) => format!("Driscoll-Kraay({})", spec.kernel),
+    }
+}
+
+fn report_is_regular(report: &EvidenceReport) -> bool {
+    match &report.method {
+        MethodEvidence::FirstOrder { status, .. } => *status == InferenceStatus::Ok,
+        MethodEvidence::Bootstrap { status, .. } => *status == BootstrapStatus::Ok,
+        MethodEvidence::Posterior { status, .. } => *status == PosteriorStatus::Ok,
+    }
+}
+
+fn report_is_unstable_denominator(report: &EvidenceReport) -> bool {
+    match &report.method {
+        MethodEvidence::FirstOrder { status, .. } => {
+            *status == InferenceStatus::UnstableDenominator
+        }
+        MethodEvidence::Bootstrap { status, .. } => *status == BootstrapStatus::UnstableDenominator,
+        MethodEvidence::Posterior { status, .. } => *status == PosteriorStatus::UnstableDenominator,
+    }
+}
+
+fn report_skewness_and_z0(report: &EvidenceReport) -> (Option<f64>, Option<f64>) {
+    match &report.method {
+        MethodEvidence::FirstOrder { .. } => (None, None),
+        MethodEvidence::Bootstrap {
+            replicate_skewness,
+            bca_z0,
+            ..
+        } => (*replicate_skewness, *bca_z0),
+        MethodEvidence::Posterior { draw_skewness, .. } => (*draw_skewness, None),
+    }
+}
+
+/// Compare inference for `estimate` across multiple first-order variance designs (`requests`)
+/// and optional paired `bootstrap` and/or Bayesian `posterior` estimates.
+///
+/// Requires at least 2 total evaluated designs (`requests.len() + bootstrap + posterior >= 2`).
+/// Baseline is `entries[0]`; `alpha` and `null` are taken from `requests[0]` when `requests`
+/// is non-empty (or default `alpha = 0.05`, `null = 0.0` otherwise).
+///
+/// # Errors
+///
+/// Returns [`SoError::InvalidInput`] if fewer than 2 total designs are provided, or
+/// propagates any validation/design/numerical error from [`Estimate::explain`],
+/// [`BootstrapEstimate::evidence`], or [`PosteriorEstimate::evidence`].
+pub fn compare_inference(
+    estimate: &Estimate,
+    requests: &[InferenceRequest],
+    bootstrap: Option<(&BootstrapEstimate, BootstrapCiMethod)>,
+    posterior: Option<(&PosteriorEstimate, PosteriorIntervalKind)>,
+) -> SoResult<InferenceComparison> {
+    let total_designs =
+        requests.len() + usize::from(bootstrap.is_some()) + usize::from(posterior.is_some());
+    if total_designs < 2 {
+        return Err(SoError::InvalidInput(format!(
+            "compare_inference requires at least 2 inference designs to compare, got {total_designs}"
+        )));
+    }
+
+    let (alpha, null) = if let Some(first) = requests.first() {
+        (first.alpha, first.null)
+    } else {
+        (0.05, 0.0)
+    };
+    let raw_level = 1.0 - alpha;
+    let level = if raw_level < 1.0 {
+        raw_level
+    } else {
+        1.0_f64.next_down()
+    };
+
+    let mut raw_reports: Vec<(String, EvidenceReport)> = Vec::with_capacity(total_designs);
+    for req in requests {
+        let rep = estimate.evidence(req)?;
+        raw_reports.push((first_order_design_label(req), rep));
+    }
+    if let Some((boot, ci_method)) = bootstrap {
+        let rep = boot.evidence(estimate.label(), ci_method, level)?;
+        raw_reports.push((format!("Bootstrap({ci_method:?})"), rep));
+    }
+    if let Some((post, interval_kind)) = posterior {
+        let rep = post.evidence(interval_kind, level)?;
+        raw_reports.push((format!("Posterior({interval_kind:?})"), rep));
+    }
+
+    let baseline_design = raw_reports[0].0.clone();
+    let base_est = raw_reports[0].1.estimate;
+    let base_se = raw_reports[0].1.std_error_or_sd;
+    let base_ci = raw_reports[0].1.interval;
+
+    let mut entries = Vec::with_capacity(raw_reports.len());
+    let mut max_se_ratio: Option<f64> = None;
+    let mut min_se_ratio: Option<f64> = None;
+    let mut min_iou: Option<f64> = None;
+    let mut max_abs_asym: Option<f64> = None;
+    let mut any_excludes = false;
+    let mut any_includes = false;
+    let mut any_regular = false;
+    let mut any_non_regular = false;
+    let mut any_unstable_denom = false;
+    let mut any_skew_or_asym_warning = false;
+
+    for (design_label, report) in raw_reports {
+        if report_is_regular(&report) {
+            any_regular = true;
+        } else {
+            any_non_regular = true;
+        }
+        if report_is_unstable_denominator(&report) {
+            any_unstable_denom = true;
+        }
+
+        let excludes_null = report.interval.map(|ci| {
+            let excl = !(ci.lower <= null && null <= ci.upper);
+            if excl {
+                any_excludes = true;
+            } else {
+                any_includes = true;
+            }
+            excl
+        });
+
+        let se_inflation_ratio = match (report.std_error_or_sd, base_se) {
+            (Some(se_d), Some(se_b)) if se_b > 0.0 && se_d >= 0.0 => {
+                let r = se_d / se_b;
+                r.is_finite().then_some(r)
+            }
+            _ => None,
+        };
+        if let Some(r) = se_inflation_ratio {
+            max_se_ratio = Some(max_se_ratio.map_or(r, |cur| cur.max(r)));
+            min_se_ratio = Some(min_se_ratio.map_or(r, |cur| cur.min(r)));
+        }
+        let variance_design_effect = se_inflation_ratio.map(|r| r * r).filter(|v| v.is_finite());
+
+        let ci_width_ratio = match (report.interval, base_ci) {
+            (Some(ci_d), Some(ci_b)) => {
+                let wd = ci_d.width();
+                let wb = ci_b.width();
+                if wb > 0.0 && wd >= 0.0 {
+                    let r = wd / wb;
+                    r.is_finite().then_some(r)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+
+        let ci_iou_vs_baseline = match (report.interval, base_ci) {
+            (Some(ci_d), Some(ci_b)) => {
+                let inter = (ci_d.upper.min(ci_b.upper) - ci_d.lower.max(ci_b.lower)).max(0.0);
+                let union = ci_d.upper.max(ci_b.upper) - ci_d.lower.min(ci_b.lower);
+                let iou = if union > 0.0 {
+                    (inter / union).clamp(0.0, 1.0)
+                } else if (ci_d.lower - ci_b.lower).abs() == 0.0 {
+                    1.0
+                } else {
+                    0.0
+                };
+                iou.is_finite().then_some(iou)
+            }
+            _ => None,
+        };
+        if let Some(iou) = ci_iou_vs_baseline {
+            min_iou = Some(min_iou.map_or(iou, |cur| cur.min(iou)));
+        }
+
+        let standardized_center_shift = match base_se {
+            Some(se_b) if se_b > 0.0 => {
+                let s = (report.estimate - base_est).abs() / se_b;
+                s.is_finite().then_some(s)
+            }
+            _ => None,
+        };
+
+        let (ci_bowley_asymmetry, ci_arm_ratio) =
+            ci_asymmetry_metrics(report.estimate, report.interval);
+        if let Some(asym) = ci_bowley_asymmetry {
+            let a = asym.abs();
+            max_abs_asym = Some(max_abs_asym.map_or(a, |cur| cur.max(a)));
+            if a > 0.20 {
+                any_skew_or_asym_warning = true;
+            }
+        }
+
+        let (skewness, bca_z0) = report_skewness_and_z0(&report);
+        if let Some(sk) = skewness
+            && sk.abs() > 0.5
+        {
+            any_skew_or_asym_warning = true;
+        }
+        if let Some(z0) = bca_z0
+            && z0.abs() > 0.25
+        {
+            any_skew_or_asym_warning = true;
+        }
+
+        entries.push(DesignDiscrepancyEntry {
+            design_label,
+            paradigm: report.paradigm,
+            estimate: report.estimate,
+            std_error_or_sd: report.std_error_or_sd,
+            interval: report.interval,
+            excludes_null,
+            se_inflation_ratio,
+            variance_design_effect,
+            ci_width_ratio,
+            ci_iou_vs_baseline,
+            standardized_center_shift,
+            ci_bowley_asymmetry,
+            ci_arm_ratio,
+            skewness,
+            report,
+        });
+    }
+
+    let rejection_discordance = any_excludes && any_includes;
+    let status_discordance = any_regular && any_non_regular;
+
+    let mut verified_checks = Vec::with_capacity(4);
+    let mut diagnostics = Vec::new();
+
+    // 1. SE inflation / deflation check
+    let se_flagged =
+        max_se_ratio.is_some_and(|r| r >= 1.5) || min_se_ratio.is_some_and(|r| r <= 0.5);
+    if se_flagged {
+        let msg = format!(
+            "substantial SE ratio departure across variance designs relative to `{baseline_design}` (min_ratio={:?}, max_ratio={:?})",
+            min_se_ratio, max_se_ratio
+        );
+        verified_checks.push(check(
+            "cluster_or_serial_se_inflation",
+            CheckOutcome::Warning,
+            msg.clone(),
+        ));
+        diagnostics.push(msg);
+    } else {
+        verified_checks.push(check(
+            "cluster_or_serial_se_inflation",
+            CheckOutcome::Passed,
+            format!(
+                "SE ratios across designs remain within [0.5, 1.5] of baseline `{baseline_design}` (min_ratio={:?}, max_ratio={:?})",
+                min_se_ratio, max_se_ratio
+            ),
+        ));
+    }
+
+    // 2. Decision discordance check
+    if rejection_discordance {
+        let msg = format!(
+            "inference decision discordance at null={null}, alpha={alpha}: some designs exclude the null while others contain it"
+        );
+        verified_checks.push(check(
+            "inference_decision_discordance",
+            CheckOutcome::Warning,
+            msg.clone(),
+        ));
+        diagnostics.push(msg);
+    } else {
+        verified_checks.push(check(
+            "inference_decision_discordance",
+            CheckOutcome::Passed,
+            format!(
+                "all designs with regular intervals agree on null exclusion at null={null}, alpha={alpha}"
+            ),
+        ));
+    }
+
+    // 3. Denominator / regularity status stability across designs
+    if status_discordance {
+        let outcome = if any_unstable_denom {
+            CheckOutcome::Withheld
+        } else {
+            CheckOutcome::Warning
+        };
+        let msg = "status discordance across designs: inference is regular under some designs but withheld/degenerate under others".to_owned();
+        verified_checks.push(check(
+            "denominator_stability_across_designs",
+            outcome,
+            msg.clone(),
+        ));
+        diagnostics.push(msg);
+    } else {
+        verified_checks.push(check(
+            "denominator_stability_across_designs",
+            CheckOutcome::Passed,
+            "all compared designs agree on regularity / denominator stability status".to_owned(),
+        ));
+    }
+
+    // 4. Skewness / interval asymmetry departure check
+    if any_skew_or_asym_warning {
+        let msg = format!(
+            "skewness or interval asymmetry departure detected (max_abs_ci_asymmetry={:?}); normal approximation may be asymmetric",
+            max_abs_asym
+        );
+        verified_checks.push(check(
+            "skewness_or_asymmetry_departure",
+            CheckOutcome::Warning,
+            msg.clone(),
+        ));
+        diagnostics.push(msg);
+    } else {
+        verified_checks.push(check(
+            "skewness_or_asymmetry_departure",
+            CheckOutcome::Passed,
+            "no material replicate/draw skewness or interval asymmetry detected across designs"
+                .to_owned(),
+        ));
+    }
+
+    Ok(InferenceComparison {
+        schema_version: COMPARISON_SCHEMA_VERSION,
+        label: estimate.label().to_owned(),
+        baseline_design,
+        alpha,
+        null,
+        max_se_inflation_ratio: max_se_ratio,
+        min_se_inflation_ratio: min_se_ratio,
+        min_ci_iou: min_iou,
+        max_abs_ci_asymmetry: max_abs_asym,
+        rejection_discordance,
+        status_discordance,
+        entries,
+        verified_checks,
         diagnostics,
     })
 }
@@ -948,6 +1519,9 @@ mod tests {
                     union_support_len: u1,
                     excluded_root_units: ex1,
                     union_active_clusters: c1,
+                    union_active_second_clusters: c2_1,
+                    union_active_intersections: ci_1,
+                    two_way_psd_clipped: cl_1,
                     time_periods: t1,
                     resolved_hac_bandwidth: bw1,
                     resolved_hac_max_lag: ml1,
@@ -963,6 +1537,9 @@ mod tests {
                     union_support_len: u2,
                     excluded_root_units: ex2,
                     union_active_clusters: c2,
+                    union_active_second_clusters: c2_2,
+                    union_active_intersections: ci_2,
+                    two_way_psd_clipped: cl_2,
                     time_periods: t2,
                     resolved_hac_bandwidth: bw2,
                     resolved_hac_max_lag: ml2,
@@ -978,6 +1555,9 @@ mod tests {
                 assert_eq!(u1, u2);
                 assert_eq!(ex1, ex2);
                 assert_eq!(c1, c2);
+                assert_eq!(c2_1, c2_2);
+                assert_eq!(ci_1, ci_2);
+                assert_eq!(cl_1, cl_2);
                 assert_eq!(t1, t2);
                 assert_opt_f64_ulp(*bw1, *bw2, "resolved_hac_bandwidth");
                 assert_eq!(ml1, ml2);
@@ -993,8 +1573,54 @@ mod tests {
                     assert_f64_ulp(a.threshold, e.threshold, "denom.threshold");
                 }
             }
-            (MethodEvidence::Bootstrap { .. }, MethodEvidence::Bootstrap { .. }) => {
-                assert_eq!(parsed.method, report.method);
+            (
+                MethodEvidence::Bootstrap {
+                    scheme: sc1,
+                    ci_method: cm1,
+                    status: st1,
+                    n_root: nr1,
+                    plan_units: pu1,
+                    active_clusters: ac1,
+                    n_replicates: rep1,
+                    seed: sd1,
+                    has_jackknife_acceleration: hj1,
+                    replicate_skewness: sk1,
+                    bca_z0: z1,
+                    bca_acceleration: acc1,
+                    ci_bowley_asymmetry: ba1,
+                    ci_arm_ratio: ar1,
+                },
+                MethodEvidence::Bootstrap {
+                    scheme: sc2,
+                    ci_method: cm2,
+                    status: st2,
+                    n_root: nr2,
+                    plan_units: pu2,
+                    active_clusters: ac2,
+                    n_replicates: rep2,
+                    seed: sd2,
+                    has_jackknife_acceleration: hj2,
+                    replicate_skewness: sk2,
+                    bca_z0: z2,
+                    bca_acceleration: acc2,
+                    ci_bowley_asymmetry: ba2,
+                    ci_arm_ratio: ar2,
+                },
+            ) => {
+                assert_eq!(sc1, sc2);
+                assert_eq!(cm1, cm2);
+                assert_eq!(st1, st2);
+                assert_eq!(nr1, nr2);
+                assert_eq!(pu1, pu2);
+                assert_eq!(ac1, ac2);
+                assert_eq!(rep1, rep2);
+                assert_eq!(sd1, sd2);
+                assert_eq!(hj1, hj2);
+                assert_opt_f64_ulp(*sk1, *sk2, "replicate_skewness");
+                assert_opt_f64_ulp(*z1, *z2, "bca_z0");
+                assert_opt_f64_ulp(*acc1, *acc2, "bca_acceleration");
+                assert_opt_f64_ulp(*ba1, *ba2, "ci_bowley_asymmetry");
+                assert_opt_f64_ulp(*ar1, *ar2, "ci_arm_ratio");
             }
             (
                 MethodEvidence::Posterior {
@@ -1009,6 +1635,9 @@ mod tests {
                     r_hat: rh1,
                     ess_bulk: eb1,
                     ess_tail: et1,
+                    draw_skewness: sk1,
+                    ci_bowley_asymmetry: ba1,
+                    ci_arm_ratio: ar1,
                 },
                 MethodEvidence::Posterior {
                     interval_kind: ik2,
@@ -1022,6 +1651,9 @@ mod tests {
                     r_hat: rh2,
                     ess_bulk: eb2,
                     ess_tail: et2,
+                    draw_skewness: sk2,
+                    ci_bowley_asymmetry: ba2,
+                    ci_arm_ratio: ar2,
                 },
             ) => {
                 assert_eq!(ik1, ik2);
@@ -1035,6 +1667,9 @@ mod tests {
                 assert_opt_f64_ulp(*rh1, *rh2, "r_hat");
                 assert_opt_f64_ulp(*eb1, *eb2, "ess_bulk");
                 assert_opt_f64_ulp(*et1, *et2, "ess_tail");
+                assert_opt_f64_ulp(*sk1, *sk2, "draw_skewness");
+                assert_opt_f64_ulp(*ba1, *ba2, "ci_bowley_asymmetry");
+                assert_opt_f64_ulp(*ar1, *ar2, "ci_arm_ratio");
             }
             _ => panic!("method variant mismatch across JSON round-trip"),
         }
@@ -1331,6 +1966,94 @@ mod tests {
                 .unwrap()
                 .detail,
             "alpha warning detail",
+        );
+    }
+
+    #[test]
+    fn compare_inference_schema_v2_discrepancy_metrics_and_checks() {
+        let n = 64usize;
+        let ids: Vec<i64> = (0..n).map(|i| (i as i64) + 1).collect();
+        let mut x = Vec::with_capacity(n);
+        let mut c1 = Vec::with_capacity(n);
+        let mut c2 = Vec::with_capacity(n);
+        for i in 0..n {
+            let g1 = i / 8;
+            let g2 = i % 8;
+            c1.push(g1 as i64);
+            c2.push(g2 as i64);
+            x.push(2.0 + 0.5 * (g1 as f64) - 0.3 * (g2 as f64) + 0.1 * ((i % 3) as f64));
+        }
+        let mean_x = x.iter().sum::<f64>() / (n as f64);
+        let contribs: Vec<f64> = x.iter().map(|&v| (v - mean_x) / (n as f64)).collect();
+        let sample = Sample::new(&ids, Some(&c1))
+            .unwrap()
+            .with_second_cluster(&c2)
+            .unwrap();
+        let est =
+            Estimate::from_contributions(&sample.rows(), mean_x, &contribs, "mean_x").unwrap();
+
+        let designs = [
+            InferenceRequest::new(InferenceVcov::Hc0),
+            InferenceRequest::new(InferenceVcov::Cr0),
+            InferenceRequest::new(InferenceVcov::TwoWayCluster),
+        ];
+        let cmp = est.compare_inference(&designs).unwrap();
+        assert_eq!(cmp.schema_version, COMPARISON_SCHEMA_VERSION);
+        assert_eq!(cmp.baseline_design, "HC0");
+        assert_eq!(cmp.entries.len(), 3);
+        let max_ratio = cmp.max_se_inflation_ratio.unwrap();
+        let min_ratio = cmp.min_se_inflation_ratio.unwrap();
+        assert!(max_ratio.is_finite() && max_ratio >= 1.0);
+        assert!(min_ratio.is_finite() && min_ratio <= max_ratio);
+        let min_iou = cmp.min_ci_iou.unwrap();
+        assert!(min_iou.is_finite() && (0.0..=1.0).contains(&min_iou));
+
+        for entry in &cmp.entries {
+            assert_strict_epistemic_and_json_contract(&entry.report);
+            assert!(entry.se_inflation_ratio.is_some());
+            assert!(entry.variance_design_effect.is_some());
+        }
+        assert!(
+            cmp.verified_checks
+                .iter()
+                .any(|c| c.code == "cluster_or_serial_se_inflation")
+        );
+        assert!(
+            cmp.verified_checks
+                .iter()
+                .any(|c| c.code == "inference_decision_discordance")
+        );
+        assert!(
+            cmp.verified_checks
+                .iter()
+                .any(|c| c.code == "denominator_stability_across_designs")
+        );
+        assert!(
+            cmp.verified_checks
+                .iter()
+                .any(|c| c.code == "skewness_or_asymmetry_departure")
+        );
+
+        let json = serde_json::to_string_pretty(&cmp).unwrap();
+        let roundtrip: InferenceComparison = serde_json::from_str(&json).unwrap();
+        assert_eq!(roundtrip, cmp);
+
+        // Two-way cluster evidence report must stay schema v1 and pass strict contract.
+        let tw_rep = est
+            .evidence(&InferenceRequest::new(InferenceVcov::TwoWayCluster))
+            .unwrap();
+        assert_strict_epistemic_and_json_contract(&tw_rep);
+        assert!(
+            tw_rep
+                .verified_checks
+                .iter()
+                .any(|c| c.code == "two_way_cluster_psd")
+        );
+        assert!(
+            tw_rep
+                .unverified_assumptions
+                .iter()
+                .any(|a| a.code == "two_way_cluster_independence_and_many_clusters")
         );
     }
 }

@@ -92,6 +92,13 @@ pub struct LeafInfo {
     pub active_clusters: Option<usize>,
     /// Optional producer-declared CR0 design restriction enforced lazily on CR0 requests.
     pub cr0_restriction: Option<Cr0Restriction>,
+    /// Distinct second-axis root clusters represented in this leaf's support, when attached.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_second_clusters: Option<usize>,
+    /// Optional producer-declared second-axis CR0 design restriction enforced lazily on
+    /// two-way cluster requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub second_cr0_restriction: Option<Cr0Restriction>,
 }
 
 fn empty_verified_checks() -> Arc<[VerifiedCheck]> {
@@ -164,6 +171,8 @@ enum LeafInfoState {
         selected_count: usize,
         active_clusters: Option<usize>,
         cr0_restriction: Option<Cr0Restriction>,
+        active_second_clusters: Option<usize>,
+        second_cr0_restriction: Option<Cr0Restriction>,
         contributions: Arc<Vec<f64>>,
         computed: OnceLock<LeafInfo>,
     },
@@ -179,6 +188,8 @@ impl LeafInfoState {
                 selected_count,
                 active_clusters,
                 cr0_restriction,
+                active_second_clusters,
+                second_cr0_restriction,
                 contributions,
                 computed,
             } => computed.get_or_init(|| {
@@ -194,6 +205,8 @@ impl LeafInfoState {
                     all_zero_contributions,
                     active_clusters: *active_clusters,
                     cr0_restriction: cr0_restriction.clone(),
+                    active_second_clusters: *active_second_clusters,
+                    second_cr0_restriction: second_cr0_restriction.clone(),
                 }
             }),
         }
@@ -227,6 +240,28 @@ impl LeafInfoState {
         }
     }
 
+    #[inline]
+    fn active_second_clusters(&self) -> Option<usize> {
+        match self {
+            Self::Eager(info) => info.active_second_clusters,
+            Self::Lazy {
+                active_second_clusters,
+                ..
+            } => *active_second_clusters,
+        }
+    }
+
+    #[inline]
+    fn second_cr0_restriction(&self) -> Option<&Cr0Restriction> {
+        match self {
+            Self::Eager(info) => info.second_cr0_restriction.as_ref(),
+            Self::Lazy {
+                second_cr0_restriction,
+                ..
+            } => second_cr0_restriction.as_ref(),
+        }
+    }
+
     fn with_merged_cr0_restriction(&self, restriction: Cr0Restriction) -> Self {
         match self {
             Self::Eager(info) => {
@@ -242,6 +277,8 @@ impl LeafInfoState {
                 selected_count,
                 active_clusters,
                 cr0_restriction,
+                active_second_clusters,
+                second_cr0_restriction,
                 contributions,
                 ..
             } => Self::Lazy {
@@ -249,6 +286,43 @@ impl LeafInfoState {
                 selected_count: *selected_count,
                 active_clusters: *active_clusters,
                 cr0_restriction: Some(merge_cr0_restriction(cr0_restriction.as_ref(), restriction)),
+                active_second_clusters: *active_second_clusters,
+                second_cr0_restriction: second_cr0_restriction.clone(),
+                contributions: Arc::clone(contributions),
+                computed: OnceLock::new(),
+            },
+        }
+    }
+
+    fn with_merged_second_cr0_restriction(&self, restriction: Cr0Restriction) -> Self {
+        match self {
+            Self::Eager(info) => {
+                let mut updated = info.clone();
+                updated.second_cr0_restriction = Some(merge_cr0_restriction(
+                    updated.second_cr0_restriction.as_ref(),
+                    restriction,
+                ));
+                Self::Eager(updated)
+            }
+            Self::Lazy {
+                label,
+                selected_count,
+                active_clusters,
+                cr0_restriction,
+                active_second_clusters,
+                second_cr0_restriction,
+                contributions,
+                ..
+            } => Self::Lazy {
+                label: label.clone(),
+                selected_count: *selected_count,
+                active_clusters: *active_clusters,
+                cr0_restriction: cr0_restriction.clone(),
+                active_second_clusters: *active_second_clusters,
+                second_cr0_restriction: Some(merge_cr0_restriction(
+                    second_cr0_restriction.as_ref(),
+                    restriction,
+                )),
                 contributions: Arc::clone(contributions),
                 computed: OnceLock::new(),
             },
@@ -293,6 +367,16 @@ impl LeafRecord {
     }
 
     #[inline]
+    pub(crate) fn active_second_clusters(&self) -> Option<usize> {
+        self.info.active_second_clusters()
+    }
+
+    #[inline]
+    pub(crate) fn second_cr0_restriction(&self) -> Option<&Cr0Restriction> {
+        self.info.second_cr0_restriction()
+    }
+
+    #[inline]
     pub(crate) fn is_upstream_pullback(&self) -> bool {
         self.is_upstream_pullback
     }
@@ -328,6 +412,11 @@ pub(crate) struct EstimateInner {
 impl EstimateInner {
     #[inline]
     pub(crate) fn sample(&self) -> &SampleInner {
+        &self.sample
+    }
+
+    #[inline]
+    pub(crate) fn sample_arc(&self) -> &Arc<SampleInner> {
         &self.sample
     }
 
@@ -375,6 +464,48 @@ impl EstimateInner {
     pub(crate) fn active_clusters(&self) -> Option<usize> {
         self.sample
             .count_clusters_in_indices(self.support.iter_ones())
+    }
+
+    #[inline]
+    pub(crate) fn active_second_clusters(&self) -> Option<usize> {
+        self.sample
+            .count_second_clusters_in_indices(self.support.iter_ones())
+    }
+
+    #[inline]
+    pub(crate) fn active_cluster_intersections(&self) -> Option<usize> {
+        self.sample
+            .count_cluster_intersections_in_indices(self.support.iter_ones())
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal constructor for joint linear_contrast preserving two-part precision and merged provenance"
+    )]
+    pub(crate) fn from_composed_parts(
+        sample: Arc<SampleInner>,
+        value: f64,
+        value_lo: f64,
+        value_err_bound: f64,
+        contributions: Vec<f64>,
+        support: Support,
+        leaves: Arc<[LeafRecord]>,
+        denominators: Arc<[Arc<EstimateInner>]>,
+        label: String,
+    ) -> Estimate {
+        Estimate {
+            inner: Arc::new(Self {
+                sample,
+                value,
+                value_lo,
+                value_err_bound,
+                contributions: Arc::new(contributions),
+                support,
+                leaves,
+                denominators,
+                label: Arc::from(label),
+            }),
+        }
     }
 }
 
@@ -967,6 +1098,24 @@ fn merge_leaf_info(existing: &LeafInfo, incoming: &LeafInfo) -> LeafInfo {
         (None, Some(b)) => Some(b),
         (None, None) => None,
     };
+    let active_second_clusters = match (
+        existing.active_second_clusters,
+        incoming.active_second_clusters,
+    ) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    let second_cr0_restriction = match (
+        &existing.second_cr0_restriction,
+        &incoming.second_cr0_restriction,
+    ) {
+        (None, None) => None,
+        (Some(prev), None) => Some(prev.clone()),
+        (None, Some(next)) => Some(next.clone()),
+        (Some(prev), Some(next)) => Some(merge_cr0_restriction(Some(prev), next.clone())),
+    };
     let selected_count = existing.selected_count.min(incoming.selected_count);
     LeafInfo {
         label: existing.label.clone(),
@@ -976,10 +1125,12 @@ fn merge_leaf_info(existing: &LeafInfo, incoming: &LeafInfo) -> LeafInfo {
         all_zero_contributions: existing.all_zero_contributions && incoming.all_zero_contributions,
         active_clusters,
         cr0_restriction,
+        active_second_clusters,
+        second_cr0_restriction,
     }
 }
 
-fn merge_leaves(lhs: &[LeafRecord], rhs: &[LeafRecord]) -> Arc<[LeafRecord]> {
+pub(crate) fn merge_leaves(lhs: &[LeafRecord], rhs: &[LeafRecord]) -> Arc<[LeafRecord]> {
     let mut merged = Vec::with_capacity(lhs.len() + rhs.len());
     merged.extend(lhs.iter().cloned());
     for incoming in rhs {
@@ -1024,7 +1175,7 @@ fn merge_leaves(lhs: &[LeafRecord], rhs: &[LeafRecord]) -> Arc<[LeafRecord]> {
     Arc::from(merged)
 }
 
-fn merge_denominators(
+pub(crate) fn merge_denominators(
     lhs: &[Arc<EstimateInner>],
     rhs: &[Arc<EstimateInner>],
     extra: Option<&Arc<EstimateInner>>,
@@ -1641,7 +1792,7 @@ impl Estimate {
         let max_abs = validate_signed_and_max_abs(signed.as_slice())?;
 
         let n_root = rows.n_root();
-        let (contributions, support, active_clusters) = match &rows.order {
+        let (contributions, support, active_clusters, active_second_clusters) = match &rows.order {
             RowOrder::Identity => {
                 let vec = match signed {
                     LeafSigned::Owned(v) => v,
@@ -1651,6 +1802,7 @@ impl Estimate {
                     Arc::new(vec),
                     Support::full(n_root),
                     rows.sample.n_clusters(),
+                    rows.sample.n_second_clusters(),
                 )
             }
             RowOrder::Mapped(indices) => {
@@ -1668,7 +1820,15 @@ impl Estimate {
                 let active_clusters = rows
                     .sample
                     .count_clusters_in_indices(indices.iter().copied());
-                (Arc::new(scattered), support, active_clusters)
+                let active_second_clusters = rows
+                    .sample
+                    .count_second_clusters_in_indices(indices.iter().copied());
+                (
+                    Arc::new(scattered),
+                    support,
+                    active_clusters,
+                    active_second_clusters,
+                )
             }
         };
 
@@ -1688,6 +1848,8 @@ impl Estimate {
                 all_zero_contributions,
                 active_clusters,
                 cr0_restriction: None,
+                active_second_clusters,
+                second_cr0_restriction: None,
             })
         } else {
             LeafInfoState::Lazy {
@@ -1695,6 +1857,8 @@ impl Estimate {
                 selected_count: m,
                 active_clusters,
                 cr0_restriction: None,
+                active_second_clusters,
+                second_cr0_restriction: None,
                 contributions: Arc::clone(&contributions),
                 computed: OnceLock::new(),
             }
@@ -1723,14 +1887,25 @@ impl Estimate {
         })
     }
 
-    fn attach_cr0_restriction(&self, restriction: Cr0Restriction, op: &str) -> SoResult<Self> {
+    fn attach_cr0_restriction(
+        &self,
+        restriction: Cr0Restriction,
+        second_axis: bool,
+        op: &str,
+    ) -> SoResult<Self> {
         if self.inner.leaves.len() != 1 || !self.inner.denominators.is_empty() {
             return Err(SoError::InvalidInput(format!(
                 "Estimate::{op} applies only to a single leaf estimate"
             )));
         }
         let existing = &self.inner.leaves[0];
-        let updated_info = existing.info.with_merged_cr0_restriction(restriction);
+        let updated_info = if second_axis {
+            existing
+                .info
+                .with_merged_second_cr0_restriction(restriction)
+        } else {
+            existing.info.with_merged_cr0_restriction(restriction)
+        };
         let updated_leaf = LeafRecord {
             identity: Arc::clone(&existing.identity),
             info: Arc::new(updated_info),
@@ -1757,11 +1932,9 @@ impl Estimate {
     /// restriction (for example, a regression contrast whose estimability depends structurally
     /// on a single cluster).
     ///
-    /// The restriction is enforced lazily only when CR0 inference or explanation is requested
-    /// (returning [`SoError::InsufficientObservations`]); point values and HC0 inference remain
-    /// available. Attaching multiple restrictions to the same leaf preserves the stricter
-    /// priority lattice: structural cluster-support failure (with smaller `effective_clusters`)
-    /// always takes precedence over numerical uncertainty regardless of attachment order.
+    /// The restriction is enforced lazily only when CR0 or two-way cluster inference or
+    /// explanation is requested (returning [`SoError::InsufficientObservations`]); point
+    /// values and HC0 inference remain available.
     ///
     /// # Errors
     ///
@@ -1782,18 +1955,13 @@ impl Estimate {
                 reason: reason.into(),
                 kind: Cr0RestrictionKind::InsufficientIndependentClusters { effective_clusters },
             },
+            false,
             "with_cr0_restriction",
         )
     }
 
     /// Return a new leaf [`Estimate`] recording that one-way CR0 leave-one-cluster-out
     /// estimability could not be resolved numerically.
-    ///
-    /// Enforced lazily only when CR0 inference or explanation is requested (returning
-    /// [`SoError::NumericalInstability`]), leaving point estimates and HC0 unaffected and
-    /// never fabricating an effective cluster count. Structural cluster-support failures on
-    /// the same leaf or any participating leaf always take precedence over numerical
-    /// uncertainty regardless of attachment order.
     ///
     /// # Errors
     ///
@@ -1805,7 +1973,57 @@ impl Estimate {
                 reason: reason.into(),
                 kind: Cr0RestrictionKind::NumericalUncertainty,
             },
+            false,
             "with_cr0_numerical_uncertainty",
+        )
+    }
+
+    /// Return a new leaf [`Estimate`] carrying a producer-declared structural second-axis
+    /// cluster restriction enforced lazily on [`crate::InferenceVcov::TwoWayCluster`] requests.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::InvalidInput`] if called on a composite estimate with more or fewer
+    /// than one leaf, or if `effective_clusters >= 2`.
+    pub fn with_second_cr0_restriction(
+        &self,
+        reason: impl Into<String>,
+        effective_clusters: usize,
+    ) -> SoResult<Self> {
+        if effective_clusters >= 2 {
+            return Err(SoError::InvalidInput(format!(
+                "Estimate::with_second_cr0_restriction requires effective_clusters < 2, got {effective_clusters}"
+            )));
+        }
+        self.attach_cr0_restriction(
+            Cr0Restriction {
+                reason: reason.into(),
+                kind: Cr0RestrictionKind::InsufficientIndependentClusters { effective_clusters },
+            },
+            true,
+            "with_second_cr0_restriction",
+        )
+    }
+
+    /// Return a new leaf [`Estimate`] recording that second-axis leave-one-cluster-out
+    /// estimability could not be resolved numerically (enforced lazily on
+    /// [`crate::InferenceVcov::TwoWayCluster`] requests).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::InvalidInput`] if called on a composite estimate with more or fewer
+    /// than one leaf.
+    pub fn with_second_cr0_numerical_uncertainty(
+        &self,
+        reason: impl Into<String>,
+    ) -> SoResult<Self> {
+        self.attach_cr0_restriction(
+            Cr0Restriction {
+                reason: reason.into(),
+                kind: Cr0RestrictionKind::NumericalUncertainty,
+            },
+            true,
+            "with_second_cr0_numerical_uncertainty",
         )
     }
 
@@ -2997,6 +3215,21 @@ impl Estimate {
         Ok(self.explain(request)?.to_evidence_report())
     }
 
+    /// Compare inference across two or more variance designs (`requests`), producing a
+    /// structured [`crate::evidence::InferenceComparison`] (`COMPARISON_SCHEMA_VERSION = 2`)
+    /// with SE inflation ratios, variance design effects, CI overlap (IoU), and discordance checks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::InvalidInput`] if `requests.len() < 2`, or propagates any
+    /// validation/numerical error from [`Estimate::explain`].
+    pub fn compare_inference(
+        &self,
+        requests: &[InferenceRequest],
+    ) -> SoResult<crate::evidence::InferenceComparison> {
+        crate::evidence::compare_inference(self, requests, None, None)
+    }
+
     /// Return the scalar point estimate.
     #[inline]
     #[must_use]
@@ -3030,6 +3263,20 @@ impl Estimate {
     #[must_use]
     pub fn active_clusters(&self) -> Option<usize> {
         self.inner.active_clusters()
+    }
+
+    /// Return the number of distinct second-axis root clusters represented on the union support,
+    /// or `None` if the root sample has no second cluster axis.
+    #[must_use]
+    pub fn active_second_clusters(&self) -> Option<usize> {
+        self.inner.active_second_clusters()
+    }
+
+    /// Return the number of distinct `(c1, c2)` cluster intersections represented on the union
+    /// support, or `None` if the root sample has no second cluster axis.
+    #[must_use]
+    pub fn active_cluster_intersections(&self) -> Option<usize> {
+        self.inner.active_cluster_intersections()
     }
 
     /// Iterate over the participating leaf metadata entries (deduplicated by identity).

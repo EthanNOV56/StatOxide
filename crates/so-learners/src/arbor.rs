@@ -9,6 +9,7 @@ use arborsum_core::{
     TreeEnsemble,
 };
 use arborsum_forest::ForestLeafMembership;
+use arborsum_gbdt::GbdtModel;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use so_core::{SoError, SoResult};
@@ -99,7 +100,7 @@ pub(crate) fn feature_block<'a>(
         .map_err(map_error)
 }
 
-/// Evaluate a scalar-output [`TreeEnsemble`] over `x`, using pool-free sequential
+/// Evaluate a scalar- or multi-output [`TreeEnsemble`] over `x`, using pool-free sequential
 /// `predict_block_seq_into` when work is small or single-threaded (zero `ThreadPool::new(1)`).
 pub(crate) fn predict_ensemble_raw(
     context: &str,
@@ -113,14 +114,20 @@ pub(crate) fn predict_ensemble_raw(
     }
     let mut scratch = Vec::new();
     let block = feature_block(context, x, None, &mut scratch)?;
-    let work = n.saturating_mul(ensemble.num_trees().max(1));
+    let num_outputs = ensemble.num_outputs();
+    let work = n
+        .saturating_mul(ensemble.num_trees().max(1))
+        .saturating_mul(num_outputs.max(1));
     let threads = if work < PREDICT_PARALLEL_WORK {
         1
     } else {
         arbor_threads()
     };
     if threads == 1 {
-        let mut out = vec![0.0_f64; n];
+        let len = n.checked_mul(num_outputs).ok_or_else(|| {
+            SoError::InvalidInput(format!("{context}: n_rows * num_outputs overflow"))
+        })?;
+        let mut out = vec![0.0_f64; len];
         ensemble
             .predict_block_seq_into(block, raw_margin, &mut out)
             .map_err(|e| arbor_err(context, e))?;
@@ -179,6 +186,81 @@ pub(crate) fn scale_nonneg_pow2(value: f64, exp: i32) -> f64 {
     }
     let scaled = scale_by_pow2_exp(value, exp);
     if scaled.is_finite() { scaled } else { f64::MAX }
+}
+
+/// Scale a non-negative hyperparameter by a positive finite multiplier `factor`, preserving exact
+/// `0.0` and saturating cleanly to `f64::MAX` on overflow.
+#[inline]
+pub(crate) fn scale_nonneg_factor(value: f64, factor: f64) -> f64 {
+    if value == 0.0 {
+        return 0.0;
+    }
+    let scaled = value * factor;
+    if scaled.is_finite() { scaled } else { f64::MAX }
+}
+
+/// Per-output-channel affine rescaling rule mapping internal `arborsum-shap` attributions
+/// (in conditioned target units) back into user-facing raw-margin units without losing
+/// local accuracy (efficiency) or pairwise interaction symmetry.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ShapChannelScale {
+    /// Dyadic exponent `-y_exp` applied to attributions, interactions, and base value (`0` for
+    /// dimensionless log-link / classification / survival channels).
+    pub(crate) pow2_exp: i32,
+    /// Additive location shift `c` applied to `base_value` only (`0.0` for log-link / class / surv).
+    pub(crate) shift: f64,
+    /// Log-link exponent `k_y` subtracting `(k_y as f64) * LN_2` from `base_value` only.
+    pub(crate) log_shift_exp: i32,
+}
+
+impl ShapChannelScale {
+    pub(crate) const IDENTITY: Self = Self {
+        pow2_exp: 0,
+        shift: 0.0,
+        log_shift_exp: 0,
+    };
+
+    #[inline]
+    pub(crate) fn from_affine(cond: TargetConditioner) -> Self {
+        Self {
+            pow2_exp: -cond.y_exp,
+            shift: cond.shift,
+            log_shift_exp: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn from_log_link(y_exp: i32) -> Self {
+        Self {
+            pow2_exp: 0,
+            shift: 0.0,
+            log_shift_exp: y_exp,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn scale_attribution(self, v: f64) -> f64 {
+        if self.pow2_exp == 0 {
+            v
+        } else {
+            scale_by_pow2_exp(v, self.pow2_exp)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn scale_base_value(self, raw_base: f64) -> f64 {
+        if self.log_shift_exp != 0 {
+            raw_base - (self.log_shift_exp as f64) * std::f64::consts::LN_2
+        } else if self.pow2_exp == 0 && self.shift == 0.0 {
+            raw_base
+        } else {
+            let cond = TargetConditioner {
+                shift: self.shift,
+                y_exp: -self.pow2_exp,
+            };
+            cond.denormalize(raw_base)
+        }
+    }
 }
 
 /// Output of [`condition_weights_pow2`]: power-of-two weight exponent, optional active-row
@@ -356,6 +438,83 @@ impl TargetConditioner {
         (Self { shift, y_exp }, false)
     }
 
+    /// Construct a zero-shift dyadic conditioner for Class C log-link GLMs (`Poisson`, `Tweedie`,
+    /// `Gamma`). Identity whenever the weighted training mean lies in `[1e-15, 1e15]`, preventing
+    /// `±50` clamp saturation only on extreme scales while preserving 0-ULP LightGBM/XGBoost parity.
+    /// Returns `(conditioner, is_constant, y_first)`.
+    pub(crate) fn from_positive_log_link(y: &[f64], weights: Option<&[f64]>) -> (Self, bool, f64) {
+        let first = y[0];
+        let mut is_const = true;
+        let mut sum_wy = 0.0_f64;
+        let mut sum_w = 0.0_f64;
+        for (i, &v) in y.iter().enumerate() {
+            if v != first {
+                is_const = false;
+            }
+            let wi = weights.map_or(1.0, |w| w[i]);
+            if wi > 0.0 {
+                sum_wy += wi * v;
+                sum_w += wi;
+            }
+        }
+        let mean_y = if sum_w > 0.0 {
+            let m = sum_wy / sum_w;
+            if m.is_finite() && m > 0.0 {
+                m
+            } else {
+                // Extreme target sum overflowed `sum_wy`; fall back to max positive target scale.
+                y.iter().copied().fold(0.0_f64, f64::max)
+            }
+        } else {
+            first.abs()
+        };
+        let y_exp = if (1e-15..=1e15).contains(&mean_y) {
+            0
+        } else if mean_y > 0.0 {
+            -pow2_exponent(mean_y)
+        } else {
+            0
+        };
+        (Self { shift: 0.0, y_exp }, is_const, first)
+    }
+
+    /// Construct a variance-locked conditioner for Class D `NormalNll` (`[mu, log_sigma]`).
+    /// Preserves location shift `c` (eliminating Sterbenz cancellation) while locking `y_exp = 0`
+    /// whenever `max_i |y_i - c| in [1e-5, 1e5]` so shared scalar regularization has zero
+    /// inter-channel distortion.
+    pub(crate) fn from_normal_nll(y: &[f64], weights: Option<&[f64]>) -> (Self, bool) {
+        let (base, is_const) = Self::from_targets(y, weights);
+        if is_const {
+            return (
+                Self {
+                    shift: base.shift,
+                    y_exp: 0,
+                },
+                true,
+            );
+        }
+        let shift = base.shift;
+        let max_dev = y.iter().fold(0.0_f64, |acc, &v| {
+            let d = (v - shift).abs();
+            if d.is_finite() {
+                acc.max(d)
+            } else {
+                acc.max((0.5 * v - 0.5 * shift).abs() * 2.0)
+            }
+        });
+        if max_dev == 0.0 {
+            return (Self { shift, y_exp: 0 }, true);
+        }
+        let y_exp = if (1e-5..=1e5).contains(&max_dev) {
+            0
+        } else if max_dev.is_finite() {
+            -pow2_exponent(max_dev)
+        } else {
+            base.y_exp
+        };
+        (Self { shift, y_exp }, false)
+    }
+
     #[inline]
     pub(crate) fn is_identity(self) -> bool {
         self.shift == 0.0 && self.y_exp == 0
@@ -434,6 +593,57 @@ pub(crate) mod arbor_ensemble_serde {
     ) -> Result<TreeEnsemble, D::Error> {
         let bytes = Vec::<u8>::deserialize(deserializer)?;
         TreeEnsemble::from_arbor_bytes(&bytes).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Shared serde bridge persisting a boxed [`GbdtModel`] as `.arbor` v3 binary bytes (preserving
+/// fitted [`arborsum_core::BinMappers`], config, and [`TreeEnsemble`] without duplication).
+pub(crate) mod arbor_gbdt_model_serde {
+    use arborsum_gbdt::GbdtModel;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub(crate) fn serialize<S: Serializer>(
+        model: &GbdtModel,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        model.to_arbor_bytes().serialize(serializer)
+    }
+
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Box<GbdtModel>, D::Error> {
+        let bytes = Vec::<u8>::deserialize(deserializer)?;
+        GbdtModel::from_arbor_bytes(&bytes)
+            .map(Box::new)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+/// Single-copy storage for fitted GBDT models (preserving full [`GbdtModel`] with `BinMappers`
+/// for `fit_continue`) vs 0-tree constant-target shortcuts.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) enum GbdtStorage {
+    /// Standard fitted `arborsum-gbdt` model (owns its [`TreeEnsemble`] and [`arborsum_core::BinMappers`]).
+    Fitted(#[serde(with = "arbor_gbdt_model_serde")] Box<GbdtModel>),
+    /// Zero-tree constant-target shortcut ensemble.
+    Constant(#[serde(with = "arbor_ensemble_serde")] TreeEnsemble),
+}
+
+impl GbdtStorage {
+    #[inline]
+    pub(crate) fn ensemble(&self) -> &TreeEnsemble {
+        match self {
+            Self::Fitted(model) => model.ensemble(),
+            Self::Constant(ensemble) => ensemble,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn gbdt_model(&self) -> Option<&GbdtModel> {
+        match self {
+            Self::Fitted(model) => Some(model.as_ref()),
+            Self::Constant(_) => None,
+        }
     }
 }
 

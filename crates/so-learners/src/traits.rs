@@ -215,9 +215,12 @@ impl LearnerSpec {
                 Ok(Box::new(RandomForestRegressorFactory::new(reg_cfg)))
             }
             Self::HistGbdt(cfg) => {
-                if matches!(cfg.loss, GbdtLoss::LogLoss) {
+                if matches!(
+                    cfg.loss,
+                    GbdtLoss::LogLoss | GbdtLoss::MulticlassSoftmax { .. }
+                ) {
                     return Err(SoError::UnsupportedOperation(
-                        "LearnerSpec::HistGbdt with GbdtLoss::LogLoss is a classifier; use Squared, Huber, or Quantile for regression"
+                        "LearnerSpec::HistGbdt with LogLoss or MulticlassSoftmax is a classifier; use a regression loss for into_regressor()"
                             .to_owned(),
                     ));
                 }

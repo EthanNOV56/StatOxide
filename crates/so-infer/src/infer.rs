@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::f64::consts::{FRAC_1_SQRT_2, LN_2};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use so_core::{ConfInt, HacKernel, SoError, SoResult, VcovKind, validate_finite_slice};
@@ -11,15 +12,17 @@ use so_special::{NeumaierSum, erfc, log_norm_sf, ndtri_exp, norm_isf};
 use crate::estimate::{EstimateInner, LeafInfo, LeafRecord};
 use crate::evidence::{CheckOutcome, EvidenceReport, UnverifiedAssumption, VerifiedCheck};
 use crate::reduce::{
-    ClusterScratch, HAC_STREAM_MAX_LAG, HacReductionMeta, exact_pow2_scale,
+    ClusterScratch, HAC_STREAM_MAX_LAG, HacReductionMeta, TwoWayReductionMeta, exact_pow2_scale,
     fixed_hac_bandwidth_and_lag, reduce_hac_1d_normalized, reduce_hac_1d_normalized_exact,
-    reduce_hac_1d_streaming, reduce_hac_1d_streaming_l0, reduce_se_inner, reduce_se_with_meta,
-    validate_design_inner, validate_hac_spec_for_periods,
+    reduce_hac_1d_streaming, reduce_hac_1d_streaming_l0, reduce_se_inner_with_policy,
+    reduce_se_with_meta_and_policy, validate_design_inner, validate_hac_spec_for_periods,
 };
 
 const REFERENCE_LAW: &str = "asymptotic normal (pointwise, two-sided, first-order)";
 const CORRECTION_HC0: &str = "none (raw HC0; no finite-sample adjustment)";
 const CORRECTION_CR0: &str = "none (raw one-way CR0; no finite-sample adjustment)";
+const CORRECTION_TWO_WAY_CLUSTER: &str =
+    "none (raw two-way Cameron-Gelbach-Miller CR0; no finite-sample adjustment)";
 const CORRECTION_HAC: &str = "none (raw HAC; no finite-sample adjustment)";
 const CORRECTION_DRISCOLL_KRAAY: &str = "none (raw Driscoll-Kraay; no finite-sample adjustment)";
 
@@ -96,6 +99,24 @@ impl HacSpec {
     }
 }
 
+/// Positive-semidefinite (PSD) handling policy for Cameron–Gelbach–Miller (2011) two-way
+/// cluster covariance matrices $V_{12}^{\text{raw}} = V_1 + V_2 - V_{1 \cap 2}$.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TwoWayPsdPolicy {
+    /// Spectral zero-floor $V^+ = U \max(\Lambda, 0) U^\top$ plus an explicit diagnostic
+    /// warning when $\lambda_{\min} < -\tau_{\text{psd}}$ (default; matches R `fixest` and
+    /// `sandwich::vcovCL(..., fix = TRUE)`).
+    #[default]
+    ClipZero,
+    /// Return raw unclipped $V_1 + V_2 - V_{1 \cap 2}$ in `EstimateVec::vcov_with_policy`
+    /// (matches R `sandwich::vcovCL(..., fix = FALSE)`), while rejecting negative variance
+    /// or indefinite covariance in SE/Wald/CI reductions with [`SoError::NumericalInstability`].
+    RawUnclipped,
+    /// Fail closed with [`SoError::NumericalInstability`] whenever $\lambda_{\min} < -\tau_{\text{psd}}$.
+    StrictReject,
+}
+
 /// Supported variance designs for first-order inference on an [`crate::Estimate`].
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -104,6 +125,9 @@ pub enum InferenceVcov {
     Hc0,
     /// One-way cluster-robust variance (`CR0`), no small-sample scaling.
     Cr0,
+    /// Cameron–Gelbach–Miller (2011) two-way cluster-robust variance ($V_1 + V_2 - V_{1 \cap 2}$),
+    /// no small-sample scaling.
+    TwoWayCluster,
     /// Composable 1D heteroskedasticity- and autocorrelation-consistent variance (`HAC`)
     /// over a regular contiguous root [`crate::Sample::with_time_axis`] with unique timestamps.
     Hac(HacSpec),
@@ -121,26 +145,30 @@ impl InferenceVcov {
         match self {
             Self::Hc0 => "HC0",
             Self::Cr0 => "CR0",
+            Self::TwoWayCluster => "TwoWayCluster",
             Self::Hac(_) => "HAC",
             Self::DriscollKraay(_) => "Driscoll-Kraay",
         }
     }
 }
 
-/// Request configuring variance design, significance level, and two-sided point null
-/// for [`crate::Estimate::infer`] and [`crate::Estimate::explain`].
+/// Request configuring variance design, significance level, two-sided point null, and
+/// two-way cluster PSD policy for [`crate::Estimate::infer`] and [`crate::Estimate::explain`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct InferenceRequest {
-    /// Requested variance estimator (`Hc0`, `Cr0`, `Hac`, or `DriscollKraay`).
+    /// Requested variance estimator (`Hc0`, `Cr0`, `TwoWayCluster`, `Hac`, or `DriscollKraay`).
     pub vcov: InferenceVcov,
     /// Two-sided significance level in `(0, 1)` (default `0.05`).
     pub alpha: f64,
     /// Hypothesized two-sided point null $h_0$ (default `0.0`).
     pub null: f64,
+    /// PSD projection policy for [`InferenceVcov::TwoWayCluster`] (default [`TwoWayPsdPolicy::ClipZero`]).
+    pub psd_policy: TwoWayPsdPolicy,
 }
 
 impl InferenceRequest {
-    /// Create a request with explicit variance design and defaults `alpha = 0.05`, `null = 0.0`.
+    /// Create a request with explicit variance design and defaults `alpha = 0.05`, `null = 0.0`,
+    /// `psd_policy = TwoWayPsdPolicy::ClipZero`.
     #[inline]
     #[must_use]
     pub const fn new(vcov: InferenceVcov) -> Self {
@@ -148,6 +176,7 @@ impl InferenceRequest {
             vcov,
             alpha: 0.05,
             null: 0.0,
+            psd_policy: TwoWayPsdPolicy::ClipZero,
         }
     }
 
@@ -212,6 +241,14 @@ impl InferenceRequest {
     #[must_use]
     pub const fn with_null(mut self, null: f64) -> Self {
         self.null = null;
+        self
+    }
+
+    /// Set the PSD projection policy for [`InferenceVcov::TwoWayCluster`].
+    #[inline]
+    #[must_use]
+    pub const fn with_psd_policy(mut self, psd_policy: TwoWayPsdPolicy) -> Self {
+        self.psd_policy = psd_policy;
         self
     }
 }
@@ -293,6 +330,9 @@ pub(crate) struct FirstOrderEvidenceSnapshot {
     pub(crate) status: InferenceStatus,
     pub(crate) std_error: Option<f64>,
     pub(crate) conf_int: Option<ConfInt>,
+    pub(crate) union_active_second_clusters: Option<usize>,
+    pub(crate) union_active_intersections: Option<usize>,
+    pub(crate) two_way_psd_clipped: Option<bool>,
     pub(crate) time_periods: Option<usize>,
     pub(crate) resolved_hac_bandwidth: Option<f64>,
     pub(crate) resolved_hac_max_lag: Option<usize>,
@@ -354,53 +394,53 @@ impl Explanation {
     }
 }
 
-fn validate_request(req: &InferenceRequest) -> SoResult<f64> {
-    if !req.alpha.is_finite() {
+pub(crate) fn validate_alpha_z_crit(alpha: f64) -> SoResult<f64> {
+    if !alpha.is_finite() {
         return Err(SoError::NonFiniteInput {
             name: "alpha".to_owned(),
             index: 0,
         });
     }
-    if req.alpha <= 0.0 || req.alpha >= 1.0 {
+    if alpha <= 0.0 || alpha >= 1.0 {
         return Err(SoError::InvalidInput(format!(
-            "InferenceRequest::alpha must lie strictly in (0, 1), got {}",
-            req.alpha
+            "InferenceRequest::alpha must lie strictly in (0, 1), got {alpha}"
         )));
     }
+    let half = alpha * 0.5;
+    let z = if half >= f64::MIN_POSITIVE {
+        norm_isf(half)
+    } else {
+        -ndtri_exp(alpha.ln() - LN_2)
+    };
+    if !z.is_finite() || z <= 0.0 {
+        return Err(SoError::NumericalInstability(format!(
+            "could not compute finite positive normal critical value for alpha={alpha:e}"
+        )));
+    }
+    Ok(z)
+}
+
+pub(crate) fn validate_request(req: &InferenceRequest) -> SoResult<f64> {
+    let z = validate_alpha_z_crit(req.alpha)?;
     if !req.null.is_finite() {
         return Err(SoError::NonFiniteInput {
             name: "null".to_owned(),
             index: 0,
         });
     }
-
-    // Positive two-sided normal critical value z = Phi^{-1}(1 - alpha/2) = -Phi^{-1}(alpha/2).
-    // Use `norm_isf(alpha * 0.5)` in normal range and `-ndtri_exp(ln(alpha) - ln(2))` when
-    // `alpha * 0.5` enters the subnormal range or underflows to 0.
-    let half = req.alpha * 0.5;
-    let z = if half >= f64::MIN_POSITIVE {
-        norm_isf(half)
-    } else {
-        -ndtri_exp(req.alpha.ln() - LN_2)
-    };
-    if !z.is_finite() || z <= 0.0 {
-        return Err(SoError::NumericalInstability(format!(
-            "could not compute finite positive normal critical value for alpha={:e}",
-            req.alpha
-        )));
-    }
     Ok(z)
 }
 
-fn evaluate_denominators(
-    inner: &EstimateInner,
+pub(crate) fn evaluate_denominators_slice(
+    denominators: &[Arc<EstimateInner>],
     vcov: InferenceVcov,
+    psd_policy: TwoWayPsdPolicy,
     z_crit: f64,
     scratch: &mut ClusterScratch,
 ) -> SoResult<Vec<DenominatorCheck>> {
-    let mut checks = Vec::with_capacity(inner.denominators().len());
-    for denom in inner.denominators() {
-        let denom_se = reduce_se_inner(denom, vcov, scratch)?;
+    let mut checks = Vec::with_capacity(denominators.len());
+    for denom in denominators {
+        let denom_se = reduce_se_inner_with_policy(denom, vcov, psd_policy, scratch)?;
         let threshold = z_crit * denom_se;
         if !threshold.is_finite() {
             return Err(SoError::NumericalInstability(format!(
@@ -439,6 +479,16 @@ fn evaluate_denominators(
         });
     }
     Ok(checks)
+}
+
+fn evaluate_denominators(
+    inner: &EstimateInner,
+    vcov: InferenceVcov,
+    psd_policy: TwoWayPsdPolicy,
+    z_crit: f64,
+    scratch: &mut ClusterScratch,
+) -> SoResult<Vec<DenominatorCheck>> {
+    evaluate_denominators_slice(inner.denominators(), vcov, psd_policy, z_crit, scratch)
 }
 
 /// Compute `z = ((est_hi + est_lo) - null) / se` without losing low-order scalar bits or
@@ -482,6 +532,7 @@ struct EvaluatedInference {
     inference: Inference,
     union_active_clusters: Option<usize>,
     hac_meta: Option<HacReductionMeta>,
+    two_way_meta: Option<TwoWayReductionMeta>,
 }
 
 fn evaluate_inference(
@@ -492,7 +543,8 @@ fn evaluate_inference(
     let union_active_clusters = validate_design_inner(inner, req.vcov)?;
 
     let mut scratch = ClusterScratch::default();
-    let denominator_checks = evaluate_denominators(inner, req.vcov, z_crit, &mut scratch)?;
+    let denominator_checks =
+        evaluate_denominators(inner, req.vcov, req.psd_policy, z_crit, &mut scratch)?;
 
     let mut diagnostics = Vec::new();
     let unstable_labels: Vec<&str> = denominator_checks
@@ -528,10 +580,20 @@ fn evaluate_inference(
             },
             union_active_clusters,
             hac_meta: None,
+            two_way_meta: None,
         });
     }
 
-    let (se, hac_meta) = reduce_se_with_meta(inner, req.vcov, &mut scratch)?;
+    let (se, hac_meta, two_way_meta) =
+        reduce_se_with_meta_and_policy(inner, req.vcov, req.psd_policy, &mut scratch)?;
+    if let Some(tw) = two_way_meta
+        && tw.was_clipped
+    {
+        diagnostics.push(format!(
+            "TwoWayCluster raw CGM variance was negative ({:.6e}); floored to 0.0 under TwoWayPsdPolicy::ClipZero, interval and test withheld",
+            tw.raw_var
+        ));
+    }
     let inference = finish_inference_from_se_validated(
         inner.value(),
         inner.value_lo(),
@@ -547,6 +609,7 @@ fn evaluate_inference(
         inference,
         union_active_clusters,
         hac_meta,
+        two_way_meta,
     })
 }
 
@@ -780,6 +843,7 @@ pub(crate) fn run_explain(inner: &EstimateInner, req: &InferenceRequest) -> SoRe
     let correction_policy = match req.vcov {
         InferenceVcov::Hc0 => CORRECTION_HC0,
         InferenceVcov::Cr0 => CORRECTION_CR0,
+        InferenceVcov::TwoWayCluster => CORRECTION_TWO_WAY_CLUSTER,
         InferenceVcov::Hac(_) => CORRECTION_HAC,
         InferenceVcov::DriscollKraay(_) => CORRECTION_DRISCOLL_KRAAY,
     };
@@ -799,12 +863,23 @@ pub(crate) fn run_explain(inner: &EstimateInner, req: &InferenceRequest) -> SoRe
             req.null
         ),
     ];
+    let union_active_second_clusters = inner.active_second_clusters();
+    let union_active_intersections = inner.active_cluster_intersections();
     match req.vcov {
         InferenceVcov::Hc0 => {}
         InferenceVcov::Cr0 => {
             checked_inputs.push(format!(
                 "one-way cluster labels verified: >= 2 active clusters per participating leaf and {} active clusters on union support",
                 union_active_clusters.unwrap_or(0)
+            ));
+        }
+        InferenceVcov::TwoWayCluster => {
+            checked_inputs.push(format!(
+                "two-way cluster labels verified: >= 2 active clusters on both axes per participating leaf ({} primary, {} second-axis, {} intersection cells on union support; psd_policy = {:?})",
+                union_active_clusters.unwrap_or(0),
+                union_active_second_clusters.unwrap_or(0),
+                union_active_intersections.unwrap_or(0),
+                req.psd_policy,
             ));
         }
         InferenceVcov::Hac(spec) => {
@@ -870,6 +945,11 @@ pub(crate) fn run_explain(inner: &EstimateInner, req: &InferenceRequest) -> SoRe
         InferenceVcov::Cr0 => {
             assumptions.push(
                 "independent clusters with arbitrary within-cluster dependence, many-cluster CLT approximation, and no single dominant cluster".to_owned(),
+            );
+        }
+        InferenceVcov::TwoWayCluster => {
+            assumptions.push(
+                "two-way cluster independence along both grouping dimensions with arbitrary within-cluster correlation and many clusters along min(G1, G2)".to_owned(),
             );
         }
         InferenceVcov::Hac(_) => {
@@ -951,12 +1031,19 @@ pub(crate) fn run_explain(inner: &EstimateInner, req: &InferenceRequest) -> SoRe
             .hac_meta
             .map(|m| m.time_periods)
             .or_else(|| inner.sample().time_axis_index().map(|ta| ta.n_periods)),
-        InferenceVcov::Hc0 | InferenceVcov::Cr0 => None,
+        InferenceVcov::Hc0 | InferenceVcov::Cr0 | InferenceVcov::TwoWayCluster => None,
     };
     let evidence_snapshot = FirstOrderEvidenceSnapshot {
         status: evaluated.inference.status,
         std_error: evaluated.inference.std_error,
         conf_int: evaluated.inference.conf_int,
+        union_active_second_clusters: matches!(req.vcov, InferenceVcov::TwoWayCluster)
+            .then_some(union_active_second_clusters)
+            .flatten(),
+        union_active_intersections: matches!(req.vcov, InferenceVcov::TwoWayCluster)
+            .then_some(union_active_intersections)
+            .flatten(),
+        two_way_psd_clipped: evaluated.two_way_meta.map(|m| m.was_clipped),
         time_periods,
         resolved_hac_bandwidth: evaluated.hac_meta.map(|m| m.resolved_bandwidth),
         resolved_hac_max_lag: evaluated.hac_meta.map(|m| m.resolved_max_lag),

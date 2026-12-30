@@ -62,11 +62,14 @@ rayon = "1.12"
 # Kernel numerical primitives (isolated per tools/policy.toml)
 libm = "0.2"
 linearspan = { version = "0.1.6", features = ["serde"] }
+linearspan-fft = "0.1.6"
+linearspan-vml = "0.1.6"
 
 # Pure-Rust tree & GBDT engines (isolated to `so-learners` per tools/policy.toml)
 arborsum-core = "0.3.0"
 arborsum-gbdt = "0.3.0"
 arborsum-forest = "0.3.0"
+arborsum-shap = "0.3.0"
 
 # Python bindings (maturin enables `pyo3/extension-module` via `so-py/extension-module`)
 pyo3 = { version = "0.28.3", features = ["abi3-py311"] }

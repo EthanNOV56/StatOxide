@@ -5,10 +5,11 @@ use std::hint::black_box;
 use indexmap::IndexMap;
 use so_core::{HacKernel, MissingPolicy, OwnedColumn, SoRng, Table, Weights};
 use so_infer::{
-    BootstrapCiMethod, BootstrapEstimate, BootstrapJointEstimate, ContrastKind, DataGridOptions,
-    Estimate, GridMode, GridValue, HacSpec, HypothesisOptions, InferenceRequest, InferenceStatus,
-    InferenceVcov, PostOptions, PosteriorEstimate, ResamplingPlan, ResamplingScheme, Sample,
-    SlopeKind, VariableShift, avg_comparisons, avg_predictions, avg_slopes, datagrid,
+    BootstrapCiMethod, BootstrapEstimate, BootstrapJointEstimate, COMPARISON_SCHEMA_VERSION,
+    ContrastKind, DataGridOptions, Estimate, EstimateVec, GridMode, GridValue, HacSpec,
+    HypothesisOptions, InferenceRequest, InferenceStatus, InferenceVcov, PostOptions,
+    PosteriorEstimate, ResamplingPlan, ResamplingScheme, Sample, SlopeKind, TwoWayPsdPolicy,
+    VariableShift, avg_comparisons, avg_predictions, avg_slopes, compare_inference, datagrid,
     ess_bulk_chains, ess_tail_chains, hdi_samples, hypotheses, mcse_mean_chains, r_hat_chains,
     weighted_mean_estimate,
 };
@@ -897,9 +898,185 @@ fn bench_post_datagrid(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, Strin
     )
 }
 
+fn bench_estimate_vec_vcov_two_way_cluster(
+    cfg: &RunConfig,
+) -> Result<Option<BenchCaseResult>, String> {
+    let (n, g1, g2, k) = if cfg.quick {
+        (4_000, 50, 40, 6)
+    } else {
+        (25_000, 120, 80, 10)
+    };
+    let mut rng = SoRng::seed(1401);
+    let ids: Vec<i64> = (0..n).map(|i| (i as i64) + 1).collect();
+    let c1: Vec<i64> = (0..n).map(|i| (i % g1) as i64).collect();
+    let c2: Vec<i64> = (0..n).map(|i| ((i * 7 + i / g1) % g2) as i64).collect();
+    let sample = Sample::new(&ids, Some(&c1))
+        .map_err(|e| e.to_string())?
+        .with_second_cluster(&c2)
+        .map_err(|e| e.to_string())?;
+    let rows = sample.rows();
+    let scale = 1.0 / (n as f64);
+
+    let mut ests = Vec::with_capacity(k);
+    for j in 0..k {
+        let u1: Vec<f64> = (0..g1).map(|_| 0.4 * rng.standard_normal()).collect();
+        let u2: Vec<f64> = (0..g2).map(|_| 0.3 * rng.standard_normal()).collect();
+        let c: Vec<f64> = (0..n)
+            .map(|i| (u1[c1[i] as usize] + u2[c2[i] as usize] + rng.standard_normal()) * scale)
+            .collect();
+        ests.push(
+            Estimate::from_contributions(&rows, 0.5 + 0.1 * (j as f64), &c, format!("p{j}"))
+                .map_err(|e| e.to_string())?,
+        );
+    }
+    let ev = EstimateVec::new(ests).map_err(|e| e.to_string())?;
+    let req = InferenceRequest::new(InferenceVcov::TwoWayCluster)
+        .with_psd_policy(TwoWayPsdPolicy::ClipZero);
+    let (warmup, iters) = if cfg.quick { (2, 7) } else { (3, 15) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "estimate_vec_vcov_two_way_cluster",
+        warmup,
+        iters,
+        || {
+            let rep = ev
+                .vcov_with_policy(
+                    black_box(InferenceVcov::TwoWayCluster),
+                    TwoWayPsdPolicy::ClipZero,
+                )
+                .map_err(|e| e.to_string())?;
+            let wald = ev
+                .joint_wald(black_box(&req), None)
+                .map_err(|e| e.to_string())?;
+            let asym = max_asymmetry(rep.vcov.as_ref()).map_err(|e| e.to_string())?;
+            if wald.status != InferenceStatus::Ok || !asym.is_finite() || asym > 1e-12 {
+                return Err(format!(
+                    "estimate_vec_vcov_two_way_cluster invalid: status={:?}, asym={asym:.3e}",
+                    wald.status
+                ));
+            }
+            Ok(Some(asym))
+        },
+    )
+}
+
+fn bench_estimate_vec_simultaneous_ci(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let (n, k, n_draws) = if cfg.quick {
+        (2_000, 8, 2_000)
+    } else {
+        (10_000, 16, 10_000)
+    };
+    let mut rng = SoRng::seed(1402);
+    let ids: Vec<i64> = (0..n).map(|i| (i as i64) + 1).collect();
+    let sample = Sample::new(&ids, None).map_err(|e| e.to_string())?;
+    let rows = sample.rows();
+    let scale = 1.0 / (n as f64);
+    let common: Vec<f64> = (0..n).map(|_| 0.5 * rng.standard_normal()).collect();
+
+    let mut ests = Vec::with_capacity(k);
+    for j in 0..k {
+        let c: Vec<f64> = (0..n)
+            .map(|i| (common[i] + 0.8 * rng.standard_normal()) * scale)
+            .collect();
+        ests.push(
+            Estimate::from_contributions(&rows, 0.25 * (j as f64), &c, format!("c{j}"))
+                .map_err(|e| e.to_string())?,
+        );
+    }
+    let ev = EstimateVec::new(ests).map_err(|e| e.to_string())?;
+    let req = InferenceRequest::new(InferenceVcov::Hc0);
+    let (warmup, iters) = if cfg.quick { (2, 7) } else { (3, 13) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "estimate_vec_simultaneous_ci",
+        warmup,
+        iters,
+        || {
+            let res = ev
+                .simultaneous_ci(black_box(&req), n_draws, 42)
+                .map_err(|e| e.to_string())?;
+            let crit = res
+                .crit_value
+                .ok_or_else(|| "missing simultaneous crit_value".to_owned())?;
+            if res.status != InferenceStatus::Ok
+                || !crit.is_finite()
+                || crit < res.pointwise_crit_value - 0.05
+                || crit > res.bonferroni_crit_value + 0.05
+            {
+                return Err(format!(
+                    "estimate_vec_simultaneous_ci invalid: crit={crit}, pw={}, bonf={}",
+                    res.pointwise_crit_value, res.bonferroni_crit_value
+                ));
+            }
+            Ok(Some(0.0))
+        },
+    )
+}
+
+fn bench_compare_inference_multi_design(
+    cfg: &RunConfig,
+) -> Result<Option<BenchCaseResult>, String> {
+    let (n, g1, g2) = if cfg.quick {
+        (4_000, 50, 40)
+    } else {
+        (25_000, 120, 80)
+    };
+    let mut rng = SoRng::seed(1403);
+    let ids: Vec<i64> = (0..n).map(|i| (i as i64) + 1).collect();
+    let c1: Vec<i64> = (0..n).map(|i| (i % g1) as i64).collect();
+    let c2: Vec<i64> = (0..n).map(|i| ((i * 7 + i / g1) % g2) as i64).collect();
+    let sample = Sample::new(&ids, Some(&c1))
+        .map_err(|e| e.to_string())?
+        .with_second_cluster(&c2)
+        .map_err(|e| e.to_string())?;
+    let rows = sample.rows();
+    let scale = 1.0 / (n as f64);
+
+    let u1: Vec<f64> = (0..g1).map(|_| 0.4 * rng.standard_normal()).collect();
+    let u2: Vec<f64> = (0..g2).map(|_| 0.3 * rng.standard_normal()).collect();
+    let c: Vec<f64> = (0..n)
+        .map(|i| (u1[c1[i] as usize] + u2[c2[i] as usize] + rng.standard_normal()) * scale)
+        .collect();
+    let est = Estimate::from_contributions(&rows, 1.25, &c, "theta").map_err(|e| e.to_string())?;
+    let requests = [
+        InferenceRequest::new(InferenceVcov::Hc0),
+        InferenceRequest::new(InferenceVcov::Cr0),
+        InferenceRequest::new(InferenceVcov::TwoWayCluster)
+            .with_psd_policy(TwoWayPsdPolicy::ClipZero),
+    ];
+    let (warmup, iters) = if cfg.quick { (2, 7) } else { (3, 15) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "compare_inference_multi_design",
+        warmup,
+        iters,
+        || {
+            let cmp = compare_inference(black_box(&est), black_box(&requests), None, None)
+                .map_err(|e| e.to_string())?;
+            if cmp.schema_version != COMPARISON_SCHEMA_VERSION || cmp.entries.len() != 3 {
+                return Err(format!(
+                    "compare_inference_multi_design invalid: schema={}, entries={}",
+                    cmp.schema_version,
+                    cmp.entries.len()
+                ));
+            }
+            Ok(Some(0.0))
+        },
+    )
+}
+
 pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
     type CaseFn = fn(&RunConfig) -> Result<Option<BenchCaseResult>, String>;
-    let cases: [(&str, CaseFn); 15] = [
+    let cases: [(&str, CaseFn); 18] = [
         ("estimate_compose_hc0_cr0", bench_estimate_compose_hc0_cr0),
         ("estimate_hac_newey_west", bench_estimate_hac_newey_west),
         ("estimate_driscoll_kraay", bench_estimate_driscoll_kraay),
@@ -927,6 +1104,18 @@ pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
         ("post_avg_slopes", bench_post_avg_slopes),
         ("post_hypotheses", bench_post_hypotheses),
         ("post_datagrid", bench_post_datagrid),
+        (
+            "estimate_vec_vcov_two_way_cluster",
+            bench_estimate_vec_vcov_two_way_cluster,
+        ),
+        (
+            "estimate_vec_simultaneous_ci",
+            bench_estimate_vec_simultaneous_ci,
+        ),
+        (
+            "compare_inference_multi_design",
+            bench_compare_inference_multi_design,
+        ),
     ];
 
     let mut out = Vec::with_capacity(cases.len());

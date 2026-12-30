@@ -1402,6 +1402,61 @@ impl BootstrapEstimate {
         self.had_ratio
     }
 
+    /// Compute optional finite `(bca_z0, bca_acceleration)` diagnostics for [`crate::EvidenceReport`].
+    pub(crate) fn bca_diagnostics(&self) -> (Option<f64>, Option<f64>) {
+        if self.status != BootstrapStatus::Ok || self.replicates.is_empty() {
+            return (None, None);
+        }
+        let mut below = 0usize;
+        let mut equal = 0usize;
+        for &v in self.replicates.iter() {
+            if v < self.estimate {
+                below += 1;
+            } else if v == self.estimate {
+                equal += 1;
+            }
+        }
+        let p0 = ((below as f64) + 0.5 * (equal as f64)) / (self.replicates.len() as f64);
+        let z0 = if p0.is_finite() && p0 > 0.0 && p0 < 1.0 {
+            let val = norm_ppf(p0);
+            val.is_finite().then_some(val)
+        } else {
+            None
+        };
+
+        let acc = self
+            .jackknife_deltas
+            .as_deref()
+            .or(self.jackknife_loo.as_deref())
+            .and_then(|jack| {
+                if jack.len() < 2 {
+                    return None;
+                }
+                let loo_mean = accurate_mean(jack).ok()?;
+                let (max_abs, pre_scale) = centered_unit_scale(jack, loo_mean);
+                if !max_abs.is_finite() || max_abs <= 0.0 {
+                    return None;
+                }
+                let scaled_mean = pre_scale * loo_mean;
+                let mut sum2 = NeumaierSum::new();
+                let mut sum3 = NeumaierSum::new();
+                for &v in jack {
+                    let u = (scaled_mean - pre_scale * v) / max_abs;
+                    let u2 = u * u;
+                    sum2.add(u2);
+                    sum3.add(u2 * u);
+                }
+                let s2 = sum2.sum();
+                if !s2.is_finite() || s2 <= 0.0 {
+                    return None;
+                }
+                let a = sum3.sum() / (6.0 * s2 * s2.sqrt());
+                a.is_finite().then_some(a)
+            });
+
+        (z0, acc)
+    }
+
     /// Mark this estimate as originating from a verified ratio estimand (such as Sharpe ratio)
     /// whose denominator sign was verified across the full sample and all replicates, so
     /// [`BootstrapEstimate::evidence`] records `denominator_sign_stability`.

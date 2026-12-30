@@ -833,7 +833,7 @@ fn gbdt_monotone_constraints_exact_invariance() {
         GbdtLoss::Quantile { tau: 0.5 },
     ] {
         let cfg = GbdtConfig {
-            loss,
+            loss: loss.clone(),
             n_estimators: 60,
             learning_rate: 0.1,
             max_depth: 5,
@@ -919,7 +919,7 @@ fn gbdt_arborsum_adapter_scale_shift_equivariance() {
     ];
     for loss in losses {
         let cfg = GbdtConfig {
-            loss,
+            loss: loss.clone(),
             n_estimators: 30,
             max_depth: 4,
             max_leaves: 12,
@@ -934,11 +934,11 @@ fn gbdt_arborsum_adapter_scale_shift_equivariance() {
         for scale in [1e-9_f64, 1e9_f64] {
             let y_s: Vec<f64> = y.iter().map(|&v| v * scale).collect();
             let cfg_s = GbdtConfig {
-                loss: match loss {
+                loss: match &loss {
                     GbdtLoss::Huber { delta } => GbdtLoss::Huber {
                         delta: delta * scale,
                     },
-                    other => other,
+                    other => other.clone(),
                 },
                 ..cfg.clone()
             };

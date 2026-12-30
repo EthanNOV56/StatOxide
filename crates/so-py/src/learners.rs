@@ -5,24 +5,32 @@
 //! Random Forests, 256-bin Histogram GBDT, and Generalized Random Forests
 //! (Regression, Quantile, Causal CATE, and Instrumental Variable LATE forests).
 
-use numpy::{PyArray1, PyArray2};
-use pyo3::exceptions::PyValueError;
+use numpy::{PyArray1, PyArray2, PyArray3, PyArray4, PyArrayMethods};
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList};
+use pyo3::types::{PyBytes, PyDict, PyIterator, PyList, PyString};
 use so_learners::{
     DecisionTreeClassifier, DecisionTreeRegressor, ElasticNetLearner, FittedElasticNet,
     FittedPenalizedLogit, FittedRidge, FittedSplineGamClassifier, FittedSplineGamRegressor,
     ForestConfig, GbdtConfig, GbdtLoss, GrfCausalForest, GrfConfig, GrfIvForest, GrfPrediction,
     GrfQuantileForest, GrfRegressionForest, HistGbdtClassifier, HistGbdtRegressor,
-    PenalizedLogitLearner, ProbPredictor, RandomForestClassifier, RandomForestRegressor,
-    RidgeLearner, SplineBasisKind, SplineGamLearner, TreeConfig, TreeCriterion, TreeNode,
+    HistGbdtSurvival, InterventionalTreeShapExplainer, PenalizedLogitLearner, ProbPredictor,
+    RandomForestClassifier, RandomForestRegressor, RidgeLearner, SplineBasisKind, SplineGamLearner,
+    SurvivalAftDist, SurvivalGbdtConfig, SurvivalGbdtLoss, SurvivalTieMethod, TreeConfig,
+    TreeCriterion, TreeNode, TreeShapAlgorithm, TreeShapExplainer, TreeShapInteractions,
+    TreeShapValues,
 };
 use so_reg::RidgeCvCriterion;
 
 use crate::causal::parse_regressor_opt;
 use crate::numpy_bridge::{
-    Array1F64, extract_design_2d, extract_i64_vec, mat_to_pyarray2, vec_f64_to_pyarray1,
-    vec_i64_to_pyarray1, vec_usize_to_pyarray1,
+    Array1F64, extract_bool_vec, extract_design_2d, extract_i64_vec, mat_to_pyarray2,
+    vec_f64_to_pyarray1, vec_i64_to_pyarray1, vec_usize_to_pyarray1,
+};
+use crate::result_common::{
+    PyReadonlyMapping, extract_f64_vec_no_bool, extract_usize_vec_no_bool, mapping_contains,
+    mapping_get, mapping_getitem, mapping_items, mapping_iter, mapping_keys, mapping_len,
+    mapping_values, reject_bool_sequence,
 };
 use crate::{conf_ints_to_pylist, so_err_to_py};
 
@@ -69,16 +77,180 @@ fn spline_basis_kind_label(kind: SplineBasisKind) -> &'static str {
     }
 }
 
-fn parse_gbdt_reg_loss(name: &str, huber_delta: f64, quantile_alpha: f64) -> PyResult<GbdtLoss> {
+fn parse_gbdt_reg_loss(
+    name: &str,
+    huber_delta: f64,
+    quantile_alpha: f64,
+    tweedie_variance_power: f64,
+    quantiles: Option<&Bound<'_, PyAny>>,
+) -> PyResult<GbdtLoss> {
     match name.to_ascii_lowercase().as_str() {
         "l2" | "squared" | "mse" | "ls" => Ok(GbdtLoss::Squared),
         "huber" => Ok(GbdtLoss::Huber { delta: huber_delta }),
-        "quantile" | "pinball" | "l1" => Ok(GbdtLoss::Quantile {
+        "quantile" | "pinball" => Ok(GbdtLoss::Quantile {
             tau: quantile_alpha,
         }),
+        "poisson" => Ok(GbdtLoss::Poisson),
+        "tweedie" => Ok(GbdtLoss::Tweedie {
+            variance_power: tweedie_variance_power,
+        }),
+        "gamma" => Ok(GbdtLoss::Gamma),
+        "l1" | "mae" | "lad" => Ok(GbdtLoss::L1),
+        "mape" => Ok(GbdtLoss::Mape),
+        "multi_quantile" | "multiquantile" | "multi-quantile" => {
+            let Some(q_obj) = quantiles.filter(|o| !o.is_none()) else {
+                return Err(PyValueError::new_err(
+                    "loss='multi_quantile' requires `quantiles` (non-empty strictly ascending sequence in (0, 1))",
+                ));
+            };
+            let alphas = extract_f64_vec_no_bool(q_obj, "quantiles")?;
+            Ok(GbdtLoss::MultiQuantile { alphas })
+        }
+        "normal_nll" | "normalnll" | "normal-nll" | "gaussian_nll" => Ok(GbdtLoss::NormalNll),
         other => Err(PyValueError::new_err(format!(
-            "invalid HistGbdtRegressor loss `{other}` (expected 'l2'/'squared', 'huber', or 'quantile')"
+            "invalid HistGbdtRegressor loss `{other}` (expected 'l2'/'squared', 'huber', 'quantile', 'poisson', 'tweedie', 'gamma', 'l1'/'mae', 'mape', 'multi_quantile', or 'normal_nll')"
         ))),
+    }
+}
+
+fn parse_gbdt_cls_loss(name: &str, n_classes: Option<usize>, y: &[f64]) -> PyResult<GbdtLoss> {
+    match name.to_ascii_lowercase().as_str() {
+        "logloss" | "log_loss" | "binary" | "binary_logloss" => match n_classes {
+            None | Some(2) => Ok(GbdtLoss::LogLoss),
+            Some(k) if k >= 3 => Ok(GbdtLoss::MulticlassSoftmax { n_classes: k }),
+            Some(k) => Err(PyValueError::new_err(format!(
+                "n_classes must be 2 for binary logloss or >= 3 for multiclass, got {k}"
+            ))),
+        },
+        "multiclass" | "softmax" | "multiclass_softmax" | "multiclass-softmax" => {
+            let k = match n_classes {
+                Some(k) => k,
+                None => {
+                    let mut max_cls = 0.0_f64;
+                    for &v in y {
+                        if v.is_finite() && v > max_cls {
+                            max_cls = v;
+                        }
+                    }
+                    (max_cls as usize).saturating_add(1)
+                }
+            };
+            Ok(GbdtLoss::MulticlassSoftmax { n_classes: k })
+        }
+        other => Err(PyValueError::new_err(format!(
+            "invalid HistGbdtClassifier loss `{other}` (expected 'logloss' or 'multiclass'/'softmax')"
+        ))),
+    }
+}
+
+fn parse_survival_tie_method(name: &str) -> PyResult<SurvivalTieMethod> {
+    match name.to_ascii_lowercase().as_str() {
+        "efron" => Ok(SurvivalTieMethod::Efron),
+        "breslow" => Ok(SurvivalTieMethod::Breslow),
+        other => Err(PyValueError::new_err(format!(
+            "invalid tie_method `{other}` (expected 'efron' or 'breslow')"
+        ))),
+    }
+}
+
+fn parse_survival_aft_dist(name: &str) -> PyResult<SurvivalAftDist> {
+    match name.to_ascii_lowercase().as_str() {
+        "normal" | "lognormal" | "gaussian" => Ok(SurvivalAftDist::Normal),
+        "logistic" | "loglogistic" => Ok(SurvivalAftDist::Logistic),
+        "extreme" | "weibull" | "gumbel" => Ok(SurvivalAftDist::Extreme),
+        other => Err(PyValueError::new_err(format!(
+            "invalid survival AFT dist `{other}` (expected 'normal', 'logistic', or 'extreme')"
+        ))),
+    }
+}
+
+fn survival_loss_label(loss: SurvivalGbdtLoss) -> &'static str {
+    match loss {
+        SurvivalGbdtLoss::Cox {
+            tie_method: SurvivalTieMethod::Efron,
+        } => "cox_efron",
+        SurvivalGbdtLoss::Cox {
+            tie_method: SurvivalTieMethod::Breslow,
+        } => "cox_breslow",
+        SurvivalGbdtLoss::Aft {
+            dist: SurvivalAftDist::Normal,
+            ..
+        } => "aft_normal",
+        SurvivalGbdtLoss::Aft {
+            dist: SurvivalAftDist::Logistic,
+            ..
+        } => "aft_logistic",
+        SurvivalGbdtLoss::Aft {
+            dist: SurvivalAftDist::Extreme,
+            ..
+        } => "aft_extreme",
+    }
+}
+
+fn parse_tree_shap_algorithm(name: &str) -> PyResult<TreeShapAlgorithm> {
+    match name.to_ascii_lowercase().as_str() {
+        "auto" => Ok(TreeShapAlgorithm::Auto),
+        "linear" => Ok(TreeShapAlgorithm::Linear),
+        "path_dependent" | "path-dependent" | "tree_path_dependent" => {
+            Ok(TreeShapAlgorithm::PathDependent)
+        }
+        other => Err(PyValueError::new_err(format!(
+            "invalid TreeSHAP algorithm `{other}` (expected 'auto', 'linear', or 'path_dependent')"
+        ))),
+    }
+}
+
+fn tree_shap_algorithm_label(alg: TreeShapAlgorithm) -> &'static str {
+    match alg {
+        TreeShapAlgorithm::Auto => "auto",
+        TreeShapAlgorithm::Linear => "linear",
+        TreeShapAlgorithm::PathDependent => "path_dependent",
+    }
+}
+
+fn extract_categorical_features(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Option<Vec<usize>>> {
+    let Some(val) = obj.filter(|o| !o.is_none()) else {
+        return Ok(None);
+    };
+    Ok(Some(extract_usize_vec_no_bool(
+        val,
+        "categorical_features",
+    )?))
+}
+
+fn extract_interaction_constraints(
+    obj: Option<&Bound<'_, PyAny>>,
+) -> PyResult<Option<Vec<Vec<usize>>>> {
+    let Some(val) = obj.filter(|o| !o.is_none()) else {
+        return Ok(None);
+    };
+    reject_bool_sequence(val, "interaction_constraints")?;
+    if val.is_instance_of::<PyString>() || val.is_instance_of::<PyBytes>() {
+        return Err(PyTypeError::new_err(
+            "`interaction_constraints` must be a sequence of feature-index sequences, not str/bytes",
+        ));
+    }
+    let iter = val.try_iter().map_err(|_| {
+        PyTypeError::new_err(
+            "`interaction_constraints` must be a sequence of feature-index sequences",
+        )
+    })?;
+    let mut groups = Vec::new();
+    for item in iter {
+        let group = item?;
+        groups.push(extract_usize_vec_no_bool(
+            &group,
+            "interaction_constraints group",
+        )?);
+    }
+    Ok(Some(groups))
+}
+
+fn expected_value_to_py<'py>(py: Python<'py>, base_values: &[f64]) -> PyResult<Bound<'py, PyAny>> {
+    if base_values.len() == 1 {
+        Ok(base_values[0].into_pyobject(py)?.into_any())
+    } else {
+        Ok(PyArray1::from_slice(py, base_values).into_any())
     }
 }
 
@@ -749,7 +921,12 @@ fn fit_random_forest_classifier(
 // ============================================================================
 
 /// Fitted 256-bin Histogram GBDT Regressor (`so_learners::HistGbdtRegressor`).
-#[pyclass(frozen, name = "HistGbdtRegressor", module = "statoxide.learners")]
+#[pyclass(
+    frozen,
+    mapping,
+    name = "HistGbdtRegressor",
+    module = "statoxide.learners"
+)]
 struct PyHistGbdtRegressor {
     inner: HistGbdtRegressor,
 }
@@ -768,9 +945,89 @@ impl PyHistGbdtRegressor {
         Ok(vec_f64_to_pyarray1(py, preds))
     }
 
+    /// Predict raw scalar margins (e.g. `ln(mu)` for log-link GLMs) for every row of `x_new`.
+    fn predict_raw<'py>(
+        &self,
+        py: Python<'py>,
+        x_new: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let xh = extract_design_2d(x_new)?;
+        let xr = xh.as_mat_ref()?;
+        let preds = py
+            .detach(|| self.inner.predict_raw(xr))
+            .map_err(so_err_to_py)?;
+        Ok(vec_f64_to_pyarray1(py, preds))
+    }
+
+    /// Predict `(n, K)` multi-output responses (e.g. `multi_quantile` or `normal_nll`).
+    fn predict_multi<'py>(
+        &self,
+        py: Python<'py>,
+        x_new: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let xh = extract_design_2d(x_new)?;
+        let xr = xh.as_mat_ref()?;
+        let mat = py
+            .detach(|| self.inner.predict_multi(xr))
+            .map_err(so_err_to_py)?;
+        mat_to_pyarray2(py, mat.as_ref())
+    }
+
+    /// Predict `(n, K)` raw multi-output margins.
+    fn predict_multi_raw<'py>(
+        &self,
+        py: Python<'py>,
+        x_new: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let xh = extract_design_2d(x_new)?;
+        let xr = xh.as_mat_ref()?;
+        let mat = py
+            .detach(|| self.inner.predict_multi_raw(xr))
+            .map_err(so_err_to_py)?;
+        mat_to_pyarray2(py, mat.as_ref())
+    }
+
+    /// Warm-start boosting for `additional_rounds` extra iterations reusing fitted bin mappers.
+    #[pyo3(signature = (x, y, additional_rounds, weights = None))]
+    fn fit_continue(
+        &self,
+        py: Python<'_>,
+        x: &Bound<'_, PyAny>,
+        y: &Bound<'_, PyAny>,
+        additional_rounds: usize,
+        weights: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        let xh = extract_design_2d(x)?;
+        let yh = Array1F64::extract(y)?;
+        let wh = match weights {
+            Some(w) if !w.is_none() => Some(Array1F64::extract(w)?),
+            _ => None,
+        };
+        let xr = xh.as_mat_ref()?;
+        let ys = yh.as_slice()?;
+        let ws = match &wh {
+            Some(w) => Some(w.as_slice()?),
+            None => None,
+        };
+        let inner = py
+            .detach(|| self.inner.fit_continue(xr, ys, ws, additional_rounds))
+            .map_err(so_err_to_py)?;
+        Ok(Self { inner })
+    }
+
     #[getter]
     fn n_trees(&self) -> usize {
         self.inner.n_trees()
+    }
+
+    #[getter]
+    fn n_features(&self) -> usize {
+        self.inner.n_features()
+    }
+
+    #[getter]
+    fn num_outputs(&self) -> usize {
+        self.inner.num_outputs()
     }
 
     #[getter]
@@ -785,8 +1042,58 @@ impl PyHistGbdtRegressor {
 
     /// Return fitted GBDT regressor summary metadata as a Python dict.
     fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default)
+    }
+}
+
+impl PyReadonlyMapping for PyHistGbdtRegressor {
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let out = PyDict::new(py);
         out.set_item("n_trees", self.inner.n_trees())?;
+        out.set_item("n_features", self.inner.n_features())?;
+        out.set_item("num_outputs", self.inner.num_outputs())?;
         out.set_item("best_iteration", self.inner.best_iteration())?;
         out.set_item(
             "feature_importances",
@@ -796,7 +1103,8 @@ impl PyHistGbdtRegressor {
     }
 }
 
-/// Fit a pure-Rust 256-bin leaf-wise Histogram GBDT Regressor (`l2`, `huber`, or `quantile`).
+/// Fit a pure-Rust 256-bin leaf-wise Histogram GBDT Regressor (`l2`, `huber`, `quantile`,
+/// `poisson`, `tweedie`, `gamma`, `l1`, `mape`, `multi_quantile`, or `normal_nll`).
 #[pyfunction]
 #[pyo3(signature = (
     x,
@@ -821,6 +1129,13 @@ impl PyHistGbdtRegressor {
     early_stopping_rounds = None,
     validation_fraction = 0.1,
     weights = None,
+    tweedie_variance_power = 1.5,
+    quantiles = None,
+    categorical_features = None,
+    cat_smooth = 10.0,
+    cat_l2 = 10.0,
+    allow_nan_features = false,
+    interaction_constraints = None,
 ))]
 #[allow(
     clippy::too_many_arguments,
@@ -850,12 +1165,19 @@ fn fit_hist_gbdt_regressor(
     early_stopping_rounds: Option<usize>,
     validation_fraction: f64,
     weights: Option<&Bound<'_, PyAny>>,
+    tweedie_variance_power: f64,
+    quantiles: Option<&Bound<'_, PyAny>>,
+    categorical_features: Option<&Bound<'_, PyAny>>,
+    cat_smooth: f64,
+    cat_l2: f64,
+    allow_nan_features: bool,
+    interaction_constraints: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<PyHistGbdtRegressor> {
     let xh = extract_design_2d(x)?;
     let yh = Array1F64::extract(y)?;
     let wh = match weights {
-        Some(w) => Some(Array1F64::extract(w)?),
-        None => None,
+        Some(w) if !w.is_none() => Some(Array1F64::extract(w)?),
+        _ => None,
     };
     let xr = xh.as_mat_ref()?;
     let ys = yh.as_slice()?;
@@ -864,7 +1186,13 @@ fn fit_hist_gbdt_regressor(
         None => None,
     };
     let cfg = GbdtConfig {
-        loss: parse_gbdt_reg_loss(loss, huber_delta, quantile_alpha)?,
+        loss: parse_gbdt_reg_loss(
+            loss,
+            huber_delta,
+            quantile_alpha,
+            tweedie_variance_power,
+            quantiles,
+        )?,
         n_estimators,
         learning_rate,
         max_depth: max_depth.unwrap_or(32),
@@ -881,6 +1209,11 @@ fn fit_hist_gbdt_regressor(
         early_stopping_rounds,
         validation_fraction,
         seed,
+        categorical_features: extract_categorical_features(categorical_features)?,
+        cat_smooth,
+        cat_l2,
+        allow_nan_features,
+        interaction_constraints: extract_interaction_constraints(interaction_constraints)?,
     };
     let inner = py
         .detach(|| HistGbdtRegressor::fit(xr, ys, ws, &cfg))
@@ -888,15 +1221,20 @@ fn fit_hist_gbdt_regressor(
     Ok(PyHistGbdtRegressor { inner })
 }
 
-/// Fitted 256-bin Histogram GBDT Binary Classifier (`so_learners::HistGbdtClassifier`).
-#[pyclass(frozen, name = "HistGbdtClassifier", module = "statoxide.learners")]
+/// Fitted 256-bin Histogram GBDT Binary or Multiclass Classifier (`so_learners::HistGbdtClassifier`).
+#[pyclass(
+    frozen,
+    mapping,
+    name = "HistGbdtClassifier",
+    module = "statoxide.learners"
+)]
 struct PyHistGbdtClassifier {
     inner: HistGbdtClassifier,
 }
 
 #[pymethods]
 impl PyHistGbdtClassifier {
-    /// Predict positive-class probabilities clipped to `[1e-12, 1 - 1e-12]`.
+    /// Predict positive-class probabilities clipped to `[1e-12, 1 - 1e-12]` (binary only).
     fn predict_proba<'py>(
         &self,
         py: Python<'py>,
@@ -910,7 +1248,7 @@ impl PyHistGbdtClassifier {
         Ok(vec_f64_to_pyarray1(py, probs))
     }
 
-    /// Predict raw log-odds margin scores for every row of `x_new`.
+    /// Predict raw binary log-odds margin scores (binary only).
     fn predict_raw<'py>(
         &self,
         py: Python<'py>,
@@ -924,7 +1262,49 @@ impl PyHistGbdtClassifier {
         Ok(vec_f64_to_pyarray1(py, raw))
     }
 
-    /// Predict binary class labels (`0` or `1`) by thresholding `predict_proba` at `threshold`.
+    /// Predict `(n, n_classes)` class probability matrix (`[1-p, p]` for binary, softmax for multiclass).
+    fn predict_proba_matrix<'py>(
+        &self,
+        py: Python<'py>,
+        x_new: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let xh = extract_design_2d(x_new)?;
+        let xr = xh.as_mat_ref()?;
+        let mat = py
+            .detach(|| self.inner.predict_proba_matrix(xr))
+            .map_err(so_err_to_py)?;
+        mat_to_pyarray2(py, mat.as_ref())
+    }
+
+    /// Predict `(n, K)` raw margin matrix (`(n, 1)` for binary, `(n, n_classes)` for multiclass).
+    fn predict_raw_matrix<'py>(
+        &self,
+        py: Python<'py>,
+        x_new: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let xh = extract_design_2d(x_new)?;
+        let xr = xh.as_mat_ref()?;
+        let mat = py
+            .detach(|| self.inner.predict_raw_matrix(xr))
+            .map_err(so_err_to_py)?;
+        mat_to_pyarray2(py, mat.as_ref())
+    }
+
+    /// Predict argmax class indices `0..n_classes` (ties broken to smallest class index).
+    fn predict_multiclass<'py>(
+        &self,
+        py: Python<'py>,
+        x_new: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray1<i64>>> {
+        let xh = extract_design_2d(x_new)?;
+        let xr = xh.as_mat_ref()?;
+        let classes = py
+            .detach(|| self.inner.predict_multiclass(xr))
+            .map_err(so_err_to_py)?;
+        vec_usize_to_pyarray1(py, classes)
+    }
+
+    /// Predict class labels (binary thresholded at `threshold`, or multiclass argmax when `n_classes >= 3`).
     #[pyo3(signature = (x_new, threshold = 0.5))]
     fn predict<'py>(
         &self,
@@ -934,6 +1314,12 @@ impl PyHistGbdtClassifier {
     ) -> PyResult<Bound<'py, PyArray1<i64>>> {
         let xh = extract_design_2d(x_new)?;
         let xr = xh.as_mat_ref()?;
+        if self.inner.n_classes() >= 3 {
+            let classes = py
+                .detach(|| self.inner.predict_multiclass(xr))
+                .map_err(so_err_to_py)?;
+            return vec_usize_to_pyarray1(py, classes);
+        }
         let classes = py
             .detach(|| self.inner.predict_class(xr, threshold))
             .map_err(so_err_to_py)?;
@@ -941,9 +1327,47 @@ impl PyHistGbdtClassifier {
         Ok(vec_i64_to_pyarray1(py, as_i64))
     }
 
+    /// Warm-start boosting for `additional_rounds` extra iterations reusing fitted bin mappers.
+    #[pyo3(signature = (x, y, additional_rounds, weights = None))]
+    fn fit_continue(
+        &self,
+        py: Python<'_>,
+        x: &Bound<'_, PyAny>,
+        y: &Bound<'_, PyAny>,
+        additional_rounds: usize,
+        weights: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        let xh = extract_design_2d(x)?;
+        let yh = Array1F64::extract(y)?;
+        let wh = match weights {
+            Some(w) if !w.is_none() => Some(Array1F64::extract(w)?),
+            _ => None,
+        };
+        let xr = xh.as_mat_ref()?;
+        let ys = yh.as_slice()?;
+        let ws = match &wh {
+            Some(w) => Some(w.as_slice()?),
+            None => None,
+        };
+        let inner = py
+            .detach(|| self.inner.fit_continue(xr, ys, ws, additional_rounds))
+            .map_err(so_err_to_py)?;
+        Ok(Self { inner })
+    }
+
     #[getter]
     fn n_trees(&self) -> usize {
         self.inner.n_trees()
+    }
+
+    #[getter]
+    fn n_classes(&self) -> usize {
+        self.inner.n_classes()
+    }
+
+    #[getter]
+    fn n_features(&self) -> usize {
+        self.inner.n_features()
     }
 
     #[getter]
@@ -958,8 +1382,58 @@ impl PyHistGbdtClassifier {
 
     /// Return fitted GBDT classifier summary metadata as a Python dict.
     fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default)
+    }
+}
+
+impl PyReadonlyMapping for PyHistGbdtClassifier {
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let out = PyDict::new(py);
         out.set_item("n_trees", self.inner.n_trees())?;
+        out.set_item("n_classes", self.inner.n_classes())?;
+        out.set_item("n_features", self.inner.n_features())?;
         out.set_item("best_iteration", self.inner.best_iteration())?;
         out.set_item(
             "feature_importances",
@@ -969,7 +1443,7 @@ impl PyHistGbdtClassifier {
     }
 }
 
-/// Fit a pure-Rust 256-bin leaf-wise Histogram GBDT Binary Classifier (`LogLoss`).
+/// Fit a pure-Rust 256-bin leaf-wise Histogram GBDT Binary (`logloss`) or Multiclass (`multiclass`) Classifier.
 #[pyfunction]
 #[pyo3(signature = (
     x,
@@ -991,6 +1465,13 @@ impl PyHistGbdtClassifier {
     early_stopping_rounds = None,
     validation_fraction = 0.1,
     weights = None,
+    loss = "logloss",
+    n_classes = None,
+    categorical_features = None,
+    cat_smooth = 10.0,
+    cat_l2 = 10.0,
+    allow_nan_features = false,
+    interaction_constraints = None,
 ))]
 #[allow(
     clippy::too_many_arguments,
@@ -1017,12 +1498,19 @@ fn fit_hist_gbdt_classifier(
     early_stopping_rounds: Option<usize>,
     validation_fraction: f64,
     weights: Option<&Bound<'_, PyAny>>,
+    loss: &str,
+    n_classes: Option<usize>,
+    categorical_features: Option<&Bound<'_, PyAny>>,
+    cat_smooth: f64,
+    cat_l2: f64,
+    allow_nan_features: bool,
+    interaction_constraints: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<PyHistGbdtClassifier> {
     let xh = extract_design_2d(x)?;
     let yh = Array1F64::extract(y)?;
     let wh = match weights {
-        Some(w) => Some(Array1F64::extract(w)?),
-        None => None,
+        Some(w) if !w.is_none() => Some(Array1F64::extract(w)?),
+        _ => None,
     };
     let xr = xh.as_mat_ref()?;
     let ys = yh.as_slice()?;
@@ -1031,7 +1519,7 @@ fn fit_hist_gbdt_classifier(
         None => None,
     };
     let cfg = GbdtConfig {
-        loss: GbdtLoss::LogLoss,
+        loss: parse_gbdt_cls_loss(loss, n_classes, ys)?,
         n_estimators,
         learning_rate,
         max_depth: max_depth.unwrap_or(32),
@@ -1048,11 +1536,1031 @@ fn fit_hist_gbdt_classifier(
         early_stopping_rounds,
         validation_fraction,
         seed,
+        categorical_features: extract_categorical_features(categorical_features)?,
+        cat_smooth,
+        cat_l2,
+        allow_nan_features,
+        interaction_constraints: extract_interaction_constraints(interaction_constraints)?,
     };
     let inner = py
         .detach(|| HistGbdtClassifier::fit(xr, ys, ws, &cfg))
         .map_err(so_err_to_py)?;
     Ok(PyHistGbdtClassifier { inner })
+}
+
+// ============================================================================
+// 3b. Survival Histogram GBDT (`SurvivalCox` & `SurvivalAft`)
+// ============================================================================
+
+/// Fitted Survival Histogram GBDT (`so_learners::HistGbdtSurvival`) supporting Cox partial
+/// likelihood (Efron/Breslow) and interval-censored AFT (`normal`/`logistic`/`extreme`).
+#[pyclass(
+    frozen,
+    mapping,
+    name = "HistGbdtSurvival",
+    module = "statoxide.learners"
+)]
+struct PyHistGbdtSurvival {
+    inner: HistGbdtSurvival,
+}
+
+#[pymethods]
+impl PyHistGbdtSurvival {
+    /// Predict survival response (Cox log-hazard; AFT `exp(mu)` time scale).
+    fn predict<'py>(
+        &self,
+        py: Python<'py>,
+        x_new: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let xh = extract_design_2d(x_new)?;
+        let xr = xh.as_mat_ref()?;
+        let preds = py.detach(|| self.inner.predict(xr)).map_err(so_err_to_py)?;
+        Ok(vec_f64_to_pyarray1(py, preds))
+    }
+
+    /// Predict raw additive margin (Cox log-hazard; AFT log-time `mu`).
+    fn predict_raw<'py>(
+        &self,
+        py: Python<'py>,
+        x_new: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let xh = extract_design_2d(x_new)?;
+        let xr = xh.as_mat_ref()?;
+        let preds = py
+            .detach(|| self.inner.predict_raw(xr))
+            .map_err(so_err_to_py)?;
+        Ok(vec_f64_to_pyarray1(py, preds))
+    }
+
+    /// Predict risk score (higher = higher hazard/earlier event: `+eta` for Cox, `-mu` for AFT).
+    fn predict_risk<'py>(
+        &self,
+        py: Python<'py>,
+        x_new: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let xh = extract_design_2d(x_new)?;
+        let xr = xh.as_mat_ref()?;
+        let risk = py
+            .detach(|| self.inner.predict_risk(xr))
+            .map_err(so_err_to_py)?;
+        Ok(vec_f64_to_pyarray1(py, risk))
+    }
+
+    /// Evaluate Harrell's concordance index (`c_index`) on `(x, times, events)` with optional weights.
+    #[pyo3(signature = (x, times, events, weights = None))]
+    fn c_index(
+        &self,
+        py: Python<'_>,
+        x: &Bound<'_, PyAny>,
+        times: &Bound<'_, PyAny>,
+        events: &Bound<'_, PyAny>,
+        weights: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<f64> {
+        let xh = extract_design_2d(x)?;
+        let th = Array1F64::extract(times)?;
+        let ev = extract_bool_vec(events)?;
+        let wh = match weights {
+            Some(w) if !w.is_none() => Some(Array1F64::extract(w)?),
+            _ => None,
+        };
+        let xr = xh.as_mat_ref()?;
+        let ts = th.as_slice()?;
+        let ws = match &wh {
+            Some(w) => Some(w.as_slice()?),
+            None => None,
+        };
+        py.detach(|| self.inner.c_index(xr, ts, &ev, ws))
+            .map_err(so_err_to_py)
+    }
+
+    /// Warm-start Cox survival GBDT for `additional_rounds` extra iterations.
+    #[pyo3(signature = (x, times, events, additional_rounds, weights = None))]
+    fn fit_continue_cox(
+        &self,
+        py: Python<'_>,
+        x: &Bound<'_, PyAny>,
+        times: &Bound<'_, PyAny>,
+        events: &Bound<'_, PyAny>,
+        additional_rounds: usize,
+        weights: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        let xh = extract_design_2d(x)?;
+        let th = Array1F64::extract(times)?;
+        let ev = extract_bool_vec(events)?;
+        let wh = match weights {
+            Some(w) if !w.is_none() => Some(Array1F64::extract(w)?),
+            _ => None,
+        };
+        let xr = xh.as_mat_ref()?;
+        let ts = th.as_slice()?;
+        let ws = match &wh {
+            Some(w) => Some(w.as_slice()?),
+            None => None,
+        };
+        let inner = py
+            .detach(|| {
+                self.inner
+                    .fit_continue_cox(xr, ts, &ev, ws, additional_rounds)
+            })
+            .map_err(so_err_to_py)?;
+        Ok(Self { inner })
+    }
+
+    /// Warm-start AFT survival GBDT for `additional_rounds` extra iterations.
+    #[pyo3(signature = (x, lower, upper, additional_rounds, weights = None))]
+    fn fit_continue_aft(
+        &self,
+        py: Python<'_>,
+        x: &Bound<'_, PyAny>,
+        lower: &Bound<'_, PyAny>,
+        upper: &Bound<'_, PyAny>,
+        additional_rounds: usize,
+        weights: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        let xh = extract_design_2d(x)?;
+        let lh = Array1F64::extract(lower)?;
+        let uh = Array1F64::extract(upper)?;
+        let wh = match weights {
+            Some(w) if !w.is_none() => Some(Array1F64::extract(w)?),
+            _ => None,
+        };
+        let xr = xh.as_mat_ref()?;
+        let ls = lh.as_slice()?;
+        let us = uh.as_slice()?;
+        let ws = match &wh {
+            Some(w) => Some(w.as_slice()?),
+            None => None,
+        };
+        let inner = py
+            .detach(|| {
+                self.inner
+                    .fit_continue_aft(xr, ls, us, ws, additional_rounds)
+            })
+            .map_err(so_err_to_py)?;
+        Ok(Self { inner })
+    }
+
+    #[getter]
+    fn n_trees(&self) -> usize {
+        self.inner.n_trees()
+    }
+
+    #[getter]
+    fn n_features(&self) -> usize {
+        self.inner.n_features()
+    }
+
+    #[getter]
+    fn best_iteration(&self) -> usize {
+        self.inner.best_iteration()
+    }
+
+    #[getter]
+    fn loss(&self) -> &'static str {
+        survival_loss_label(self.inner.loss())
+    }
+
+    #[getter]
+    fn feature_importances<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, self.inner.feature_importances())
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default)
+    }
+}
+
+impl PyReadonlyMapping for PyHistGbdtSurvival {
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("n_trees", self.inner.n_trees())?;
+        out.set_item("n_features", self.inner.n_features())?;
+        out.set_item("best_iteration", self.inner.best_iteration())?;
+        out.set_item("loss", survival_loss_label(self.inner.loss()))?;
+        out.set_item(
+            "feature_importances",
+            PyArray1::from_slice(py, self.inner.feature_importances()),
+        )?;
+        Ok(out)
+    }
+}
+
+/// Fit a Cox Proportional Hazards Histogram GBDT (`efron` or `breslow` ties).
+#[pyfunction]
+#[pyo3(signature = (
+    x,
+    times,
+    events,
+    *,
+    tie_method = "efron",
+    n_estimators = 100,
+    learning_rate = 0.1,
+    max_leaves = 31,
+    max_depth = None,
+    min_samples_leaf = 20,
+    l2_reg = 1.0,
+    l1_reg = 0.0,
+    min_child_weight = 1e-3,
+    min_split_gain = 0.0,
+    max_bins = 255,
+    subsample = 1.0,
+    colsample = 1.0,
+    monotone_cst = None,
+    early_stopping_rounds = None,
+    validation_fraction = 0.1,
+    categorical_features = None,
+    cat_smooth = 10.0,
+    cat_l2 = 10.0,
+    allow_nan_features = false,
+    interaction_constraints = None,
+    weights = None,
+    seed = 42,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full SurvivalGbdtConfig hyperparameter surface"
+)]
+fn fit_hist_gbdt_survival_cox(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    times: &Bound<'_, PyAny>,
+    events: &Bound<'_, PyAny>,
+    tie_method: &str,
+    n_estimators: usize,
+    learning_rate: f64,
+    max_leaves: usize,
+    max_depth: Option<usize>,
+    min_samples_leaf: usize,
+    l2_reg: f64,
+    l1_reg: f64,
+    min_child_weight: f64,
+    min_split_gain: f64,
+    max_bins: usize,
+    subsample: f64,
+    colsample: f64,
+    monotone_cst: Option<&Bound<'_, PyAny>>,
+    early_stopping_rounds: Option<usize>,
+    validation_fraction: f64,
+    categorical_features: Option<&Bound<'_, PyAny>>,
+    cat_smooth: f64,
+    cat_l2: f64,
+    allow_nan_features: bool,
+    interaction_constraints: Option<&Bound<'_, PyAny>>,
+    weights: Option<&Bound<'_, PyAny>>,
+    seed: u64,
+) -> PyResult<PyHistGbdtSurvival> {
+    let xh = extract_design_2d(x)?;
+    let th = Array1F64::extract(times)?;
+    let ev = extract_bool_vec(events)?;
+    let wh = match weights {
+        Some(w) if !w.is_none() => Some(Array1F64::extract(w)?),
+        _ => None,
+    };
+    let xr = xh.as_mat_ref()?;
+    let ts = th.as_slice()?;
+    let ws = match &wh {
+        Some(w) => Some(w.as_slice()?),
+        None => None,
+    };
+    let cfg = SurvivalGbdtConfig {
+        loss: SurvivalGbdtLoss::Cox {
+            tie_method: parse_survival_tie_method(tie_method)?,
+        },
+        n_estimators,
+        learning_rate,
+        max_depth: max_depth.unwrap_or(6),
+        max_leaves,
+        min_child_samples: min_samples_leaf,
+        min_child_weight,
+        reg_lambda: l2_reg,
+        reg_alpha: l1_reg,
+        min_split_gain,
+        max_bins,
+        colsample_bytree: colsample,
+        subsample,
+        monotone_constraints: extract_monotone_cst(monotone_cst)?,
+        early_stopping_rounds,
+        validation_fraction,
+        seed,
+        categorical_features: extract_categorical_features(categorical_features)?,
+        cat_smooth,
+        cat_l2,
+        allow_nan_features,
+        interaction_constraints: extract_interaction_constraints(interaction_constraints)?,
+    };
+    let inner = py
+        .detach(|| HistGbdtSurvival::fit_cox(xr, ts, &ev, ws, &cfg))
+        .map_err(so_err_to_py)?;
+    Ok(PyHistGbdtSurvival { inner })
+}
+
+/// Fit an interval-censored Accelerated Failure Time (AFT) Histogram GBDT (`normal`, `logistic`, or `extreme`).
+#[pyfunction]
+#[pyo3(signature = (
+    x,
+    lower,
+    upper,
+    *,
+    dist = "normal",
+    scale = 1.0,
+    n_estimators = 100,
+    learning_rate = 0.1,
+    max_leaves = 31,
+    max_depth = None,
+    min_samples_leaf = 20,
+    l2_reg = 1.0,
+    l1_reg = 0.0,
+    min_child_weight = 1e-3,
+    min_split_gain = 0.0,
+    max_bins = 255,
+    subsample = 1.0,
+    colsample = 1.0,
+    monotone_cst = None,
+    early_stopping_rounds = None,
+    validation_fraction = 0.1,
+    categorical_features = None,
+    cat_smooth = 10.0,
+    cat_l2 = 10.0,
+    allow_nan_features = false,
+    interaction_constraints = None,
+    weights = None,
+    seed = 42,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full SurvivalGbdtConfig hyperparameter surface"
+)]
+fn fit_hist_gbdt_survival_aft(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    lower: &Bound<'_, PyAny>,
+    upper: &Bound<'_, PyAny>,
+    dist: &str,
+    scale: f64,
+    n_estimators: usize,
+    learning_rate: f64,
+    max_leaves: usize,
+    max_depth: Option<usize>,
+    min_samples_leaf: usize,
+    l2_reg: f64,
+    l1_reg: f64,
+    min_child_weight: f64,
+    min_split_gain: f64,
+    max_bins: usize,
+    subsample: f64,
+    colsample: f64,
+    monotone_cst: Option<&Bound<'_, PyAny>>,
+    early_stopping_rounds: Option<usize>,
+    validation_fraction: f64,
+    categorical_features: Option<&Bound<'_, PyAny>>,
+    cat_smooth: f64,
+    cat_l2: f64,
+    allow_nan_features: bool,
+    interaction_constraints: Option<&Bound<'_, PyAny>>,
+    weights: Option<&Bound<'_, PyAny>>,
+    seed: u64,
+) -> PyResult<PyHistGbdtSurvival> {
+    let xh = extract_design_2d(x)?;
+    let lh = Array1F64::extract(lower)?;
+    let uh = Array1F64::extract(upper)?;
+    let wh = match weights {
+        Some(w) if !w.is_none() => Some(Array1F64::extract(w)?),
+        _ => None,
+    };
+    let xr = xh.as_mat_ref()?;
+    let ls = lh.as_slice()?;
+    let us = uh.as_slice()?;
+    let ws = match &wh {
+        Some(w) => Some(w.as_slice()?),
+        None => None,
+    };
+    let cfg = SurvivalGbdtConfig {
+        loss: SurvivalGbdtLoss::Aft {
+            dist: parse_survival_aft_dist(dist)?,
+            scale,
+        },
+        n_estimators,
+        learning_rate,
+        max_depth: max_depth.unwrap_or(6),
+        max_leaves,
+        min_child_samples: min_samples_leaf,
+        min_child_weight,
+        reg_lambda: l2_reg,
+        reg_alpha: l1_reg,
+        min_split_gain,
+        max_bins,
+        colsample_bytree: colsample,
+        subsample,
+        monotone_constraints: extract_monotone_cst(monotone_cst)?,
+        early_stopping_rounds,
+        validation_fraction,
+        seed,
+        categorical_features: extract_categorical_features(categorical_features)?,
+        cat_smooth,
+        cat_l2,
+        allow_nan_features,
+        interaction_constraints: extract_interaction_constraints(interaction_constraints)?,
+    };
+    let inner = py
+        .detach(|| HistGbdtSurvival::fit_aft(xr, ls, us, ws, &cfg))
+        .map_err(so_err_to_py)?;
+    Ok(PyHistGbdtSurvival { inner })
+}
+
+// ============================================================================
+// 3c. Exact TreeSHAP Explainers & Frozen Result Handles
+// ============================================================================
+
+/// Frozen TreeSHAP feature attribution result handle (`so_learners::TreeShapValues`).
+#[pyclass(
+    frozen,
+    mapping,
+    name = "TreeShapValues",
+    module = "statoxide.learners"
+)]
+struct PyTreeShapValues {
+    inner: TreeShapValues,
+}
+
+impl PyTreeShapValues {
+    fn values_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let arr1 = PyArray1::from_slice(py, &self.inner.values);
+        if self.inner.num_outputs == 1 {
+            Ok(arr1
+                .reshape([self.inner.n_rows, self.inner.n_features])?
+                .into_any())
+        } else {
+            Ok(arr1
+                .reshape([
+                    self.inner.n_rows,
+                    self.inner.num_outputs,
+                    self.inner.n_features,
+                ])?
+                .into_any())
+        }
+    }
+}
+
+#[pymethods]
+impl PyTreeShapValues {
+    /// Attribution array of shape `(n_rows, n_features)` for single-output models or
+    /// `(n_rows, num_outputs, n_features)` for multi-output models.
+    #[getter]
+    fn shap_values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.values_py(py)
+    }
+
+    /// Always-3D attribution array of shape `(n_rows, num_outputs, n_features)`.
+    #[getter]
+    fn shap_values_3d<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray3<f64>>> {
+        PyArray1::from_slice(py, &self.inner.values).reshape([
+            self.inner.n_rows,
+            self.inner.num_outputs,
+            self.inner.n_features,
+        ])
+    }
+
+    /// Expected baseline prediction per output channel, shape `(num_outputs,)`.
+    #[getter]
+    fn base_values<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.base_values)
+    }
+
+    /// Scalar expected value when `num_outputs == 1`, else 1D array of shape `(num_outputs,)`.
+    #[getter]
+    fn expected_value<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        expected_value_to_py(py, &self.inner.base_values)
+    }
+
+    #[getter]
+    fn n_rows(&self) -> usize {
+        self.inner.n_rows
+    }
+
+    #[getter]
+    fn n_features(&self) -> usize {
+        self.inner.n_features
+    }
+
+    #[getter]
+    fn num_outputs(&self) -> usize {
+        self.inner.num_outputs
+    }
+
+    /// Extract the `(n_rows, n_features)` attribution matrix for output channel `output_idx`.
+    fn output_matrix<'py>(
+        &self,
+        py: Python<'py>,
+        output_idx: usize,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let mat = self.inner.output_matrix(output_idx).map_err(so_err_to_py)?;
+        mat_to_pyarray2(py, mat.as_ref())
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default)
+    }
+}
+
+impl PyReadonlyMapping for PyTreeShapValues {
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("shap_values", self.values_py(py)?)?;
+        out.set_item(
+            "base_values",
+            PyArray1::from_slice(py, &self.inner.base_values),
+        )?;
+        out.set_item(
+            "expected_value",
+            expected_value_to_py(py, &self.inner.base_values)?,
+        )?;
+        out.set_item("n_rows", self.inner.n_rows)?;
+        out.set_item("n_features", self.inner.n_features)?;
+        out.set_item("num_outputs", self.inner.num_outputs)?;
+        Ok(out)
+    }
+}
+
+/// Frozen TreeSHAP pairwise interaction result handle (`so_learners::TreeShapInteractions`).
+#[pyclass(
+    frozen,
+    mapping,
+    name = "TreeShapInteractions",
+    module = "statoxide.learners"
+)]
+struct PyTreeShapInteractions {
+    inner: TreeShapInteractions,
+}
+
+impl PyTreeShapInteractions {
+    fn values_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let arr1 = PyArray1::from_slice(py, &self.inner.values);
+        if self.inner.num_outputs == 1 {
+            Ok(arr1
+                .reshape([
+                    self.inner.n_rows,
+                    self.inner.n_features,
+                    self.inner.n_features,
+                ])?
+                .into_any())
+        } else {
+            let arr4: Bound<'py, PyArray4<f64>> = arr1.reshape([
+                self.inner.n_rows,
+                self.inner.num_outputs,
+                self.inner.n_features,
+                self.inner.n_features,
+            ])?;
+            Ok(arr4.into_any())
+        }
+    }
+}
+
+#[pymethods]
+impl PyTreeShapInteractions {
+    /// Pairwise interaction array of shape `(n_rows, n_features, n_features)` for single-output
+    /// models or `(n_rows, num_outputs, n_features, n_features)` for multi-output models.
+    #[getter]
+    fn interactions<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.values_py(py)
+    }
+
+    /// Expected baseline prediction per output channel, shape `(num_outputs,)`.
+    #[getter]
+    fn base_values<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.base_values)
+    }
+
+    /// Scalar expected value when `num_outputs == 1`, else 1D array of shape `(num_outputs,)`.
+    #[getter]
+    fn expected_value<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        expected_value_to_py(py, &self.inner.base_values)
+    }
+
+    #[getter]
+    fn n_rows(&self) -> usize {
+        self.inner.n_rows
+    }
+
+    #[getter]
+    fn n_features(&self) -> usize {
+        self.inner.n_features
+    }
+
+    #[getter]
+    fn num_outputs(&self) -> usize {
+        self.inner.num_outputs
+    }
+
+    /// Extract the symmetric `(n_features, n_features)` interaction matrix for `(row, output_idx)`.
+    #[pyo3(signature = (row, output_idx = 0))]
+    fn row_matrix<'py>(
+        &self,
+        py: Python<'py>,
+        row: usize,
+        output_idx: usize,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let mat = self
+            .inner
+            .row_matrix(row, output_idx)
+            .map_err(so_err_to_py)?;
+        mat_to_pyarray2(py, mat.as_ref())
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default)
+    }
+}
+
+impl PyReadonlyMapping for PyTreeShapInteractions {
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("interactions", self.values_py(py)?)?;
+        out.set_item(
+            "base_values",
+            PyArray1::from_slice(py, &self.inner.base_values),
+        )?;
+        out.set_item(
+            "expected_value",
+            expected_value_to_py(py, &self.inner.base_values)?,
+        )?;
+        out.set_item("n_rows", self.inner.n_rows)?;
+        out.set_item("n_features", self.inner.n_features)?;
+        out.set_item("num_outputs", self.inner.num_outputs)?;
+        Ok(out)
+    }
+}
+
+/// Exact TreeSHAP explainer (`so_learners::TreeShapExplainer`) supporting `HistGbdtRegressor`,
+/// `HistGbdtClassifier`, `HistGbdtSurvival`, `RandomForestRegressor`, and `RandomForestClassifier`.
+#[pyclass(frozen, name = "TreeShapExplainer", module = "statoxide.learners")]
+struct PyTreeShapExplainer {
+    inner: TreeShapExplainer,
+}
+
+#[pymethods]
+impl PyTreeShapExplainer {
+    /// Construct an exact TreeSHAP explainer for a fitted GBDT or Random Forest model.
+    #[new]
+    #[pyo3(signature = (model, *, algorithm = "auto", background = None))]
+    fn new(
+        py: Python<'_>,
+        model: &Bound<'_, PyAny>,
+        algorithm: &str,
+        background: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        let alg = parse_tree_shap_algorithm(algorithm)?;
+        let bg_holder = match background {
+            Some(b) if !b.is_none() => Some(extract_design_2d(b)?),
+            _ => None,
+        };
+        let bg_ref = match &bg_holder {
+            Some(h) => Some(h.as_mat_ref()?),
+            None => None,
+        };
+
+        if let Ok(m) = model.extract::<PyRef<'_, PyHistGbdtRegressor>>() {
+            let model_ref = &m.inner;
+            let inner = py
+                .detach(|| match bg_ref {
+                    Some(bg) => {
+                        TreeShapExplainer::from_gbdt_regressor_with_background(model_ref, bg, alg)
+                    }
+                    None => TreeShapExplainer::from_gbdt_regressor(model_ref, alg),
+                })
+                .map_err(so_err_to_py)?;
+            return Ok(Self { inner });
+        }
+        if let Ok(m) = model.extract::<PyRef<'_, PyHistGbdtClassifier>>() {
+            let model_ref = &m.inner;
+            let inner = py
+                .detach(|| match bg_ref {
+                    Some(bg) => {
+                        TreeShapExplainer::from_gbdt_classifier_with_background(model_ref, bg, alg)
+                    }
+                    None => TreeShapExplainer::from_gbdt_classifier(model_ref, alg),
+                })
+                .map_err(so_err_to_py)?;
+            return Ok(Self { inner });
+        }
+        if let Ok(m) = model.extract::<PyRef<'_, PyHistGbdtSurvival>>() {
+            let model_ref = &m.inner;
+            let inner = py
+                .detach(|| match bg_ref {
+                    Some(bg) => {
+                        TreeShapExplainer::from_gbdt_survival_with_background(model_ref, bg, alg)
+                    }
+                    None => TreeShapExplainer::from_gbdt_survival(model_ref, alg),
+                })
+                .map_err(so_err_to_py)?;
+            return Ok(Self { inner });
+        }
+        if let Ok(m) = model.extract::<PyRef<'_, PyRandomForestRegressor>>() {
+            if bg_ref.is_some() {
+                return Err(PyValueError::new_err(
+                    "background cover calibration is only supported for HistGbdt* models; use InterventionalTreeShapExplainer for background-based RandomForest explanations",
+                ));
+            }
+            let model_ref = &m.inner;
+            let inner = py
+                .detach(|| TreeShapExplainer::from_random_forest_regressor(model_ref, alg))
+                .map_err(so_err_to_py)?;
+            return Ok(Self { inner });
+        }
+        if let Ok(m) = model.extract::<PyRef<'_, PyRandomForestClassifier>>() {
+            if bg_ref.is_some() {
+                return Err(PyValueError::new_err(
+                    "background cover calibration is only supported for HistGbdt* models; use InterventionalTreeShapExplainer for background-based RandomForest explanations",
+                ));
+            }
+            let model_ref = &m.inner;
+            let inner = py
+                .detach(|| TreeShapExplainer::from_random_forest_classifier(model_ref, alg))
+                .map_err(so_err_to_py)?;
+            return Ok(Self { inner });
+        }
+
+        Err(PyTypeError::new_err(
+            "TreeShapExplainer expects HistGbdtRegressor, HistGbdtClassifier, HistGbdtSurvival, RandomForestRegressor, or RandomForestClassifier",
+        ))
+    }
+
+    /// Compute exact per-sample SHAP feature attributions for `x`.
+    fn shap_values(&self, py: Python<'_>, x: &Bound<'_, PyAny>) -> PyResult<PyTreeShapValues> {
+        let xh = extract_design_2d(x)?;
+        let xr = xh.as_mat_ref()?;
+        let inner = py
+            .detach(|| self.inner.shap_values(xr))
+            .map_err(so_err_to_py)?;
+        Ok(PyTreeShapValues { inner })
+    }
+
+    /// Compute exact symmetric per-sample SHAP pairwise interaction matrices for `x`.
+    fn shap_interaction_values(
+        &self,
+        py: Python<'_>,
+        x: &Bound<'_, PyAny>,
+    ) -> PyResult<PyTreeShapInteractions> {
+        let xh = extract_design_2d(x)?;
+        let xr = xh.as_mat_ref()?;
+        let inner = py
+            .detach(|| self.inner.shap_interaction_values(xr))
+            .map_err(so_err_to_py)?;
+        Ok(PyTreeShapInteractions { inner })
+    }
+
+    #[getter]
+    fn base_values<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, self.inner.base_values())
+    }
+
+    #[getter]
+    fn expected_value<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        expected_value_to_py(py, self.inner.base_values())
+    }
+
+    #[getter]
+    fn n_features(&self) -> usize {
+        self.inner.n_features()
+    }
+
+    #[getter]
+    fn num_outputs(&self) -> usize {
+        self.inner.num_outputs()
+    }
+
+    #[getter]
+    fn algorithm(&self) -> &'static str {
+        tree_shap_algorithm_label(self.inner.algorithm())
+    }
+}
+
+/// Exact Interventional TreeSHAP explainer (`so_learners::InterventionalTreeShapExplainer`).
+#[pyclass(
+    frozen,
+    name = "InterventionalTreeShapExplainer",
+    module = "statoxide.learners"
+)]
+struct PyInterventionalTreeShapExplainer {
+    inner: InterventionalTreeShapExplainer,
+}
+
+#[pymethods]
+impl PyInterventionalTreeShapExplainer {
+    /// Construct an interventional TreeSHAP explainer against empirical `background` rows.
+    #[new]
+    fn new(
+        py: Python<'_>,
+        model: &Bound<'_, PyAny>,
+        background: &Bound<'_, PyAny>,
+    ) -> PyResult<Self> {
+        let bg_h = extract_design_2d(background)?;
+        let bg = bg_h.as_mat_ref()?;
+
+        if let Ok(m) = model.extract::<PyRef<'_, PyHistGbdtRegressor>>() {
+            let model_ref = &m.inner;
+            let inner = py
+                .detach(|| InterventionalTreeShapExplainer::from_gbdt_regressor(model_ref, bg))
+                .map_err(so_err_to_py)?;
+            return Ok(Self { inner });
+        }
+        if let Ok(m) = model.extract::<PyRef<'_, PyHistGbdtClassifier>>() {
+            let model_ref = &m.inner;
+            let inner = py
+                .detach(|| InterventionalTreeShapExplainer::from_gbdt_classifier(model_ref, bg))
+                .map_err(so_err_to_py)?;
+            return Ok(Self { inner });
+        }
+        if let Ok(m) = model.extract::<PyRef<'_, PyHistGbdtSurvival>>() {
+            let model_ref = &m.inner;
+            let inner = py
+                .detach(|| InterventionalTreeShapExplainer::from_gbdt_survival(model_ref, bg))
+                .map_err(so_err_to_py)?;
+            return Ok(Self { inner });
+        }
+        if let Ok(m) = model.extract::<PyRef<'_, PyRandomForestRegressor>>() {
+            let model_ref = &m.inner;
+            let inner = py
+                .detach(|| {
+                    InterventionalTreeShapExplainer::from_random_forest_regressor(model_ref, bg)
+                })
+                .map_err(so_err_to_py)?;
+            return Ok(Self { inner });
+        }
+        if let Ok(m) = model.extract::<PyRef<'_, PyRandomForestClassifier>>() {
+            let model_ref = &m.inner;
+            let inner = py
+                .detach(|| {
+                    InterventionalTreeShapExplainer::from_random_forest_classifier(model_ref, bg)
+                })
+                .map_err(so_err_to_py)?;
+            return Ok(Self { inner });
+        }
+
+        Err(PyTypeError::new_err(
+            "InterventionalTreeShapExplainer expects HistGbdtRegressor, HistGbdtClassifier, HistGbdtSurvival, RandomForestRegressor, or RandomForestClassifier",
+        ))
+    }
+
+    /// Compute exact interventional SHAP feature attributions for `x`.
+    fn shap_values(&self, py: Python<'_>, x: &Bound<'_, PyAny>) -> PyResult<PyTreeShapValues> {
+        let xh = extract_design_2d(x)?;
+        let xr = xh.as_mat_ref()?;
+        let inner = py
+            .detach(|| self.inner.shap_values(xr))
+            .map_err(so_err_to_py)?;
+        Ok(PyTreeShapValues { inner })
+    }
+
+    #[getter]
+    fn base_values<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, self.inner.base_values())
+    }
+
+    #[getter]
+    fn expected_value<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        expected_value_to_py(py, self.inner.base_values())
+    }
+
+    #[getter]
+    fn n_features(&self) -> usize {
+        self.inner.n_features()
+    }
+
+    #[getter]
+    fn num_outputs(&self) -> usize {
+        self.inner.num_outputs()
+    }
+
+    #[getter]
+    fn background_rows(&self) -> usize {
+        self.inner.background_rows()
+    }
 }
 
 // ============================================================================
@@ -2433,6 +3941,11 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_class::<PyRandomForestClassifier>()?;
     sub.add_class::<PyHistGbdtRegressor>()?;
     sub.add_class::<PyHistGbdtClassifier>()?;
+    sub.add_class::<PyHistGbdtSurvival>()?;
+    sub.add_class::<PyTreeShapValues>()?;
+    sub.add_class::<PyTreeShapInteractions>()?;
+    sub.add_class::<PyTreeShapExplainer>()?;
+    sub.add_class::<PyInterventionalTreeShapExplainer>()?;
     sub.add_class::<PyGrfRegressionForest>()?;
     sub.add_class::<PyGrfQuantileForest>()?;
     sub.add_class::<PyGrfCausalForest>()?;
@@ -2449,6 +3962,8 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_function(wrap_pyfunction!(fit_random_forest_classifier, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_hist_gbdt_regressor, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_hist_gbdt_classifier, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_hist_gbdt_survival_cox, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_hist_gbdt_survival_aft, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_grf_regression_forest, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_grf_quantile_forest, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_grf_causal_forest, &sub)?)?;

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys as _sys
+from collections.abc import Mapping as _Mapping
 
 from . import bayes_dsl as bayes_dsl
 from ._core import (
@@ -49,6 +50,26 @@ for _sub_name, _sub_mod in (
     ("bayes", bayes),
 ):
     _sys.modules.setdefault(f"{__name__}.{_sub_name}", _sub_mod)
+
+for _mapping_cls in (
+    reg.LinearResult,
+    reg.GlmResult,
+    panel.FeOlsResult,
+    panel.IvResult,
+    survival.CoxPhResult,
+    survival.AftResult,
+    infer.EstimateVec,
+    infer.JointVcovReport,
+    infer.JointWaldResult,
+    infer.SimultaneousCiResult,
+    infer.InferenceComparison,
+    learners.HistGbdtRegressor,
+    learners.HistGbdtClassifier,
+    learners.HistGbdtSurvival,
+    learners.TreeShapValues,
+    learners.TreeShapInteractions,
+):
+    _Mapping.register(_mapping_cls)
 
 __all__ = [
     "StatOxideError",

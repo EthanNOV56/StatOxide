@@ -32,6 +32,7 @@ dependencies = [
     "statsforecast",
     "nutpie",
     "scikit-survival",
+    "shap",
 ]
 
 [tool.uv]

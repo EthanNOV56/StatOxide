@@ -14,26 +14,30 @@ use std::cell::Cell;
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
+use serde::{Deserialize, Serialize};
 use so_autodiff::HyperDual;
 use so_core::{
-    ColumnView, MissingPolicy, SoError, SoResult, TableView, VcovKind, WeightKind,
-    validate_finite_slice,
+    ColumnView, ConfigBuilder, MissingPolicy, Predictable, SoError, SoResult, TableView, VcovKind,
+    WeightKind, Weights, validate_finite_slice,
 };
 use so_formula::{Factor, Formula, FormulaEncoding};
 use so_infer::{
-    ComposablePostStage, Estimate, GeneratedColumn, HypothesisTarget, Inference, InferenceRequest,
-    InferenceVcov, PredictScale, Rows, SingleIndexPredictor, StageIdentity, UpstreamPullback,
-    finish_inference_from_se,
+    ComposablePostStage, Estimate, EstimateVec, GeneratedColumn, HypothesisTarget, Inference,
+    InferenceRequest, InferenceVcov, PredictScale, Rows, SingleIndexPredictor, StageIdentity,
+    UpstreamPullback, finish_inference_from_se,
 };
 use so_linalg::{
     ColPivQrSolver, L2NormAccumulator, Mat, MatRef, SvdSolver, SymEigSolver,
     accurate_mean_and_residuals, col_ref_from_slice, col_to_vec, compensated_dot,
     compensated_gemv_into, compensated_gemv_t_into, dd_add_with_err, inf_norm, l2_norm,
-    mat_max_abs, mat_vec_mul, mat_vec_mul_into, neumaier_sum, symmetrize, validate_finite_mat,
+    mat_max_abs, mat_vec_mul, mat_vec_mul_into, neumaier_sum, symmetrize, two_prod,
+    validate_finite_mat,
 };
+use so_optim::IrlsConfig;
 use so_special::{NeumaierSum, expit, softplus};
 
 use crate::discrete::LogitModel;
+use crate::glm::{GlmConfig, GlmFamily, GlmLink, GlmModel};
 #[cfg(test)]
 use crate::linear::bump_solver_count;
 use crate::linear::{
@@ -280,6 +284,7 @@ fn validate_contrast_matrix(caller: &str, contrasts: MatRef<'_, f64>, p: usize) 
 fn attach_stage_cr0_restriction(
     mut est: Estimate,
     cr0_state: Option<&StageCr0State>,
+    cr0_state_2: Option<&StageCr0State>,
     direction: &[f64],
 ) -> SoResult<Estimate> {
     if let Some(cr0) = cr0_state {
@@ -290,6 +295,17 @@ fn attach_stage_cr0_restriction(
             }
             Cr0Estimability::NumericalUncertainty(reason) => {
                 est = est.with_cr0_numerical_uncertainty(reason)?;
+            }
+        }
+    }
+    if let Some(cr0_2) = cr0_state_2 {
+        match cr0_2.check_contrast(direction)? {
+            Cr0Estimability::Estimable => {}
+            Cr0Estimability::StructuralDependence(reason) => {
+                est = est.with_second_cr0_restriction(reason, 1)?;
+            }
+            Cr0Estimability::NumericalUncertainty(reason) => {
+                est = est.with_second_cr0_numerical_uncertainty(reason)?;
             }
         }
     }
@@ -1169,6 +1185,7 @@ struct OlsStageInner {
     residuals: Box<[f64]>,
     factor: OlsStageFactor,
     cr0_state: Option<StageCr0State>,
+    cr0_state_2: Option<StageCr0State>,
     formula_spec: Option<Vec<StageColumnSpec>>,
     encoding: Option<FormulaEncoding>,
     vcov_hc0: OnceLock<SoResult<Mat<f64>>>,
@@ -1204,7 +1221,7 @@ impl OlsStageInner {
                 .contrast_contributions(g, &self.residuals, "OlsStage::pullback")?;
         let est =
             Estimate::from_upstream_pullback(&self.fit_rows, &self.stage_id, &signed, &self.label)?;
-        attach_stage_cr0_restriction(est, self.cr0_state.as_ref(), g)
+        attach_stage_cr0_restriction(est, self.cr0_state.as_ref(), self.cr0_state_2.as_ref(), g)
     }
 
     /// Exact two-part scalar center `(val_hi, val_lo, val_err)` for a single coordinate `j`.
@@ -1312,7 +1329,7 @@ impl OlsStageInner {
             &signed,
             estimate_label,
         )?;
-        attach_stage_cr0_restriction(est, self.cr0_state.as_ref(), c)
+        attach_stage_cr0_restriction(est, self.cr0_state.as_ref(), self.cr0_state_2.as_ref(), c)
     }
 
     /// Streaming row-tiled multi-RHS HC0/CR0 standard-error reduction over active rows $F$
@@ -1838,10 +1855,50 @@ impl OlsStage {
         )
     }
 
-    /// Evaluate pointwise [`Inference`] (`Hc0`, `Cr0`, `Hac`, or `DriscollKraay`) for all $K$
-    /// contrast columns in `contrasts` ($p \times K$). Uses a single row-tiled streaming pass
-    /// without allocating $O(N)$ root contribution vectors for `Hc0`/`Cr0`, and routes
-    /// `Hac`/`DriscollKraay` directly through [`Self::estimate_contrast`].
+    /// Extract all $p$ fitted coefficients as a joint [`EstimateVec`] with parameter names.
+    ///
+    /// # Errors
+    ///
+    /// Propagates errors from [`Self::estimate_coef`] or [`EstimateVec::new`].
+    pub fn estimate_coefs(&self) -> SoResult<EstimateVec> {
+        let p = self.inner.n_features;
+        let mut ests = Vec::with_capacity(p);
+        for j in 0..p {
+            ests.push(self.estimate_coef(j)?);
+        }
+        EstimateVec::new(ests)?.with_names(self.inner.param_names.clone())
+    }
+
+    /// Extract $K$ contrast columns ($p \times K$) as a joint [`EstimateVec`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::DimensionMismatch`] if `contrasts.nrows() != self.n_features()`,
+    /// [`SoError::InvalidInput`] if `contrasts.ncols() == 0`, or [`SoError::NonFiniteInput`].
+    pub fn estimate_contrasts(&self, contrasts: MatRef<'_, f64>) -> SoResult<EstimateVec> {
+        let p = self.inner.n_features;
+        let k_total = contrasts.ncols();
+        validate_contrast_matrix("OlsStage::estimate_contrasts", contrasts, p)?;
+        if k_total == 0 {
+            return Err(SoError::InvalidInput(
+                "OlsStage::estimate_contrasts requires at least 1 contrast column".to_owned(),
+            ));
+        }
+        let mut col_buf = vec![0.0_f64; p];
+        let mut ests = Vec::with_capacity(k_total);
+        for k in 0..k_total {
+            for (j, slot) in col_buf.iter_mut().enumerate() {
+                *slot = contrasts[(j, k)];
+            }
+            ests.push(self.estimate_contrast(&col_buf)?);
+        }
+        EstimateVec::new(ests)
+    }
+
+    /// Evaluate pointwise [`Inference`] (`Hc0`, `Cr0`, `TwoWayCluster`, `Hac`, or `DriscollKraay`)
+    /// for all $K$ contrast columns in `contrasts` ($p \times K$). Uses a single row-tiled streaming
+    /// pass without allocating $O(N)$ root contribution vectors for `Hc0`/`Cr0`, and routes
+    /// `TwoWayCluster`/`Hac`/`DriscollKraay` directly through [`Self::estimate_contrast`].
     ///
     /// # Errors
     ///
@@ -1864,7 +1921,9 @@ impl OlsStage {
         let tile_vcov = match req.vcov {
             InferenceVcov::Hc0 => BatchTileVcov::Hc0,
             InferenceVcov::Cr0 => BatchTileVcov::Cr0,
-            InferenceVcov::Hac(_) | InferenceVcov::DriscollKraay(_) => {
+            InferenceVcov::TwoWayCluster
+            | InferenceVcov::Hac(_)
+            | InferenceVcov::DriscollKraay(_) => {
                 if k_total == 0 {
                     let zeros = vec![0.0_f64; p];
                     let _ = self.estimate_contrast(&zeros)?.infer(req)?;
@@ -2193,7 +2252,7 @@ fn fit_ols_stage_core(
     }
 
     let intercept_col = exact_unit_intercept_column(x);
-    let has_clusters = rows.root_n_clusters().is_some();
+    let has_clusters = rows.root_n_clusters().is_some() || rows.root_n_second_clusters().is_some();
 
     // Branch 1: intercept-only (`p == 1`, `X = [1, ..., 1]^T`).
     if p == 1 && intercept_col == Some(0) {
@@ -2207,6 +2266,16 @@ fn fit_ols_stage_core(
         ) {
             (Some(hat), Some(root_g), Some(codes)) => {
                 StageCr0State::build("OlsStage", x, hat, root_g, codes, false)?
+            }
+            _ => None,
+        };
+        let cr0_state_2 = match (
+            hat_diag.as_deref(),
+            rows.root_n_second_clusters(),
+            rows.second_cluster_codes(),
+        ) {
+            (Some(hat), Some(root_g2), Some(codes2)) => {
+                StageCr0State::build("OlsStage(axis2)", x, hat, root_g2, codes2, false)?
             }
             _ => None,
         };
@@ -2225,6 +2294,7 @@ fn fit_ols_stage_core(
                 residuals: parts.residuals.into_boxed_slice(),
                 factor: OlsStageFactor::InterceptOnly { n: m },
                 cr0_state,
+                cr0_state_2,
                 formula_spec,
                 encoding,
                 vcov_hc0: OnceLock::new(),
@@ -2320,6 +2390,16 @@ fn fit_ols_stage_core(
             }
             _ => None,
         };
+        let cr0_state_2 = match (
+            hat_diag.as_deref(),
+            rows.root_n_second_clusters(),
+            rows.second_cluster_codes(),
+        ) {
+            (Some(hat), Some(root_g2), Some(codes2)) => {
+                StageCr0State::build("OlsStage(axis2)", x, hat, root_g2, codes2, false)?
+            }
+            _ => None,
+        };
 
         return Ok(OlsStage {
             inner: Arc::new(OlsStageInner {
@@ -2342,6 +2422,7 @@ fn fit_ols_stage_core(
                     n1,
                 },
                 cr0_state,
+                cr0_state_2,
                 formula_spec,
                 encoding,
                 vcov_hc0: OnceLock::new(),
@@ -2433,6 +2514,16 @@ fn fit_ols_stage_core(
         }
         _ => None,
     };
+    let cr0_state_2 = match (
+        hat_diag.as_deref(),
+        rows.root_n_second_clusters(),
+        rows.second_cluster_codes(),
+    ) {
+        (Some(hat), Some(root_g2), Some(codes2)) => {
+            StageCr0State::build("OlsStage(axis2)", x, hat, root_g2, codes2, used_qr_fallback)?
+        }
+        _ => None,
+    };
 
     Ok(OlsStage {
         inner: Arc::new(OlsStageInner {
@@ -2449,6 +2540,7 @@ fn fit_ols_stage_core(
             residuals: residuals.into_boxed_slice(),
             factor,
             cr0_state,
+            cr0_state_2,
             formula_spec,
             encoding,
             vcov_hc0: OnceLock::new(),
@@ -2721,6 +2813,24 @@ impl OlsModel {
                 total_est = total_est.with_cr0_numerical_uncertainty(reason)?;
             }
         }
+        if let (Some(root_g2), Some(codes2)) =
+            (rows.root_n_second_clusters(), rows.second_cluster_codes())
+        {
+            let qr_w = ColPivQrSolver::factor(w.as_ref(), None)?;
+            let hat_w = qr_w.hat_diag()?;
+            if let Some(cr0_2) = StageCr0State::build(
+                "OlsModel::estimate_columns(axis2)",
+                w.as_ref(),
+                &hat_w,
+                root_g2,
+                codes2,
+                true,
+            )? {
+                let mut e_dir = vec![0.0_f64; p];
+                e_dir[column_index] = 1.0;
+                total_est = attach_stage_cr0_restriction(total_est, None, Some(&cr0_2), &e_dir)?;
+            }
+        }
         for upstream in &upstreams {
             total_est = total_est.try_add_upstream(upstream)?;
         }
@@ -2780,6 +2890,7 @@ struct LogitStageInner {
     qr_wx: ColPivQrSolver,
     pearson_resid: Box<[f64]>,
     cr0_state: Option<StageCr0State>,
+    cr0_state_2: Option<StageCr0State>,
     formula_spec: Option<Vec<StageColumnSpec>>,
     encoding: Option<FormulaEncoding>,
     vcov_hc0: OnceLock<SoResult<Mat<f64>>>,
@@ -2874,7 +2985,12 @@ impl LogitStageInner {
         let signed = self.scaled_contrast_contributions(g_scaled, "LogitStage::pullback")?;
         let est =
             Estimate::from_upstream_pullback(&self.fit_rows, &self.stage_id, &signed, &self.label)?;
-        attach_stage_cr0_restriction(est, self.cr0_state.as_ref(), g_scaled)
+        attach_stage_cr0_restriction(
+            est,
+            self.cr0_state.as_ref(),
+            self.cr0_state_2.as_ref(),
+            g_scaled,
+        )
     }
 
     fn estimate_contrast_labeled(
@@ -2896,7 +3012,12 @@ impl LogitStageInner {
             &signed,
             estimate_label,
         )?;
-        attach_stage_cr0_restriction(est, self.cr0_state.as_ref(), &g_eq)
+        attach_stage_cr0_restriction(
+            est,
+            self.cr0_state.as_ref(),
+            self.cr0_state_2.as_ref(),
+            &g_eq,
+        )
     }
 
     fn batch_se_equilibrated(
@@ -3124,10 +3245,48 @@ impl LogitStage {
         )
     }
 
-    /// Evaluate pointwise [`Inference`] (`Hc0`, `Cr0`, `Hac`, or `DriscollKraay`) for all $K$
-    /// log-odds contrast columns in `contrasts` ($p \times K$). Uses multi-RHS weighted QR
-    /// projections without allocating $O(N)$ root contribution vectors for `Hc0`/`Cr0`, and
-    /// routes `Hac`/`DriscollKraay` directly through [`Self::estimate_contrast`].
+    /// Extract all $p$ fitted log-odds coefficients as a joint [`EstimateVec`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates errors from [`Self::estimate_coef`] or [`EstimateVec::new`].
+    pub fn estimate_coefs(&self) -> SoResult<EstimateVec> {
+        let p = self.inner.n_features;
+        let mut ests = Vec::with_capacity(p);
+        for j in 0..p {
+            ests.push(self.estimate_coef(j)?);
+        }
+        EstimateVec::new(ests)?.with_names(self.inner.param_names.clone())
+    }
+
+    /// Extract $K$ contrast columns ($p \times K$) on the log-odds scale as a joint [`EstimateVec`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::DimensionMismatch`] if `contrasts.nrows() != self.n_features()`,
+    /// [`SoError::InvalidInput`] if `contrasts.ncols() == 0`, or [`SoError::NonFiniteInput`].
+    pub fn estimate_contrasts(&self, contrasts: MatRef<'_, f64>) -> SoResult<EstimateVec> {
+        let p = self.inner.n_features;
+        let k_total = contrasts.ncols();
+        validate_contrast_matrix("LogitStage::estimate_contrasts", contrasts, p)?;
+        if k_total == 0 {
+            return Err(SoError::InvalidInput(
+                "LogitStage::estimate_contrasts requires at least 1 contrast column".to_owned(),
+            ));
+        }
+        let mut col_buf = vec![0.0_f64; p];
+        let mut ests = Vec::with_capacity(k_total);
+        for k in 0..k_total {
+            for (j, slot) in col_buf.iter_mut().enumerate() {
+                *slot = contrasts[(j, k)];
+            }
+            ests.push(self.estimate_contrast(&col_buf)?);
+        }
+        EstimateVec::new(ests)
+    }
+
+    /// Evaluate pointwise [`Inference`] (`Hc0`, `Cr0`, `TwoWayCluster`, `Hac`, or `DriscollKraay`)
+    /// for all $K$ log-odds contrast columns in `contrasts` ($p \times K$).
     ///
     /// # Errors
     ///
@@ -3150,7 +3309,9 @@ impl LogitStage {
         let tile_vcov = match req.vcov {
             InferenceVcov::Hc0 => BatchTileVcov::Hc0,
             InferenceVcov::Cr0 => BatchTileVcov::Cr0,
-            InferenceVcov::Hac(_) | InferenceVcov::DriscollKraay(_) => {
+            InferenceVcov::TwoWayCluster
+            | InferenceVcov::Hac(_)
+            | InferenceVcov::DriscollKraay(_) => {
                 if k_total == 0 {
                     let zeros = vec![0.0_f64; p];
                     let _ = self.estimate_contrast(&zeros)?.infer(req)?;
@@ -3794,11 +3955,33 @@ fn fit_logit_stage_core(
 
     // Direction-wise Fisher-linearized leave-one-cluster-out CR0 pre-screen on W_F^{1/2} X_eq
     // using the certified dynamic QR leverage margin (`used_qr_fallback = true`).
-    let cr0_state = match (rows.root_n_clusters(), rows.cluster_codes()) {
-        (Some(root_g), Some(codes)) => {
-            let hat_diag = qr_wx.hat_diag()?;
-            StageCr0State::build("LogitStage", wx_eq.as_ref(), &hat_diag, root_g, codes, true)?
+    let hat_diag_opt = (rows.root_n_clusters().is_some()
+        || rows.root_n_second_clusters().is_some())
+    .then(|| qr_wx.hat_diag())
+    .transpose()?;
+    let cr0_state = match (
+        hat_diag_opt.as_deref(),
+        rows.root_n_clusters(),
+        rows.cluster_codes(),
+    ) {
+        (Some(hat_diag), Some(root_g), Some(codes)) => {
+            StageCr0State::build("LogitStage", wx_eq.as_ref(), hat_diag, root_g, codes, true)?
         }
+        _ => None,
+    };
+    let cr0_state_2 = match (
+        hat_diag_opt.as_deref(),
+        rows.root_n_second_clusters(),
+        rows.second_cluster_codes(),
+    ) {
+        (Some(hat_diag), Some(root_g2), Some(codes2)) => StageCr0State::build(
+            "LogitStage(axis2)",
+            wx_eq.as_ref(),
+            hat_diag,
+            root_g2,
+            codes2,
+            true,
+        )?,
         _ => None,
     };
 
@@ -3815,6 +3998,7 @@ fn fit_logit_stage_core(
             qr_wx,
             pearson_resid: pearson_resid.into_boxed_slice(),
             cr0_state,
+            cr0_state_2,
             formula_spec,
             encoding,
             vcov_hc0: OnceLock::new(),
@@ -3877,5 +4061,1768 @@ impl LogitModel {
             Some(mat.encoding),
             100,
         )
+    }
+}
+
+// ============================================================================
+// AutoInfer 2.0: Universal GLM First-Stage Provider (`GlmStage`)
+// ============================================================================
+
+fn default_glm_stage_missing() -> MissingPolicy {
+    MissingPolicy::Raise
+}
+
+/// Configuration for [`GlmModel::fit_stage`] and [`GlmModel::fit_stage_formula`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GlmStageConfig {
+    /// Exponential-dispersion or quasi-likelihood GLM family.
+    pub family: GlmFamily,
+    /// Link function (`None` uses the family's canonical/default link).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<GlmLink>,
+    /// Optional fixed offset vector aligned to input `rows`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<Vec<f64>>,
+    /// Typed observation weights (`Uniform`, `Analytic`, or `Sampling`; `Frequency` rejected).
+    #[serde(default)]
+    pub weights: Weights,
+    /// Missing-value policy (`Raise` or `Omit`; `Propagate` rejected).
+    #[serde(default = "default_glm_stage_missing")]
+    pub missing: MissingPolicy,
+    /// Underlying IRLS solver configuration (`ridge` must be `0.0`).
+    #[serde(default)]
+    pub irls: IrlsConfig,
+}
+
+impl Default for GlmStageConfig {
+    fn default() -> Self {
+        Self::new(GlmFamily::Gaussian)
+    }
+}
+
+impl GlmStageConfig {
+    /// Construct a default [`GlmStageConfig`] for `family` using its canonical link.
+    #[must_use]
+    pub fn new(family: GlmFamily) -> Self {
+        Self {
+            family,
+            link: None,
+            offset: None,
+            weights: Weights::Uniform,
+            missing: MissingPolicy::Raise,
+            irls: IrlsConfig::default(),
+        }
+    }
+
+    /// Start a fluent [`GlmStageBuilder`] for `family`.
+    #[must_use]
+    pub fn builder(family: GlmFamily) -> GlmStageBuilder {
+        GlmStageBuilder {
+            config: Self::new(family),
+        }
+    }
+
+    /// Override the link function.
+    #[must_use]
+    pub fn with_link(mut self, link: GlmLink) -> Self {
+        self.link = Some(link);
+        self
+    }
+
+    /// Attach a fixed offset vector aligned to input `rows`.
+    #[must_use]
+    pub fn with_offset(mut self, offset: Vec<f64>) -> Self {
+        self.offset = Some(offset);
+        self
+    }
+
+    /// Attach typed observation weights (`Uniform`, `Analytic`, or `Sampling`).
+    #[must_use]
+    pub fn with_weights(mut self, weights: Weights) -> Self {
+        self.weights = weights;
+        self
+    }
+
+    /// Set the missing-value policy (`Raise` or `Omit`).
+    #[must_use]
+    pub fn with_missing(mut self, missing: MissingPolicy) -> Self {
+        self.missing = missing;
+        self
+    }
+
+    /// Override the underlying [`IrlsConfig`].
+    #[must_use]
+    pub fn with_irls(mut self, irls: IrlsConfig) -> Self {
+        self.irls = irls;
+        self
+    }
+
+    /// Validate all configuration invariants before fitting.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::UnsupportedOperation`] for `Weights::Frequency` or `irls.ridge > 0.0`,
+    /// [`SoError::InvalidInput`] for `MissingPolicy::Propagate` or invalid family/IRLS settings,
+    /// or [`SoError::NonFiniteInput`] for non-finite family parameters.
+    pub fn validate(&self) -> SoResult<()> {
+        self.family.validate()?;
+        if matches!(self.weights, Weights::Frequency(_)) {
+            return Err(SoError::UnsupportedOperation(
+                "GlmStage does not support compressed Weights::Frequency because each Sample row represents one independent unit; expand rows or use Uniform/Analytic/Sampling weights"
+                    .to_owned(),
+            ));
+        }
+        if !self.irls.ridge.is_finite() {
+            return Err(SoError::NonFiniteInput {
+                name: "GlmStageConfig::irls.ridge".to_owned(),
+                index: 0,
+            });
+        }
+        if self.irls.ridge > 0.0 {
+            return Err(SoError::UnsupportedOperation(
+                "GlmStage requires unpenalized IRLS (ridge == 0.0) for valid first-order score pullbacks"
+                    .to_owned(),
+            ));
+        }
+        if self.irls.ridge < 0.0 {
+            return Err(SoError::InvalidInput(format!(
+                "GlmStageConfig::irls.ridge must be 0.0, got {}",
+                self.irls.ridge
+            )));
+        }
+        self.missing.validate_for_estimation("GlmStage")?;
+        Ok(())
+    }
+}
+
+/// Fluent builder for [`GlmStageConfig`] implementing [`ConfigBuilder`].
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct GlmStageBuilder {
+    config: GlmStageConfig,
+}
+
+impl GlmStageBuilder {
+    /// Set the GLM family.
+    #[must_use]
+    pub fn with_family(mut self, family: GlmFamily) -> Self {
+        self.config.family = family;
+        self
+    }
+
+    /// Override the link function.
+    #[must_use]
+    pub fn with_link(mut self, link: GlmLink) -> Self {
+        self.config.link = Some(link);
+        self
+    }
+
+    /// Attach a fixed offset vector.
+    #[must_use]
+    pub fn with_offset(mut self, offset: Vec<f64>) -> Self {
+        self.config.offset = Some(offset);
+        self
+    }
+
+    /// Attach typed observation weights.
+    #[must_use]
+    pub fn with_weights(mut self, weights: Weights) -> Self {
+        self.config.weights = weights;
+        self
+    }
+
+    /// Set the missing-value policy (`Raise` or `Omit`).
+    #[must_use]
+    pub fn with_missing(mut self, missing: MissingPolicy) -> Self {
+        self.config.missing = missing;
+        self
+    }
+
+    /// Set the IRLS solver configuration.
+    #[must_use]
+    pub fn with_irls(mut self, irls: IrlsConfig) -> Self {
+        self.config.irls = irls;
+        self
+    }
+}
+
+impl ConfigBuilder for GlmStageBuilder {
+    type Config = GlmStageConfig;
+
+    fn build(self) -> SoResult<Self::Config> {
+        self.config.validate()?;
+        Ok(self.config)
+    }
+}
+
+/// Exact unfloored exponential-dispersion family variance $V_{\text{exact}}(\mu)$ (never
+/// clamping $\mu$ to `1e-12`), failing closed on non-positive or non-finite values.
+fn glm_exact_variance(family: GlmFamily, mu: f64, idx: usize) -> SoResult<f64> {
+    if !mu.is_finite() {
+        return Err(SoError::NumericalInstability(format!(
+            "GlmStage: non-finite fitted mean mu at local index {idx}"
+        )));
+    }
+    let v = match family {
+        GlmFamily::Gaussian => 1.0,
+        GlmFamily::Binomial | GlmFamily::QuasiBinomial => mu * (1.0 - mu),
+        GlmFamily::Poisson | GlmFamily::QuasiPoisson => mu,
+        GlmFamily::Gamma => mu * mu,
+        GlmFamily::InverseGaussian => mu * mu * mu,
+        GlmFamily::NegativeBinomial { alpha } => mu + alpha * mu * mu,
+        GlmFamily::Tweedie { var_power } => {
+            if var_power == 0.0 {
+                1.0
+            } else {
+                mu.powf(var_power)
+            }
+        }
+    };
+    if !v.is_finite() || v <= 0.0 {
+        return Err(SoError::NumericalInstability(format!(
+            "GlmStage: exact family variance is non-positive or non-finite ({v:.6e}) at local index {idx} (mu={mu:.6e})"
+        )));
+    }
+    Ok(v)
+}
+
+struct GlmStageInner {
+    stage_id: StageIdentity,
+    fit_rows: Rows,
+    label: String,
+    family: GlmFamily,
+    link: GlmLink,
+    weight_kind: WeightKind,
+    n_features: usize,
+    param_names: Vec<String>,
+    coefficients: Box<[f64]>,
+    col_rms: Box<[f64]>,
+    beta_eq: Box<[f64]>,
+    qr_wx: ColPivQrSolver,
+    irls_resid: Box<[f64]>,
+    cr0_state: Option<StageCr0State>,
+    cr0_state_2: Option<StageCr0State>,
+    encoding: Option<FormulaEncoding>,
+    vcov_hc0: OnceLock<SoResult<Mat<f64>>>,
+}
+
+impl GlmStageInner {
+    fn equilibrate_contrast(&self, c: &[f64], caller: &str) -> SoResult<Vec<f64>> {
+        let mut g_eq = Vec::with_capacity(self.n_features);
+        for (j, (&cj, &rms)) in c.iter().zip(self.col_rms.iter()).enumerate() {
+            if cj == 0.0 {
+                g_eq.push(0.0);
+                continue;
+            }
+            let scaled = cj / rms;
+            if !scaled.is_finite() || scaled == 0.0 {
+                return Err(SoError::NumericalInstability(format!(
+                    "{caller}: contrast equilibration not representable at index {j}"
+                )));
+            }
+            g_eq.push(scaled);
+        }
+        Ok(g_eq)
+    }
+
+    fn contrast_center(&self, c: &[f64], caller: &str) -> SoResult<(f64, f64, f64)> {
+        let mut acc_hi = 0.0_f64;
+        let mut acc_lo = 0.0_f64;
+        let mut val_err = 0.0_f64;
+        for (j, (&cj, &bj)) in c.iter().zip(self.coefficients.iter()).enumerate() {
+            if cj == 0.0 || bj == 0.0 {
+                continue;
+            }
+            let (p_hi, p_lo) = two_prod(cj, bj);
+            if !p_hi.is_finite() || !p_lo.is_finite() {
+                return Err(SoError::NumericalInstability(format!(
+                    "{caller}: non-finite contrast product at index {j}"
+                )));
+            }
+            let ((n_hi, n_lo), e_a) = dd_add_with_err(acc_hi, acc_lo, p_hi, p_lo)?;
+            acc_hi = n_hi;
+            acc_lo = n_lo;
+            val_err += e_a;
+        }
+        if !acc_hi.is_finite() || !acc_lo.is_finite() || !val_err.is_finite() {
+            return Err(SoError::NumericalInstability(format!(
+                "{caller}: non-finite contrast center"
+            )));
+        }
+        Ok((acc_hi, acc_lo, val_err))
+    }
+
+    fn scaled_contrast_contributions(&self, g_scaled: &[f64], caller: &str) -> SoResult<Vec<f64>> {
+        let q_tilde = self.qr_wx.solve_x_xtx_inv_contrast(g_scaled)?;
+        let m = self.irls_resid.len();
+        let mut signed = Vec::with_capacity(m);
+        for (k, (&qk, &rk)) in q_tilde.iter().zip(self.irls_resid.iter()).enumerate() {
+            signed.push(checked_contrib_product(qk, rk, caller, k)?);
+        }
+        Ok(signed)
+    }
+
+    fn pullback_scaled_contrast(&self, g_scaled: &[f64]) -> SoResult<Estimate> {
+        let signed = self.scaled_contrast_contributions(g_scaled, "GlmStage::pullback")?;
+        let est =
+            Estimate::from_upstream_pullback(&self.fit_rows, &self.stage_id, &signed, &self.label)?;
+        attach_stage_cr0_restriction(
+            est,
+            self.cr0_state.as_ref(),
+            self.cr0_state_2.as_ref(),
+            g_scaled,
+        )
+    }
+
+    fn estimate_contrast_labeled(
+        &self,
+        c: &[f64],
+        center: (f64, f64, f64),
+        estimate_label: String,
+        caller: &str,
+    ) -> SoResult<Estimate> {
+        let g_eq = self.equilibrate_contrast(c, caller)?;
+        let signed = self.scaled_contrast_contributions(&g_eq, caller)?;
+        let est = Estimate::from_stage_contributions_two_part(
+            &self.fit_rows,
+            &self.stage_id,
+            &self.label,
+            center.0,
+            center.1,
+            center.2,
+            &signed,
+            estimate_label,
+        )?;
+        attach_stage_cr0_restriction(
+            est,
+            self.cr0_state.as_ref(),
+            self.cr0_state_2.as_ref(),
+            &g_eq,
+        )
+    }
+
+    fn vcov_hc0(&self) -> SoResult<MatRef<'_, f64>> {
+        self.vcov_hc0
+            .get_or_init(|| {
+                let p = self.n_features;
+                let mut cols = Vec::with_capacity(p);
+                let mut e = vec![0.0_f64; p];
+                for j in 0..p {
+                    e.fill(0.0);
+                    e[j] = 1.0;
+                    let g_eq = self.equilibrate_contrast(&e, "GlmStage::vcov_hc0")?;
+                    cols.push(self.scaled_contrast_contributions(&g_eq, "GlmStage::vcov_hc0")?);
+                }
+                hc0_vcov_from_stage_contribs(&cols)
+            })
+            .as_ref()
+            .map(Mat::as_ref)
+            .map_err(Clone::clone)
+    }
+}
+
+struct GlmPullback {
+    stage: Arc<GlmStageInner>,
+    x_eval_eq: Mat<f64>,
+    v_eval: Box<[f64]>,
+}
+
+impl UpstreamPullback for GlmPullback {
+    fn pullback(&self, adjoint: &[f64]) -> SoResult<Estimate> {
+        let m_eval = self.x_eval_eq.nrows();
+        let p = self.x_eval_eq.ncols();
+        if adjoint.len() != m_eval {
+            return Err(SoError::DimensionMismatch {
+                context: "GlmStage::pullback adjoint".to_owned(),
+                expected: m_eval,
+                actual: adjoint.len(),
+            });
+        }
+        let mut av_vec = vec![0.0_f64; m_eval];
+        for (j, ((&aj, &vj), av_slot)) in adjoint
+            .iter()
+            .zip(self.v_eval.iter())
+            .zip(av_vec.iter_mut())
+            .enumerate()
+        {
+            if !aj.is_finite() {
+                return Err(SoError::NonFiniteInput {
+                    name: "adjoint".to_owned(),
+                    index: j,
+                });
+            }
+            if aj == 0.0 {
+                continue;
+            }
+            if !vj.is_finite() || vj == 0.0 {
+                return Err(SoError::NumericalInstability(format!(
+                    "GlmStage::pullback: link derivative is zero or non-finite for nonzero adjoint at local index {j}"
+                )));
+            }
+            let av = aj * vj;
+            if !av.is_finite() || av == 0.0 {
+                return Err(SoError::NumericalInstability(format!(
+                    "GlmStage::pullback: nonzero adjoint-derivative product not representable at local index {j}"
+                )));
+            }
+            *av_slot = av;
+        }
+        let mut g_scaled = vec![0.0_f64; p];
+        compensated_gemv_t_underflow_zero(self.x_eval_eq.as_ref(), &av_vec, &mut g_scaled)?;
+        self.stage.pullback_scaled_contrast(&g_scaled)
+    }
+}
+
+/// Fitted full-column-rank unpenalized Generalized Linear Model Stage-1 provider retaining
+/// its equilibrated IRLS weighted QR factorization and signed IRLS residuals for zero-refit
+/// predictions (on `Response` or `Link` scale) and first-order uncertainty pullbacks.
+///
+/// Cloning is $O(1)$ (`Arc` handle) and preserves [`StageIdentity`] across downstream branches.
+#[derive(Clone)]
+pub struct GlmStage {
+    inner: Arc<GlmStageInner>,
+}
+
+impl fmt::Debug for GlmStage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GlmStage")
+            .field("label", &self.label())
+            .field("family", &self.inner.family)
+            .field("link", &self.inner.link)
+            .field("n_fit", &self.inner.fit_rows.len())
+            .field("n_features", &self.inner.n_features)
+            .finish()
+    }
+}
+
+impl GlmStage {
+    /// Return the validated active fitting row selection $F$ attached to this stage.
+    #[inline]
+    #[must_use]
+    pub fn rows(&self) -> &Rows {
+        &self.inner.fit_rows
+    }
+
+    /// Return the fitted GLM coefficient vector $\hat{\beta} \in \mathbb{R}^p$.
+    #[inline]
+    #[must_use]
+    pub fn coefficients(&self) -> &[f64] {
+        &self.inner.coefficients
+    }
+
+    /// Return the number of design columns $p$.
+    #[inline]
+    #[must_use]
+    pub fn n_features(&self) -> usize {
+        self.inner.n_features
+    }
+
+    /// Return the parameter names (length $p$).
+    #[inline]
+    #[must_use]
+    pub fn param_names(&self) -> &[String] {
+        &self.inner.param_names
+    }
+
+    /// Return the GLM family.
+    #[inline]
+    #[must_use]
+    pub fn family(&self) -> GlmFamily {
+        self.inner.family
+    }
+
+    /// Return the active link function.
+    #[inline]
+    #[must_use]
+    pub fn link(&self) -> GlmLink {
+        self.inner.link
+    }
+
+    /// Return the descriptive label of this upstream stage.
+    #[inline]
+    #[must_use]
+    pub fn label(&self) -> &str {
+        &self.inner.label
+    }
+
+    /// Return `true` iff `self` and `other` identify the exact same fitted upstream stage.
+    #[inline]
+    #[must_use]
+    pub fn same_stage(&self, other: &Self) -> bool {
+        self.inner.stage_id.same_stage(&other.inner.stage_id)
+    }
+
+    /// Extract a composable first-order [`Estimate`] for the `col_index`-th fitted coefficient.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::InvalidInput`] if `col_index >= self.n_features()`, or numerical errors.
+    pub fn estimate_coef(&self, col_index: usize) -> SoResult<Estimate> {
+        let p = self.inner.n_features;
+        if col_index >= p {
+            return Err(SoError::InvalidInput(format!(
+                "GlmStage::estimate_coef: col_index {col_index} out of bounds for {p} feature(s)"
+            )));
+        }
+        let center = (self.inner.coefficients[col_index], 0.0, 0.0);
+        let mut c = vec![0.0_f64; p];
+        c[col_index] = 1.0;
+        let est_label = format!(
+            "{}[{}]",
+            self.inner.label, self.inner.param_names[col_index]
+        );
+        self.inner
+            .estimate_contrast_labeled(&c, center, est_label, "GlmStage::estimate_coef")
+    }
+
+    /// Extract all $p$ fitted coefficients as a joint [`EstimateVec`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates errors from [`Self::estimate_coef`] or [`EstimateVec::new`].
+    pub fn estimate_coefs(&self) -> SoResult<EstimateVec> {
+        let p = self.inner.n_features;
+        let mut ests = Vec::with_capacity(p);
+        for j in 0..p {
+            ests.push(self.estimate_coef(j)?);
+        }
+        EstimateVec::new(ests)?.with_names(self.inner.param_names.clone())
+    }
+
+    /// Extract a composable first-order [`Estimate`] for the named term `term` (matching
+    /// [`Self::param_names`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::InvalidInput`] if `term` is not found or ambiguous.
+    pub fn estimate_term(&self, term: &str) -> SoResult<Estimate> {
+        let mut matched = None;
+        for (j, name) in self.inner.param_names.iter().enumerate() {
+            if name == term {
+                if matched.is_some() {
+                    return Err(SoError::InvalidInput(format!(
+                        "GlmStage::estimate_term: term `{term}` matched multiple columns"
+                    )));
+                }
+                matched = Some(j);
+            }
+        }
+        let col_index = matched.ok_or_else(|| {
+            SoError::InvalidInput(format!(
+                "GlmStage::estimate_term: term `{term}` not found in {:?}",
+                self.inner.param_names
+            ))
+        })?;
+        self.estimate_coef(col_index)
+    }
+
+    /// Extract a composable first-order [`Estimate`] for an arbitrary linear contrast
+    /// $c^\top \hat{\beta}$ on the linear-predictor scale.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::DimensionMismatch`] if `contrast.len() != self.n_features()`,
+    /// [`SoError::NonFiniteInput`] if `contrast` is non-finite, or numerical errors.
+    pub fn estimate_contrast(&self, contrast: &[f64]) -> SoResult<Estimate> {
+        validate_contrast_slice(
+            "GlmStage::estimate_contrast",
+            contrast,
+            self.inner.n_features,
+        )?;
+        let center = self
+            .inner
+            .contrast_center(contrast, "GlmStage::estimate_contrast")?;
+        let est_label = format!("contrast({})", self.inner.label);
+        self.inner.estimate_contrast_labeled(
+            contrast,
+            center,
+            est_label,
+            "GlmStage::estimate_contrast",
+        )
+    }
+
+    /// Extract $K$ contrast columns ($p \times K$) as a joint [`EstimateVec`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::DimensionMismatch`] if `contrasts.nrows() != self.n_features()`,
+    /// [`SoError::InvalidInput`] if `contrasts.ncols() == 0`, or [`SoError::NonFiniteInput`].
+    pub fn estimate_contrasts(&self, contrasts: MatRef<'_, f64>) -> SoResult<EstimateVec> {
+        let p = self.inner.n_features;
+        let k_total = contrasts.ncols();
+        validate_contrast_matrix("GlmStage::estimate_contrasts", contrasts, p)?;
+        if k_total == 0 {
+            return Err(SoError::InvalidInput(
+                "GlmStage::estimate_contrasts requires at least 1 contrast column".to_owned(),
+            ));
+        }
+        let mut col_buf = vec![0.0_f64; p];
+        let mut ests = Vec::with_capacity(k_total);
+        for k in 0..k_total {
+            for (j, slot) in col_buf.iter_mut().enumerate() {
+                *slot = contrasts[(j, k)];
+            }
+            ests.push(self.estimate_contrast(&col_buf)?);
+        }
+        EstimateVec::new(ests)
+    }
+
+    /// Evaluate pointwise [`Inference`] for all $K$ contrast columns in `contrasts` ($p \times K$).
+    ///
+    /// # Errors
+    ///
+    /// Propagates all contrast validation, design, LOCO, and inference errors.
+    pub fn infer_contrasts(
+        &self,
+        contrasts: MatRef<'_, f64>,
+        req: &InferenceRequest,
+    ) -> SoResult<Vec<Inference>> {
+        let p = self.inner.n_features;
+        let k_total = contrasts.ncols();
+        validate_contrast_matrix("GlmStage::infer_contrasts", contrasts, p)?;
+        let _ = finish_inference_from_se(0.0, 0.0, 0.0, 0.0, req, Vec::new(), Vec::new())?;
+
+        let tile_vcov = match req.vcov {
+            InferenceVcov::Hc0 => BatchTileVcov::Hc0,
+            InferenceVcov::Cr0 => BatchTileVcov::Cr0,
+            InferenceVcov::TwoWayCluster
+            | InferenceVcov::Hac(_)
+            | InferenceVcov::DriscollKraay(_) => {
+                if k_total == 0 {
+                    let zeros = vec![0.0_f64; p];
+                    let _ = self.estimate_contrast(&zeros)?.infer(req)?;
+                    return Ok(Vec::new());
+                }
+                let mut col_buf = vec![0.0_f64; p];
+                let mut out = Vec::with_capacity(k_total);
+                for k in 0..k_total {
+                    for (j, slot) in col_buf.iter_mut().enumerate() {
+                        *slot = contrasts[(j, k)];
+                    }
+                    out.push(self.estimate_contrast(&col_buf)?.infer(req)?);
+                }
+                return Ok(out);
+            }
+        };
+
+        let mut g_eq_mat = Mat::<f64>::zeros(p, k_total);
+        let mut centers = Vec::with_capacity(k_total);
+        let mut col_buf = vec![0.0_f64; p];
+        for k in 0..k_total {
+            for (j, slot) in col_buf.iter_mut().enumerate() {
+                *slot = contrasts[(j, k)];
+            }
+            let g_eq = self
+                .inner
+                .equilibrate_contrast(&col_buf, "GlmStage::infer_contrasts")?;
+            for (j, &val) in g_eq.iter().enumerate() {
+                g_eq_mat[(j, k)] = val;
+            }
+            centers.push(
+                self.inner
+                    .contrast_center(&col_buf, "GlmStage::infer_contrasts")?,
+            );
+        }
+
+        let n_clusters = if tile_vcov == BatchTileVcov::Cr0 {
+            let g = validate_batch_cr0_design(&self.inner.fit_rows, &self.inner.label)?;
+            check_batch_cr0_contrasts(
+                self.inner.cr0_state.as_ref(),
+                &self.inner.label,
+                g_eq_mat.as_ref(),
+            )?;
+            g
+        } else {
+            0
+        };
+        if k_total == 0 {
+            return Ok(Vec::new());
+        }
+
+        let ses = qr_batch_se(
+            &self.inner.qr_wx,
+            g_eq_mat.as_ref(),
+            &self.inner.irls_resid,
+            &self.inner.fit_rows,
+            tile_vcov,
+            n_clusters,
+            "GlmStage::infer_contrasts",
+        )?;
+
+        let mut out = Vec::with_capacity(k_total);
+        for (&(hi, lo, err), &se) in centers.iter().zip(ses.iter()) {
+            out.push(finish_inference_from_se(
+                hi,
+                lo,
+                err,
+                se,
+                req,
+                Vec::new(),
+                Vec::new(),
+            )?);
+        }
+        Ok(out)
+    }
+
+    /// Evaluate pointwise [`Inference`] for all $p$ fitted coefficients under `req`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates all validation, design, LOCO, and inference errors of [`Self::infer_contrasts`].
+    pub fn infer_coefs(&self, req: &InferenceRequest) -> SoResult<Vec<Inference>> {
+        let p = self.inner.n_features;
+        let mut eye = Mat::<f64>::zeros(p, p);
+        for j in 0..p {
+            eye[(j, j)] = 1.0;
+        }
+        self.infer_contrasts(eye.as_ref(), req)
+    }
+
+    /// Generate mean-response predictions $\hat{\mu}_j = g^{-1}(x_{E,j}^\top \hat{\beta})$ on
+    /// `eval_rows` bound to this stage's weighted-QR first-order pullback.
+    ///
+    /// # Errors
+    ///
+    /// Propagates all errors from [`Self::predict_with_scale`].
+    pub fn predict(&self, eval_rows: &Rows, x_eval: MatRef<'_, f64>) -> SoResult<GeneratedColumn> {
+        self.predict_with_scale(eval_rows, x_eval, None, PredictScale::Response)
+    }
+
+    /// Generate predictions on `eval_rows` at either [`PredictScale::Response`] ($\hat{\mu}_j$)
+    /// or [`PredictScale::Link`] ($\hat{\eta}_j = x_{E,j}^\top \hat{\beta} + o_{E,j}$) with
+    /// optional `offset_eval`, bound to this stage's weighted-QR first-order pullback.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::InvalidInput`] on root mismatch, [`SoError::DimensionMismatch`] on
+    /// matrix/offset dimension mismatches, [`SoError::NonFiniteInput`] on non-finite inputs, or
+    /// [`SoError::NumericalInstability`] if equilibration, link evaluation, or derivatives fail.
+    pub fn predict_with_scale(
+        &self,
+        eval_rows: &Rows,
+        x_eval: MatRef<'_, f64>,
+        offset_eval: Option<&[f64]>,
+        scale: PredictScale,
+    ) -> SoResult<GeneratedColumn> {
+        if !self.inner.fit_rows.same_root(eval_rows) {
+            return Err(SoError::InvalidInput(
+                "GlmStage::predict: eval_rows do not belong to the same root Sample as the fitted stage"
+                    .to_owned(),
+            ));
+        }
+        let m_eval = eval_rows.len();
+        let p = self.inner.n_features;
+        if x_eval.nrows() != m_eval {
+            return Err(SoError::DimensionMismatch {
+                context: "GlmStage::predict x_eval rows".to_owned(),
+                expected: m_eval,
+                actual: x_eval.nrows(),
+            });
+        }
+        if x_eval.ncols() != p {
+            return Err(SoError::DimensionMismatch {
+                context: "GlmStage::predict x_eval cols".to_owned(),
+                expected: p,
+                actual: x_eval.ncols(),
+            });
+        }
+        validate_finite_mat("x_eval", x_eval)?;
+        if let Some(off) = offset_eval {
+            if off.len() != m_eval {
+                return Err(SoError::DimensionMismatch {
+                    context: "GlmStage::predict offset_eval".to_owned(),
+                    expected: m_eval,
+                    actual: off.len(),
+                });
+            }
+            validate_finite_slice("offset_eval", off)?;
+        }
+
+        let mut x_eval_eq = Mat::<f64>::zeros(m_eval, p);
+        for l in 0..p {
+            let rms_l = self.inner.col_rms[l];
+            for j in 0..m_eval {
+                let raw = x_eval[(j, l)];
+                if raw == 0.0 {
+                    continue;
+                }
+                let scaled = raw / rms_l;
+                if !scaled.is_finite() || scaled == 0.0 {
+                    return Err(SoError::NumericalInstability(format!(
+                        "GlmStage::predict: covariate equilibration not representable at local index {j}, col {l}"
+                    )));
+                }
+                x_eval_eq[(j, l)] = scaled;
+            }
+        }
+
+        let mut eta_vec = vec![0.0_f64; m_eval];
+        compensated_gemv_underflow_zero(x_eval_eq.as_ref(), &self.inner.beta_eq, &mut eta_vec)?;
+        if let Some(off) = offset_eval {
+            for (e, &o) in eta_vec.iter_mut().zip(off.iter()) {
+                *e += o;
+            }
+        }
+
+        let mut preds = Vec::with_capacity(m_eval);
+        let mut v_eval = Vec::with_capacity(m_eval);
+        for (j, &eta) in eta_vec.iter().enumerate() {
+            if !eta.is_finite() {
+                return Err(SoError::NumericalInstability(format!(
+                    "GlmStage::predict: non-finite linear predictor at local index {j}"
+                )));
+            }
+            match scale {
+                PredictScale::Link => {
+                    preds.push(eta);
+                    v_eval.push(1.0);
+                }
+                PredictScale::Response => {
+                    let hd = self
+                        .inner
+                        .link
+                        .inv_link_hyperdual(HyperDual::new(eta, 1.0, 0.0, 0.0))?;
+                    if !hd.val.is_finite() || !hd.d1.is_finite() {
+                        return Err(SoError::NumericalInstability(format!(
+                            "GlmStage::predict: non-finite response or link derivative at local index {j}"
+                        )));
+                    }
+                    preds.push(hd.val);
+                    v_eval.push(hd.d1);
+                }
+            }
+        }
+
+        let pullback = Arc::new(GlmPullback {
+            stage: Arc::clone(&self.inner),
+            x_eval_eq,
+            v_eval: v_eval.into_boxed_slice(),
+        });
+        let pred_label = format!("pred({})", self.inner.label);
+        GeneratedColumn::new(eval_rows.clone(), preds, pred_label, pullback)
+    }
+
+    /// Generate mean-response predictions from a [`TableView`] aligned to `eval_rows` for a
+    /// formula-fitted [`GlmStage`] (supporting categoricals, interactions, transforms, and
+    /// formula offsets without requiring the response column).
+    ///
+    /// # Errors
+    ///
+    /// Propagates all errors from [`Self::predict_table_with_scale`].
+    pub fn predict_table(
+        &self,
+        eval_rows: &Rows,
+        table: &TableView<'_>,
+    ) -> SoResult<GeneratedColumn> {
+        self.predict_table_with_scale(eval_rows, table, None, PredictScale::Response)
+    }
+
+    /// Generate predictions on `PredictScale::Response` or `PredictScale::Link` from a
+    /// [`TableView`] aligned to `eval_rows` for a formula-fitted [`GlmStage`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::InvalidInput`] if this stage was not fitted via
+    /// [`GlmModel::fit_stage_formula`], or propagates formula-transform and prediction errors.
+    pub fn predict_table_with_scale(
+        &self,
+        eval_rows: &Rows,
+        table: &TableView<'_>,
+        offset_eval: Option<&[f64]>,
+        scale: PredictScale,
+    ) -> SoResult<GeneratedColumn> {
+        let Some(ref enc) = self.inner.encoding else {
+            return Err(SoError::InvalidInput(
+                "GlmStage::predict_table requires a GlmStage fitted via GlmModel::fit_stage_formula"
+                    .to_owned(),
+            ));
+        };
+        if !self.inner.fit_rows.same_root(eval_rows) {
+            return Err(SoError::InvalidInput(
+                "GlmStage::predict_table: eval_rows do not belong to the same root Sample"
+                    .to_owned(),
+            ));
+        }
+        if table.nrows() != eval_rows.len() {
+            return Err(SoError::DimensionMismatch {
+                context: "GlmStage::predict_table table rows".to_owned(),
+                expected: eval_rows.len(),
+                actual: table.nrows(),
+            });
+        }
+        let dm = enc.predictor_only(false, true).transform(table)?;
+        let off = offset_eval.or(dm.offset.as_deref());
+        self.predict_with_scale(eval_rows, dm.x.as_ref(), off, scale)
+    }
+}
+
+impl Predictable<TableView<'_>> for GlmStage {
+    type Output = Vec<f64>;
+
+    fn predict(&self, input: &TableView<'_>) -> SoResult<Self::Output> {
+        let Some(ref enc) = self.inner.encoding else {
+            return Err(SoError::InvalidInput(
+                "Predictable<TableView> requires a GlmStage fitted via GlmModel::fit_stage_formula"
+                    .to_owned(),
+            ));
+        };
+        let dm = enc.predictor_only(false, true).transform(input)?;
+        let m_eval = dm.x.nrows();
+        let mut eta_vec = vec![0.0_f64; m_eval];
+        mat_vec_mul_into(dm.x.as_ref(), &self.inner.coefficients, &mut eta_vec)?;
+        if let Some(off) = dm.offset.as_deref() {
+            for (e, &o) in eta_vec.iter_mut().zip(off.iter()) {
+                *e += o;
+            }
+        }
+        let mut out = Vec::with_capacity(m_eval);
+        for (j, &eta) in eta_vec.iter().enumerate() {
+            let hd = self
+                .inner
+                .link
+                .inv_link_hyperdual(HyperDual::new(eta, 1.0, 0.0, 0.0))?;
+            if !hd.val.is_finite() {
+                return Err(SoError::NumericalInstability(format!(
+                    "GlmStage::predict: non-finite response at row {j}"
+                )));
+            }
+            out.push(hd.val);
+        }
+        Ok(out)
+    }
+}
+
+impl HypothesisTarget for GlmStage {
+    fn param_names(&self) -> &[String] {
+        &self.inner.param_names
+    }
+
+    fn params(&self) -> &[f64] {
+        &self.inner.coefficients
+    }
+
+    fn vcov(&self) -> SoResult<MatRef<'_, f64>> {
+        self.inner.vcov_hc0()
+    }
+
+    fn vcov_kind(&self) -> VcovKind {
+        VcovKind::HC0
+    }
+
+    fn weight_kind(&self) -> WeightKind {
+        self.inner.weight_kind
+    }
+
+    fn residual_df(&self) -> Option<f64> {
+        let df = self
+            .inner
+            .fit_rows
+            .len()
+            .saturating_sub(self.inner.n_features) as f64;
+        (df > 0.0).then_some(df)
+    }
+
+    fn is_full_rank(&self) -> bool {
+        true
+    }
+}
+
+impl SingleIndexPredictor for GlmStage {
+    fn eval_link_hyperdual(&self, eta: HyperDual, scale: PredictScale) -> SoResult<HyperDual> {
+        match scale {
+            PredictScale::Link => Ok(eta),
+            PredictScale::Response => self.inner.link.inv_link_hyperdual(eta),
+        }
+    }
+
+    fn formula_encoding(&self) -> Option<&FormulaEncoding> {
+        self.inner.encoding.as_ref()
+    }
+}
+
+impl ComposablePostStage for GlmStage {
+    fn stage_identity(&self) -> &StageIdentity {
+        &self.inner.stage_id
+    }
+
+    fn training_rows(&self) -> &Rows {
+        &self.inner.fit_rows
+    }
+
+    fn pullback_param_gradient(&self, j_theta: &[f64]) -> SoResult<Estimate> {
+        validate_contrast_slice(
+            "GlmStage::pullback_param_gradient",
+            j_theta,
+            self.inner.n_features,
+        )?;
+        let g_eq = self
+            .inner
+            .equilibrate_contrast(j_theta, "GlmStage::pullback_param_gradient")?;
+        self.inner.pullback_scaled_contrast(&g_eq)
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal shared GlmStage constructor serving both raw-matrix and formula entry points"
+)]
+fn fit_glm_stage_core(
+    rows: &Rows,
+    x: MatRef<'_, f64>,
+    y: &[f64],
+    config: &GlmStageConfig,
+    label: String,
+    col_names: Option<Vec<String>>,
+    encoding: Option<FormulaEncoding>,
+) -> SoResult<GlmStage> {
+    const SEP_RATIO_TOL: f64 = 1e-6;
+
+    config.validate()?;
+    let n_raw = rows.len();
+    let p = x.ncols();
+    if x.nrows() != n_raw {
+        return Err(SoError::DimensionMismatch {
+            context: "GlmModel::fit_stage x rows".to_owned(),
+            expected: n_raw,
+            actual: x.nrows(),
+        });
+    }
+    if y.len() != n_raw {
+        return Err(SoError::DimensionMismatch {
+            context: "GlmModel::fit_stage y".to_owned(),
+            expected: n_raw,
+            actual: y.len(),
+        });
+    }
+    if n_raw == 0 || p == 0 {
+        return Err(SoError::InvalidInput(format!(
+            "GlmModel::fit_stage requires non-empty design matrix, got {n_raw}x{p}"
+        )));
+    }
+    if let Some(ref off) = config.offset
+        && off.len() != n_raw
+    {
+        return Err(SoError::DimensionMismatch {
+            context: "GlmModel::fit_stage offset".to_owned(),
+            expected: n_raw,
+            actual: off.len(),
+        });
+    }
+    if let Some(w_slice) = config.weights.as_slice()
+        && w_slice.len() != n_raw
+    {
+        return Err(SoError::DimensionMismatch {
+            context: "GlmModel::fit_stage weights".to_owned(),
+            expected: n_raw,
+            actual: w_slice.len(),
+        });
+    }
+
+    // Step 1: listwise MissingPolicy handling on (x, y, offset, weights).
+    let kept_indices: Vec<usize> = match config.missing {
+        MissingPolicy::Raise => {
+            validate_finite_mat("x", x)?;
+            validate_finite_slice("y", y)?;
+            if let Some(ref off) = config.offset {
+                validate_finite_slice("offset", off)?;
+            }
+            config.weights.validate_len(n_raw)?;
+            (0..n_raw).collect()
+        }
+        MissingPolicy::Omit => {
+            // Unconditionally reject ±Inf everywhere before omitting NaNs.
+            for i in 0..n_raw {
+                if y[i].is_infinite() {
+                    return Err(SoError::NonFiniteInput {
+                        name: "y".to_owned(),
+                        index: i,
+                    });
+                }
+                for j in 0..p {
+                    if x[(i, j)].is_infinite() {
+                        return Err(SoError::NonFiniteInput {
+                            name: "x".to_owned(),
+                            index: i * p + j,
+                        });
+                    }
+                }
+            }
+            if let Some(ref off) = config.offset {
+                for (i, &v) in off.iter().enumerate() {
+                    if v.is_infinite() {
+                        return Err(SoError::NonFiniteInput {
+                            name: "offset".to_owned(),
+                            index: i,
+                        });
+                    }
+                }
+            }
+            if let Some(w_slice) = config.weights.as_slice() {
+                for (i, &v) in w_slice.iter().enumerate() {
+                    if v.is_infinite() {
+                        return Err(SoError::NonFiniteInput {
+                            name: "weights".to_owned(),
+                            index: i,
+                        });
+                    }
+                }
+            }
+
+            let mut kept = Vec::with_capacity(n_raw);
+            for i in 0..n_raw {
+                let mut ok = !y[i].is_nan();
+                if ok {
+                    for j in 0..p {
+                        if x[(i, j)].is_nan() {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok
+                    && let Some(ref off) = config.offset
+                    && off[i].is_nan()
+                {
+                    ok = false;
+                }
+                if ok
+                    && let Some(w_slice) = config.weights.as_slice()
+                    && w_slice[i].is_nan()
+                {
+                    ok = false;
+                }
+                if ok {
+                    kept.push(i);
+                }
+            }
+            kept
+        }
+        MissingPolicy::Propagate => {
+            return Err(SoError::InvalidInput(
+                "GlmStage does not support MissingPolicy::Propagate".to_owned(),
+            ));
+        }
+    };
+
+    let rows_ret = if kept_indices.len() == n_raw {
+        rows.clone()
+    } else {
+        rows.select_local_indices(&kept_indices)?
+    };
+    let weights_ret = if kept_indices.len() == n_raw {
+        config.weights.clone()
+    } else {
+        config.weights.select_rows(&kept_indices)?
+    };
+    weights_ret.validate_len(rows_ret.len())?;
+
+    // Step 2: filter strictly positive weights (w_i > 0) and equilibrate by exact power of 2.
+    let active_rel: Vec<usize> = match weights_ret.as_slice() {
+        None => (0..rows_ret.len()).collect(),
+        Some(w_slice) => w_slice
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &wv)| (wv > 0.0).then_some(idx))
+            .collect(),
+    };
+    let m_f = active_rel.len();
+    if m_f <= p {
+        return Err(SoError::InsufficientObservations {
+            context: "GlmModel::fit_stage active residual degrees of freedom".to_owned(),
+            required: p + 1,
+            actual: m_f,
+        });
+    }
+    let fit_rows = if active_rel.len() == rows_ret.len() {
+        rows_ret
+    } else {
+        rows_ret.select_local_indices(&active_rel)?
+    };
+
+    let w_eq: Vec<f64> = if weights_ret.is_uniform() {
+        vec![1.0_f64; m_f]
+    } else {
+        weights_ret.equilibrated_active(kept_indices.len())?
+    };
+    if w_eq.len() != m_f {
+        return Err(SoError::DimensionMismatch {
+            context: "GlmModel::fit_stage equilibrated active weights".to_owned(),
+            expected: m_f,
+            actual: w_eq.len(),
+        });
+    }
+
+    let mut x_act = Mat::<f64>::zeros(m_f, p);
+    let mut y_act = Vec::with_capacity(m_f);
+    let mut off_act = config.offset.as_ref().map(|_| Vec::with_capacity(m_f));
+    for (dst, &rel_idx) in active_rel.iter().enumerate() {
+        let orig_i = kept_indices[rel_idx];
+        y_act.push(y[orig_i]);
+        for j in 0..p {
+            x_act[(dst, j)] = x[(orig_i, j)];
+        }
+        if let (Some(dst_off), Some(src_off)) = (&mut off_act, &config.offset) {
+            dst_off.push(src_off[orig_i]);
+        }
+    }
+
+    // Step 3: fit unpenalized GLM via `GlmModel::fit` on equilibrated active rows.
+    let link = config.link.unwrap_or_else(|| config.family.default_link());
+    let mut glm_cfg = GlmConfig::new(config.family)
+        .with_link(link)
+        .with_missing(MissingPolicy::Raise)
+        .with_vcov_kind(VcovKind::Homoskedastic);
+    glm_cfg.irls = config.irls.clone();
+    if let Some(ref off) = off_act {
+        glm_cfg = glm_cfg.with_offset(off.clone());
+    }
+    if !weights_ret.is_uniform() {
+        glm_cfg = glm_cfg.with_weights(Weights::analytic(w_eq.clone())?);
+    }
+
+    let fit = GlmModel::fit(x_act.as_ref(), &y_act, &glm_cfg, col_names.as_deref())?;
+    if !fit.converged {
+        return Err(SoError::ConvergenceFailure {
+            algorithm: "GlmModel::fit_stage IRLS".to_owned(),
+            iterations: fit.iterations,
+            detail: "GLM IRLS did not converge".to_owned(),
+        });
+    }
+    if fit.rank < p {
+        return Err(SoError::SingularMatrix(format!(
+            "GlmModel::fit_stage requires full-column-rank design (rank {} < {p})",
+            fit.rank
+        )));
+    }
+    validate_finite_slice("GlmStage coefficients", &fit.coefficients)?;
+
+    // Step 4: column-RMS equilibrate active design X_F and evaluate baseline sigma_0.
+    let sqrt_m = (m_f as f64).sqrt();
+    let mut col_rms = vec![0.0_f64; p];
+    let mut x_eq = Mat::<f64>::zeros(m_f, p);
+    let mut col_buf = vec![0.0_f64; m_f];
+    for j in 0..p {
+        let mut max_abs = 0.0_f64;
+        for i in 0..m_f {
+            max_abs = max_abs.max(x_act[(i, j)].abs());
+        }
+        if max_abs == 0.0 {
+            return Err(SoError::SingularMatrix(format!(
+                "GlmModel::fit_stage: active design column {j} is identically zero"
+            )));
+        }
+        for (i, slot) in col_buf.iter_mut().enumerate() {
+            *slot = x_act[(i, j)] / max_abs;
+        }
+        let snorm = l2_norm(&col_buf);
+        let rms_ratio = snorm / sqrt_m;
+        let rms = max_abs * rms_ratio;
+        if !snorm.is_finite()
+            || !rms_ratio.is_finite()
+            || rms_ratio == 0.0
+            || !rms.is_finite()
+            || rms == 0.0
+        {
+            return Err(SoError::NumericalInstability(format!(
+                "GlmModel::fit_stage: column RMS equilibration failed at column {j}"
+            )));
+        }
+        col_rms[j] = rms;
+        for (i, &scaled_i) in col_buf.iter().enumerate() {
+            x_eq[(i, j)] = scaled_i / rms_ratio;
+        }
+    }
+
+    let qr_x0 = ColPivQrSolver::factor(x_eq.as_ref(), None)?;
+    if qr_x0.rank() < p {
+        return Err(SoError::SingularMatrix(format!(
+            "GlmModel::fit_stage: unweighted active design is rank-deficient (rank {} < {p})",
+            qr_x0.rank()
+        )));
+    }
+    let sigma_0 = sigma_min_from_full_rank_qr(&qr_x0, m_f)?;
+    let raw_rank_floor = (m_f.max(p) as f64) * f64::EPSILON;
+    if !sigma_0.is_finite() || sigma_0 <= raw_rank_floor {
+        return Err(SoError::SingularMatrix(format!(
+            "GlmModel::fit_stage: unweighted active design is numerically rank-deficient (sigma_0={sigma_0:.3e})"
+        )));
+    }
+
+    let mut beta_eq = Vec::with_capacity(p);
+    for j in 0..p {
+        let bj_eq = fit.coefficients[j] * col_rms[j];
+        if !bj_eq.is_finite() {
+            return Err(SoError::NumericalInstability(format!(
+                "GlmModel::fit_stage: equilibrated coefficient overflowed at column {j}"
+            )));
+        }
+        beta_eq.push(bj_eq);
+    }
+
+    // Step 5: terminal unclamped (mu_i, mu_i'), exact unfloored V(mu_i), weighted QR, and
+    // signed IRLS score residuals preserving sgn(mu_i') (critical for Inverse / InverseSquared).
+    let mut eta = vec![0.0_f64; m_f];
+    compensated_gemv_underflow_zero(x_eq.as_ref(), &beta_eq, &mut eta)?;
+    if let Some(ref off) = off_act {
+        for (e, &o) in eta.iter_mut().zip(off.iter()) {
+            *e += o;
+        }
+    }
+
+    let mut wx_eq = Mat::<f64>::zeros(m_f, p);
+    let mut irls_resid = Vec::with_capacity(m_f);
+    for i in 0..m_f {
+        let ei = eta[i];
+        if !ei.is_finite() {
+            return Err(SoError::NumericalInstability(format!(
+                "GlmModel::fit_stage: non-finite linear predictor at active index {i}"
+            )));
+        }
+        let hd = link.inv_link_hyperdual(HyperDual::new(ei, 1.0, 0.0, 0.0))?;
+        let mu_i = hd.val;
+        let mu_prime = hd.d1;
+        if !mu_i.is_finite() || !mu_prime.is_finite() || mu_prime == 0.0 {
+            return Err(SoError::NumericalInstability(format!(
+                "GlmModel::fit_stage: invalid inverse-link value or zero derivative at active index {i} (eta={ei:.6e})"
+            )));
+        }
+        let v_i = glm_exact_variance(config.family, mu_i, i)?;
+        let sqrt_w_eq = w_eq[i].sqrt();
+        let inv_sqrt_v = 1.0 / v_i.sqrt();
+        let sqrt_w_irls = sqrt_w_eq * mu_prime.abs() * inv_sqrt_v;
+        if !sqrt_w_irls.is_finite() || sqrt_w_irls <= 0.0 {
+            return Err(SoError::NumericalInstability(format!(
+                "GlmModel::fit_stage: IRLS working weight degenerate at active index {i}"
+            )));
+        }
+        for j in 0..p {
+            wx_eq[(i, j)] = sqrt_w_irls * x_eq[(i, j)];
+        }
+        let r_i = mu_prime.signum() * sqrt_w_eq * (y_act[i] - mu_i) * inv_sqrt_v;
+        if !r_i.is_finite() {
+            return Err(SoError::NumericalInstability(format!(
+                "GlmModel::fit_stage: signed IRLS residual non-finite at active index {i}"
+            )));
+        }
+        irls_resid.push(r_i);
+    }
+
+    let qr_wx = ColPivQrSolver::factor(wx_eq.as_ref(), None)?;
+    if qr_wx.rank() < p {
+        return Err(SoError::NumericalInstability(format!(
+            "GlmModel::fit_stage: IRLS weighted design dropped rank ({} < {p}); possible separation or boundary mu",
+            qr_wx.rank()
+        )));
+    }
+    let sigma_w = sigma_min_from_full_rank_qr(&qr_wx, m_f)?;
+    if !sigma_w.is_finite() || sigma_w <= SEP_RATIO_TOL * sigma_0 {
+        return Err(SoError::NumericalInstability(format!(
+            "GlmModel::fit_stage: Fisher information near-singular or separated (sigma_W/sigma_0 = {:.3e})",
+            sigma_w / sigma_0
+        )));
+    }
+
+    // Step 6: dual-axis LOCO cluster pre-screen on W_IRLS^{1/2} X_eq.
+    let hat_diag_opt = (fit_rows.root_n_clusters().is_some()
+        || fit_rows.root_n_second_clusters().is_some())
+    .then(|| qr_wx.hat_diag())
+    .transpose()?;
+    let cr0_state = match (
+        hat_diag_opt.as_deref(),
+        fit_rows.root_n_clusters(),
+        fit_rows.cluster_codes(),
+    ) {
+        (Some(hat_diag), Some(root_g), Some(codes)) => {
+            StageCr0State::build("GlmStage", wx_eq.as_ref(), hat_diag, root_g, codes, true)?
+        }
+        _ => None,
+    };
+    let cr0_state_2 = match (
+        hat_diag_opt.as_deref(),
+        fit_rows.root_n_second_clusters(),
+        fit_rows.second_cluster_codes(),
+    ) {
+        (Some(hat_diag), Some(root_g2), Some(codes2)) => StageCr0State::build(
+            "GlmStage(axis2)",
+            wx_eq.as_ref(),
+            hat_diag,
+            root_g2,
+            codes2,
+            true,
+        )?,
+        _ => None,
+    };
+
+    Ok(GlmStage {
+        inner: Arc::new(GlmStageInner {
+            stage_id: StageIdentity::new(),
+            fit_rows,
+            label,
+            family: config.family,
+            link,
+            weight_kind: config.weights.kind(),
+            n_features: p,
+            param_names: fit.col_names,
+            coefficients: fit.coefficients.into_boxed_slice(),
+            col_rms: col_rms.into_boxed_slice(),
+            beta_eq: beta_eq.into_boxed_slice(),
+            qr_wx,
+            irls_resid: irls_resid.into_boxed_slice(),
+            cr0_state,
+            cr0_state_2,
+            encoding,
+            vcov_hc0: OnceLock::new(),
+        }),
+    })
+}
+
+impl GlmModel {
+    /// Fit a reusable full-column-rank unpenalized Generalized Linear Model first-stage provider
+    /// on `(rows, x, y, config)` retaining its equilibrated weighted-QR factorization and signed
+    /// IRLS score residuals for multi-stage predictions and first-order uncertainty pullbacks.
+    ///
+    /// Supports all exponential-dispersion and quasi-likelihood families (`Gaussian`, `Binomial`,
+    /// `Poisson`, `Gamma`, `InverseGaussian`, `NegativeBinomial`, `Tweedie`, `QuasiPoisson`,
+    /// `QuasiBinomial`) and canonical/non-canonical links, offsets, and `Uniform`/`Analytic`/`Sampling`
+    /// weights.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::UnsupportedOperation`] for `Weights::Frequency` or `irls.ridge > 0.0`,
+    /// [`SoError::InvalidInput`] / [`SoError::DimensionMismatch`] / [`SoError::NonFiniteInput`]
+    /// on invalid inputs, [`SoError::InsufficientObservations`] if active `m <= p`,
+    /// [`SoError::ConvergenceFailure`] if IRLS fails to converge, [`SoError::SingularMatrix`] on
+    /// rank-deficient design, or [`SoError::NumericalInstability`] on separation or boundary $\mu$.
+    pub fn fit_stage(
+        rows: &Rows,
+        x: MatRef<'_, f64>,
+        y: &[f64],
+        config: &GlmStageConfig,
+        label: impl Into<String>,
+    ) -> SoResult<GlmStage> {
+        fit_glm_stage_core(rows, x, y, config, label.into(), None, None)
+    }
+
+    /// Fit a reusable full-column-rank unpenalized GLM first-stage provider from a Wilkinson–Rogers
+    /// `formula` against `table`, retaining [`FormulaEncoding`] so [`GlmStage::predict_table`]
+    /// supports categorical predictors, interactions, transforms, and formula offsets without
+    /// requiring the response column at prediction time.
+    ///
+    /// # Errors
+    ///
+    /// Returns formula, dimension, validation, convergence, rank, or numerical errors.
+    pub fn fit_stage_formula(
+        rows: &Rows,
+        table: &TableView<'_>,
+        formula: &str,
+        config: &GlmStageConfig,
+    ) -> SoResult<GlmStage> {
+        config.validate()?;
+        let n_raw = rows.len();
+        if table.nrows() != n_raw {
+            return Err(SoError::DimensionMismatch {
+                context: "GlmModel::fit_stage_formula table rows".to_owned(),
+                expected: n_raw,
+                actual: table.nrows(),
+            });
+        }
+        if let Some(ref off) = config.offset
+            && off.len() != n_raw
+        {
+            return Err(SoError::DimensionMismatch {
+                context: "GlmModel::fit_stage_formula offset".to_owned(),
+                expected: n_raw,
+                actual: off.len(),
+            });
+        }
+        if let Some(w_slice) = config.weights.as_slice()
+            && w_slice.len() != n_raw
+        {
+            return Err(SoError::DimensionMismatch {
+                context: "GlmModel::fit_stage_formula weights".to_owned(),
+                expected: n_raw,
+                actual: w_slice.len(),
+            });
+        }
+
+        let parsed = Formula::parse(formula)?;
+        let mut aux_numeric: Vec<(&str, &[f64])> = Vec::new();
+        if let Some(ref off) = config.offset {
+            aux_numeric.push(("offset", off.as_slice()));
+        }
+        if let Some(w_slice) = config.weights.as_slice() {
+            aux_numeric.push(("weights", w_slice));
+        }
+
+        let dm = parsed.materialize_with_aux(table, config.missing, &aux_numeric, &[])?;
+        let y_col = dm.y.as_ref().ok_or_else(|| {
+            SoError::FormulaError(
+                "GlmModel::fit_stage_formula requires a two-sided formula with a response variable"
+                    .to_owned(),
+            )
+        })?;
+        let y = col_to_vec(y_col.as_ref());
+        let kept_rows = if dm.kept_rows.len() == n_raw {
+            rows.clone()
+        } else {
+            rows.select_local_indices(&dm.kept_rows)?
+        };
+
+        let mut sub_cfg = config.clone();
+        sub_cfg.missing = MissingPolicy::Raise;
+        if let Some(ref off) = config.offset {
+            sub_cfg.offset = Some(dm.kept_rows.iter().map(|&idx| off[idx]).collect());
+        } else if let Some(dm_off) = dm.offset {
+            sub_cfg.offset = Some(dm_off);
+        }
+        if !config.weights.is_uniform() {
+            sub_cfg.weights = config.weights.select_rows(&dm.kept_rows)?;
+        }
+
+        let label = format!("glm_stage({formula})");
+        fit_glm_stage_core(
+            &kept_rows,
+            dm.x.as_ref(),
+            &y,
+            &sub_cfg,
+            label,
+            Some(dm.col_names),
+            Some(dm.encoding),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use so_core::{OwnedColumn, SoRng, Table};
+    use so_infer::Sample;
+
+    #[test]
+    fn glm_stage_canonical_gamma_inverse_and_poisson_match_case_weight_fd() {
+        // 1. Gamma + Inverse link explicitly exercises negative link derivative sgn(mu') == -1!
+        let n = 40usize;
+        let mut rng = SoRng::seed(1701);
+        let ids: Vec<i64> = (0..n).map(|i| i as i64).collect();
+        let c1: Vec<i64> = (0..n).map(|i| (i % 8) as i64).collect();
+        let c2: Vec<i64> = (0..n).map(|i| (i / 8) as i64).collect();
+        let sample = Sample::new(&ids, Some(&c1))
+            .expect("sample")
+            .with_second_cluster(&c2)
+            .expect("c2");
+        let rows = sample.rows();
+
+        let x1: Vec<f64> = (0..n).map(|i| ((i as f64) / (n as f64)) - 0.5).collect();
+        let x_mat = Mat::from_fn(n, 2, |i, j| if j == 0 { 1.0 } else { x1[i] });
+        let y_gamma: Vec<f64> = x1
+            .iter()
+            .map(|&xi| {
+                let eta = 1.8 + 0.6 * xi;
+                let mu = 1.0 / eta;
+                (mu * (1.0 + 0.12 * rng.standard_normal())).max(0.05)
+            })
+            .collect();
+
+        let cfg = GlmStageConfig::builder(GlmFamily::Gamma)
+            .with_link(GlmLink::Inverse)
+            .build()
+            .expect("cfg");
+        let stage =
+            GlmModel::fit_stage(&rows, x_mat.as_ref(), &y_gamma, &cfg, "gamma_inv").expect("fit");
+
+        // Stage-2 OLS using predicted Gamma response column (tests pullback sign!).
+        let pred_col = stage.predict(&rows, x_mat.as_ref()).expect("pred");
+        let ones = vec![1.0_f64; n];
+        let y2: Vec<f64> = pred_col
+            .values()
+            .iter()
+            .map(|&p| 0.5 + 2.0 * p + 0.1 * rng.standard_normal())
+            .collect();
+        let est_s2 = OlsModel::estimate_columns(
+            &rows,
+            &[
+                DesignColumn::Fixed(&ones),
+                DesignColumn::Generated(&pred_col),
+            ],
+            &y2,
+            1,
+            "s2_gamma",
+        )
+        .expect("s2");
+
+        // Case-weight finite-difference oracle for full two-stage estimand!
+        let eps = 1e-6_f64;
+        let mut w_pert = vec![1.0_f64; n];
+        let mut fd_contribs = Vec::with_capacity(n);
+        let eval_two_stage_slope = |w: &[f64]| -> f64 {
+            let c_w = GlmStageConfig::new(GlmFamily::Gamma)
+                .with_link(GlmLink::Inverse)
+                .with_weights(Weights::analytic(w.to_vec()).expect("w"));
+            let st = GlmModel::fit_stage(&rows, x_mat.as_ref(), &y_gamma, &c_w, "p").expect("st");
+            let pr = st.predict(&rows, x_mat.as_ref()).expect("pr");
+            // Weighted OLS of y2 on [1, pr] with weights w:
+            let w_sum: f64 = w.iter().sum();
+            let mp: f64 = w
+                .iter()
+                .zip(pr.values().iter())
+                .map(|(&wi, &pi)| wi * pi)
+                .sum::<f64>()
+                / w_sum;
+            let my: f64 = w
+                .iter()
+                .zip(y2.iter())
+                .map(|(&wi, &yi)| wi * yi)
+                .sum::<f64>()
+                / w_sum;
+            let mut num = 0.0_f64;
+            let mut den = 0.0_f64;
+            for i in 0..n {
+                let dp = pr.values()[i] - mp;
+                num += w[i] * dp * (y2[i] - my);
+                den += w[i] * dp * dp;
+            }
+            num / den
+        };
+        for k in 0..n {
+            w_pert[k] = 1.0 + eps;
+            let v_plus = eval_two_stage_slope(&w_pert);
+            w_pert[k] = 1.0 - eps;
+            let v_minus = eval_two_stage_slope(&w_pert);
+            w_pert[k] = 1.0;
+            fd_contribs.push((v_plus - v_minus) / (2.0 * eps));
+        }
+        let est_fd =
+            Estimate::from_contributions(&rows, est_s2.value(), &fd_contribs, "fd").expect("fd");
+        for vcov in [
+            InferenceVcov::Hc0,
+            InferenceVcov::Cr0,
+            InferenceVcov::TwoWayCluster,
+        ] {
+            let req = InferenceRequest::new(vcov);
+            let se_got = est_s2.infer(&req).expect("got").std_error.expect("se_got");
+            let se_fd = est_fd.infer(&req).expect("fd").std_error.expect("se_fd");
+            assert!(
+                (se_got - se_fd).abs() <= 1e-8 * se_fd.max(1.0),
+                "Gamma+Inverse two-stage FD SE mismatch ({vcov:?}): got={se_got:.12e}, fd={se_fd:.12e}"
+            );
+        }
+    }
+
+    #[test]
+    fn glm_stage_noncanonical_formula_predictable_and_rejections() {
+        let n = 60usize;
+        let mut rng = SoRng::seed(2025);
+        let ids: Vec<i64> = (0..n).map(|i| i as i64).collect();
+        let c1: Vec<i64> = (0..n).map(|i| (i % 10) as i64).collect();
+        let c2: Vec<i64> = (0..n).map(|i| (i / 10) as i64).collect();
+        let sample = Sample::new(&ids, Some(&c1))
+            .expect("sample")
+            .with_second_cluster(&c2)
+            .expect("c2");
+        let rows = sample.rows();
+
+        let x: Vec<f64> = (0..n).map(|_| rng.standard_normal()).collect();
+        let y_pois: Vec<f64> = x
+            .iter()
+            .map(|&xi| {
+                ((0.6 + 0.5 * xi).exp() + 0.3 * rng.standard_normal())
+                    .max(0.0)
+                    .round()
+            })
+            .collect();
+        let grp: Vec<&str> = (0..n).map(|i| if i % 2 == 0 { "a" } else { "b" }).collect();
+        let tbl = Table::from_columns([
+            ("y", OwnedColumn::F64(y_pois.clone())),
+            ("x", OwnedColumn::F64(x.clone())),
+            ("grp", OwnedColumn::from_strings(&grp)),
+        ])
+        .expect("tbl");
+
+        // Formula Poisson+Log stage matches GlmModel::fit HC0 VCOV to <= 1e-11.
+        let cfg = GlmStageConfig::new(GlmFamily::Poisson).with_link(GlmLink::Log);
+        let stage = GlmModel::fit_stage_formula(&rows, &tbl.as_view(), "y ~ x + grp", &cfg)
+            .expect("fit_stage_formula");
+        let glm_ref = GlmModel::fit_formula(
+            "y ~ x + grp",
+            &tbl.as_view(),
+            MissingPolicy::Raise,
+            &GlmConfig::new(GlmFamily::Poisson).with_vcov_kind(VcovKind::HC0),
+        )
+        .expect("glm_ref");
+
+        let ev = stage.estimate_coefs().expect("estimate_coefs");
+        let v_stage = ev.vcov(InferenceVcov::Hc0).expect("v_stage");
+        for i in 0..3 {
+            for j in 0..3 {
+                assert!(
+                    (v_stage[(i, j)] - glm_ref.vcov[(i, j)]).abs()
+                        <= 1e-11 * glm_ref.vcov[(i, j)].abs().max(1.0),
+                    "GlmStage vs GlmFit HC0[{i},{j}] mismatch"
+                );
+            }
+        }
+
+        // Predictable<TableView> works without response column!
+        let pred_tbl = Table::from_columns([
+            ("x", OwnedColumn::F64(x.clone())),
+            ("grp", OwnedColumn::from_strings(&grp)),
+        ])
+        .expect("pred_tbl");
+        let pred_col = stage
+            .predict_table(&rows, &pred_tbl.as_view())
+            .expect("predict_table");
+        let pred_trait = Predictable::predict(&stage, &pred_tbl.as_view()).expect("Predictable");
+        for (&a, &b) in pred_col.values().iter().zip(pred_trait.iter()) {
+            assert!((a - b).abs() <= 1e-13 * a.abs().max(1.0));
+        }
+
+        // Link-scale prediction matches linear predictor.
+        let link_col = stage
+            .predict_table_with_scale(&rows, &pred_tbl.as_view(), None, PredictScale::Link)
+            .expect("link");
+        for (&mu, &eta) in pred_col.values().iter().zip(link_col.values().iter()) {
+            assert!((eta.exp() - mu).abs() <= 1e-12 * mu.abs().max(1.0));
+        }
+
+        // Fail-closed rejections: Frequency weights, ridge > 0, Propagate missing.
+        assert!(matches!(
+            GlmStageConfig::new(GlmFamily::Poisson)
+                .with_weights(Weights::frequency(vec![1.0; n]).expect("freq"))
+                .validate(),
+            Err(SoError::UnsupportedOperation(_))
+        ));
+        let mut ridge_irls = IrlsConfig::default();
+        ridge_irls.ridge = 0.5;
+        assert!(matches!(
+            GlmStageConfig::new(GlmFamily::Poisson)
+                .with_irls(ridge_irls)
+                .validate(),
+            Err(SoError::UnsupportedOperation(_))
+        ));
+        assert!(matches!(
+            GlmStageConfig::new(GlmFamily::Poisson)
+                .with_missing(MissingPolicy::Propagate)
+                .validate(),
+            Err(SoError::InvalidInput(_))
+        ));
+
+        // Axis-2 single-cluster dummy on OlsStage: Hc0 & Cr0 succeed; TwoWayCluster rejects!
+        let x_loco = Mat::from_fn(n, 2, |i, j| {
+            if j == 0 {
+                1.0
+            } else if c2[i] == 0 {
+                1.0
+            } else {
+                0.0
+            }
+        });
+        let ols_stage =
+            OlsModel::fit_stage(&rows, x_loco.as_ref(), &y_pois, "ols_loco").expect("ols_stage");
+        let b1 = ols_stage.estimate_coef(1).expect("b1");
+        assert!(b1.infer(&InferenceRequest::new(InferenceVcov::Hc0)).is_ok());
+        assert!(b1.infer(&InferenceRequest::new(InferenceVcov::Cr0)).is_ok());
+        assert!(matches!(
+            b1.infer(&InferenceRequest::new(InferenceVcov::TwoWayCluster)),
+            Err(SoError::InsufficientObservations { .. })
+        ));
     }
 }

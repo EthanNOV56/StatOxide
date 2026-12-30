@@ -95,6 +95,17 @@ TIER_C_FN_EXACT: frozenset[str] = frozenset(
         "scale_upper_col_pow2_in_place",
         "set_global_parallelism",
         "validate_finite_mat",
+        # so-linalg vml & fft internal plumbing
+        "autocovariance_rfft",
+        "convolve_circular_rfft",
+        "map_vml_error",
+        "raw_autocorrelation_rfft",
+        "vml_exp_into",
+        "vml_expm1_into",
+        "vml_ln_into",
+        "vml_log1p_into",
+        "vml_pow_scalar_into",
+        "vml_sqrt_into",
         # so-autodiff index helpers
         "lower_tri_index",
         "lower_tri_len",

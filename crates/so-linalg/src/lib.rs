@@ -20,13 +20,19 @@
 )]
 
 pub mod decomp;
+pub mod fft;
 pub mod group;
 pub mod hdfe;
 pub mod matrix_eq;
 pub mod sparse;
 pub mod view;
+pub mod vml;
 
 pub use linearspan::blas::{givens_rotation, householder_reflector};
+pub use linearspan::dense::qr::{
+    merge_triangular_qr, merge_triangular_qr_into, triangular_qr_merge_workspace_bytes,
+    triangular_qr_panel_workspace_bytes, update_triangular_qr_panel_in_place,
+};
 pub use linearspan::{
     Col, ColMut, ColRef, Mat, MatMut, MatRef, NeumaierSum, Par, Workspace, exact_pow2_scale,
     with_fma, with_simd,

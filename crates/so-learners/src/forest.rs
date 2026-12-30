@@ -549,6 +549,14 @@ impl RandomForestRegressor {
     pub fn config(&self) -> &ForestConfig {
         &self.config
     }
+
+    pub(crate) fn ensemble(&self) -> &TreeEnsemble {
+        &self.ensemble
+    }
+
+    pub(crate) fn cond(&self) -> TargetConditioner {
+        self.cond
+    }
 }
 
 impl Predictor for RandomForestRegressor {
@@ -787,6 +795,10 @@ impl RandomForestClassifier {
     #[must_use]
     pub fn config(&self) -> &ForestConfig {
         &self.config
+    }
+
+    pub(crate) fn ensemble(&self) -> &TreeEnsemble {
+        &self.ensemble
     }
 }
 
