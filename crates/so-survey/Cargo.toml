@@ -1,0 +1,31 @@
+[package]
+name = "so-survey"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/so-survey"
+readme = "README.md"
+description = "Pure-Rust complex survey sampling and small area estimation for StatOxide: multi-stage stratified Taylor linearization, replicate weights (BRR/Fay/JK1/JKn/Rao-Wu), Deville-Sarndal calibration, survey GLM/quantile/KM/CoxPH, and Fay-Herriot SAE."
+categories = ["science", "mathematics"]
+keywords = ["survey", "sampling", "calibration", "small-area-estimation", "statistics"]
+
+[dependencies]
+rayon.workspace = true
+serde.workspace = true
+so-core.workspace = true
+so-dist.workspace = true
+so-formula.workspace = true
+so-infer.workspace = true
+so-linalg.workspace = true
+so-optim.workspace = true
+so-reg.workspace = true
+so-special.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+bench = false

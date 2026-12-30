@@ -1907,12 +1907,23 @@ impl PyExplanation {
 /// Extracted [`Estimate`] objects hold purely Rust-owned state and remain valid after
 /// dropping both the source table and this `Sample` handle.
 #[pyclass(frozen, name = "Sample", module = "statoxide.infer")]
-struct PySample {
+pub(crate) struct PySample {
     root: Sample,
     rows: Rows,
     table_owner: Option<Py<PyAny>>,
     unit_col: Option<String>,
     row_subset: Option<Vec<usize>>,
+}
+
+impl PySample {
+    pub(crate) fn root_sample(&self) -> PyResult<&Sample> {
+        if self.row_subset.is_some() {
+            return Err(so_err_to_py(SoError::InvalidInput(
+                "survey score export requires a root-frame Sample without row subsetting; use SurveyDesign.subset_domain() for domain subpopulations".to_owned(),
+            )));
+        }
+        Ok(&self.root)
+    }
 }
 
 fn resolve_attached_table_source<'py>(
@@ -3467,8 +3478,14 @@ impl PyPreparedFeOls {
     module = "statoxide.infer"
 )]
 #[derive(Clone)]
-struct PyEstimate {
+pub(crate) struct PyEstimate {
     inner: Estimate,
+}
+
+impl PyEstimate {
+    pub(crate) fn from_inner(inner: Estimate) -> Self {
+        Self { inner }
+    }
 }
 
 #[pymethods]
@@ -5340,8 +5357,14 @@ impl PyReadonlyMapping for PySimultaneousCiResult {
     module = "statoxide.infer"
 )]
 #[derive(Clone)]
-struct PyEstimateVec {
+pub(crate) struct PyEstimateVec {
     inner: EstimateVec,
+}
+
+impl PyEstimateVec {
+    pub(crate) fn from_inner(inner: EstimateVec) -> Self {
+        Self { inner }
+    }
 }
 
 #[pymethods]

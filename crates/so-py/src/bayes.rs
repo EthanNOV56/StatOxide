@@ -15,30 +15,35 @@ use pyo3::exceptions::{
     PyImportError, PyNotImplementedError, PyRuntimeError, PyTypeError, PyValueError,
 };
 use pyo3::prelude::*;
-use pyo3::types::{PyCapsule, PyDict, PyList};
+use pyo3::types::{PyCapsule, PyDict, PyIterator, PyList};
 use so_bayes::{
-    AdviConfig, AdviMode, AdviResult, AutoScalePrior, BayesFactorResult, BayesFamily,
-    BayesFormulaConfig, BayesFormulaModel, BayesLinearConfig, BayesLogisticConfig,
+    AdviConfig, AdviMode, AdviResult, ArdBaseKernel, AutoScalePrior, BayesFactorResult,
+    BayesFamily, BayesFormulaConfig, BayesFormulaModel, BayesLinearConfig, BayesLogisticConfig,
     BayesRegressionResult, BhCalibrationConfig, BhCalibrationResult, CalibrationFailure,
-    CompiledBayesModel, HierarchicalNormalConfig, HmcConfig, InferenceData, LaplaceConfig,
-    LaplaceResult, LogDensity, LooPitConfig, LooPitResult, MassMatrixKind, MclmcConfig,
-    MetropolisConfig, ModelBuilder, ModelComparisonResult, NutsConfig, Param, ParamSummary,
-    PathfinderConfig, PathfinderResult, PredictiveSamples, PsisLooResult, RandomEffectsParam,
-    ReferenceMoments, SavageDickeyResult, SbcConfig, SbcResult, SigmaPrior, SliceConfig, SmcConfig,
-    SmcKernel, SmcResult, SparseLaplaceConfig, SparseLaplaceEval, SparseLaplaceResult,
+    CompiledBayesModel, ExactGp, ExactGpConfig, ExactGpFit, GpKernel, GpPrediction,
+    HierarchicalNormalConfig, HmcConfig, HsgpConfig, HsgpFit, HsgpHandle, HsgpKernel, HsgpModel,
+    HsgpPriorSpec, InferenceData, LaplaceConfig, LaplaceResult, LogDensity, LooPitConfig,
+    LooPitResult, MarkovKernel1d, MassMatrixKind, MclmcConfig, MetropolisConfig, ModelBuilder,
+    ModelComparisonResult, NutsConfig, Param, ParamSummary, PathfinderConfig, PathfinderResult,
+    PredictiveSamples, PsisLooResult, QuasiseparableGp1d, QuasiseparableGp1dConfig,
+    QuasiseparableGp1dFit, RandomEffectsParam, ReferenceMoments, SavageDickeyResult, SbcConfig,
+    SbcResult, SigmaPrior, SliceConfig, SmcConfig, SmcKernel, SmcResult, SparseGp, SparseGpConfig,
+    SparseGpFit, SparseGpMethod, SparseLaplaceConfig, SparseLaplaceEval, SparseLaplaceResult,
     TestedMoment, WaicResult, WalnutsConfig, WeightMethod,
 };
 use so_core::SoRng;
 
 use crate::arrow_bridge::{export_inference_data_arrow_stream, extract_table};
 use crate::numpy_bridge::{
-    Array1F64, Array2F64, extract_design_2d, extract_i64_vec, reject_numpy_masked,
+    Array1F64, Array2F64, extract_design_2d, extract_i64_vec, mat_to_pyarray2, reject_numpy_masked,
     vec_f64_to_pyarray1, vec_usize_to_pyarray1, vec_vec_f64_to_pyarray2,
 };
 use crate::result_common::{
-    extract_f64_no_bool_py, extract_f64_vec_no_bool, extract_opt_f64_no_bool_py,
-    extract_opt_usize_no_bool_py, extract_strict_bool_py, extract_u64_no_bool_py,
-    extract_usize_no_bool_py, extract_usize_vec_no_bool, is_py_or_np_bool, parse_missing_policy,
+    PyReadonlyMapping, PySummaryTable, extract_design_2d_no_bool, extract_f64_no_bool_py,
+    extract_f64_vec_no_bool, extract_opt_f64_no_bool_py, extract_opt_usize_no_bool_py,
+    extract_strict_bool_py, extract_u64_no_bool_py, extract_usize_no_bool_py,
+    extract_usize_vec_no_bool, is_py_or_np_bool, mapping_contains, mapping_get, mapping_getitem,
+    mapping_items, mapping_iter, mapping_keys, mapping_len, mapping_values, parse_missing_policy,
     reject_bool_sequence,
 };
 use crate::so_err_to_py;
@@ -2290,6 +2295,104 @@ impl PyModelBuilder {
         let mut mb = lock_builder(&self.inner)?;
         let p_vars = resolve_var_vec!(mb, p_seq);
         mb.observe_multinomial(name, &p_vars, &cnts)
+            .map_err(so_err_to_py)
+    }
+
+    /// Add a non-centered Solin-Särkkä Hilbert-Space Gaussian Process prior (`d in 1..=3`)
+    /// to this model graph, returning an `HsgpHandle` with `z`, `beta`, `f`, and basis helpers.
+    #[pyo3(signature = (
+        name,
+        x,
+        kernel = "matern52",
+        n_basis = None,
+        boundary_factors = None,
+        variance = None,
+        length_scales = None,
+        alpha = None,
+    ))]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "matches full HsgpPriorSpec PPL specification"
+    )]
+    fn add_hsgp(
+        &self,
+        name: &str,
+        x: &Bound<'_, PyAny>,
+        kernel: &str,
+        n_basis: Option<&Bound<'_, PyAny>>,
+        boundary_factors: Option<&Bound<'_, PyAny>>,
+        variance: Option<&Bound<'_, PyAny>>,
+        length_scales: Option<&Bound<'_, PyAny>>,
+        alpha: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<PyHsgpHandle> {
+        let xh = extract_design_2d_no_bool(x, "x")?;
+        let xref = xh.as_mat_ref()?;
+        let hk = parse_hsgp_kernel(kernel)?;
+        let nb = extract_usize_or_vec(n_basis, "n_basis", 24)?;
+        let bf = extract_f64_or_vec(boundary_factors, "boundary_factors", 1.5)?;
+        let var_p = match variance.filter(|o| !o.is_none()) {
+            Some(o) => extract_param(&self.inner, o)?,
+            None => Param::Const(1.0),
+        };
+        let ls_params = match length_scales.filter(|o| !o.is_none()) {
+            Some(o) => {
+                if is_scalar_param_candidate(o) {
+                    vec![extract_param(&self.inner, o)?]
+                } else {
+                    extract_param_seq(&self.inner, o)?
+                }
+            }
+            None => vec![Param::Const(1.0)],
+        };
+        let alpha_p = match alpha.filter(|o| !o.is_none()) {
+            Some(o) => Some(extract_param(&self.inner, o)?),
+            None => None,
+        };
+        let spec = HsgpPriorSpec {
+            kernel: hk,
+            n_basis: nb,
+            boundary_factors: bf,
+            variance: var_p,
+            length_scales: ls_params,
+            alpha: alpha_p,
+        };
+        let handle = lock_builder(&self.inner)?
+            .add_hsgp(name, xref, &spec)
+            .map_err(so_err_to_py)?;
+        Ok(PyHsgpHandle {
+            inner: handle,
+            builder: Arc::clone(&self.inner),
+        })
+    }
+
+    /// Observe Gaussian data `y ~ Normal(intercept + f, sigma)` for an HSGP prior created by
+    /// `add_hsgp`, using the fused O(M^2) sufficient-statistics likelihood.
+    #[pyo3(signature = (name, hsgp, sigma, y, intercept = None))]
+    fn observe_hsgp_normal(
+        &self,
+        name: &str,
+        hsgp: &PyHsgpHandle,
+        sigma: &Bound<'_, PyAny>,
+        y: &Bound<'_, PyAny>,
+        intercept: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<()> {
+        if !Arc::ptr_eq(&self.inner, &hsgp.builder) {
+            return Err(PyValueError::new_err(
+                "HsgpHandle belongs to a different ModelBuilder instance",
+            ));
+        }
+        let yh = extract_f64_vec_no_bool(y, "y")?;
+        let sig_p = extract_param(&self.inner, sigma)?;
+        let int_p = match intercept.filter(|o| !o.is_none()) {
+            Some(o) => Some(extract_param(&self.inner, o)?),
+            None => None,
+        };
+        let mut mb = lock_builder(&self.inner)?;
+        let int_var = match int_p {
+            Some(p) => Some(resolve_single_var!(mb, p)),
+            None => None,
+        };
+        mb.observe_hsgp_normal(name, &hsgp.inner, int_var, sig_p, &yh)
             .map_err(so_err_to_py)
     }
 
@@ -5343,6 +5446,1896 @@ fn ess_adjusted_bh_test<'py>(
 }
 
 // ============================================================================
+// Wave C2: Composable Gaussian Process Engine (`GpKernel`, `ExactGp`, `Hsgp`,
+//          `QuasiseparableGp1d`, `SparseGp`)
+// ============================================================================
+
+fn parse_ard_base_kernel(name: &str, alpha: f64) -> PyResult<ArdBaseKernel> {
+    match name.to_ascii_lowercase().as_str() {
+        "rbf" | "se" | "squared_exponential" => Ok(ArdBaseKernel::Rbf),
+        "matern12" | "matern_12" | "exp" => Ok(ArdBaseKernel::Matern12),
+        "matern32" | "matern_32" => Ok(ArdBaseKernel::Matern32),
+        "matern52" | "matern_52" => Ok(ArdBaseKernel::Matern52),
+        "rational_quadratic" | "rational-quadratic" | "rq" => {
+            Ok(ArdBaseKernel::RationalQuadratic { alpha })
+        }
+        other => Err(PyValueError::new_err(format!(
+            "invalid ARD base kernel `{other}` (expected 'rbf', 'matern12', 'matern32', 'matern52', or 'rational_quadratic')"
+        ))),
+    }
+}
+
+fn parse_hsgp_kernel(name: &str) -> PyResult<HsgpKernel> {
+    match name.to_ascii_lowercase().as_str() {
+        "rbf" | "se" | "squared_exponential" => Ok(HsgpKernel::Rbf),
+        "matern12" | "matern_12" | "exp" => Ok(HsgpKernel::Matern12),
+        "matern32" | "matern_32" => Ok(HsgpKernel::Matern32),
+        "matern52" | "matern_52" => Ok(HsgpKernel::Matern52),
+        "rational_quadratic" | "rational-quadratic" | "rq" => Ok(HsgpKernel::RationalQuadratic),
+        other => Err(PyValueError::new_err(format!(
+            "invalid HSGP kernel `{other}` (expected 'rbf', 'matern12', 'matern32', 'matern52', or 'rational_quadratic')"
+        ))),
+    }
+}
+
+fn hsgp_kernel_label(k: HsgpKernel) -> &'static str {
+    match k {
+        HsgpKernel::Rbf => "rbf",
+        HsgpKernel::Matern12 => "matern12",
+        HsgpKernel::Matern32 => "matern32",
+        HsgpKernel::Matern52 => "matern52",
+        HsgpKernel::RationalQuadratic => "rational_quadratic",
+    }
+}
+
+fn parse_sparse_gp_method(name: &str) -> PyResult<SparseGpMethod> {
+    match name.to_ascii_lowercase().as_str() {
+        "vfe" | "titsias" => Ok(SparseGpMethod::Vfe),
+        "dtc" | "seeger" => Ok(SparseGpMethod::Dtc),
+        "fitc" | "snelson" => Ok(SparseGpMethod::Fitc),
+        other => Err(PyValueError::new_err(format!(
+            "invalid SparseGp method `{other}` (expected 'vfe', 'dtc', or 'fitc')"
+        ))),
+    }
+}
+
+fn sparse_gp_method_label(m: SparseGpMethod) -> &'static str {
+    match m {
+        SparseGpMethod::Vfe => "vfe",
+        SparseGpMethod::Dtc => "dtc",
+        SparseGpMethod::Fitc => "fitc",
+    }
+}
+
+fn extract_usize_or_vec(
+    obj: Option<&Bound<'_, PyAny>>,
+    name: &str,
+    default_val: usize,
+) -> PyResult<Vec<usize>> {
+    let Some(o) = obj.filter(|v| !v.is_none()) else {
+        return Ok(vec![default_val]);
+    };
+    if let Ok(single) = extract_usize_no_bool_py(o) {
+        return Ok(vec![single]);
+    }
+    extract_usize_vec_no_bool(o, name)
+}
+
+fn extract_f64_or_vec(
+    obj: Option<&Bound<'_, PyAny>>,
+    name: &str,
+    default_val: f64,
+) -> PyResult<Vec<f64>> {
+    let Some(o) = obj.filter(|v| !v.is_none()) else {
+        return Ok(vec![default_val]);
+    };
+    if let Ok(single) = extract_f64_no_bool_py(o) {
+        return Ok(vec![single]);
+    }
+    extract_f64_vec_no_bool(o, name)
+}
+
+fn extract_f64_bounds_pair(obj: Option<&Bound<'_, PyAny>>) -> PyResult<(f64, f64)> {
+    let Some(o) = obj.filter(|v| !v.is_none()) else {
+        return Ok((-12.0, 12.0));
+    };
+    let vals = extract_f64_vec_no_bool(o, "log_param_bounds")?;
+    if vals.len() != 2 {
+        return Err(PyValueError::new_err(format!(
+            "log_param_bounds must be a 2-tuple (low, high), got length {}",
+            vals.len()
+        )));
+    }
+    Ok((vals[0], vals[1]))
+}
+
+fn extract_1d_time_coords(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<f64>> {
+    if let Ok(v) = extract_f64_vec_no_bool(obj, name) {
+        return Ok(v);
+    }
+    let m = extract_design_2d_no_bool(obj, name)?;
+    let mr = m.as_mat_ref()?;
+    if mr.ncols() != 1 {
+        return Err(PyValueError::new_err(format!(
+            "`{name}` must be 1D or single-column (n, 1), got shape ({}, {})",
+            mr.nrows(),
+            mr.ncols()
+        )));
+    }
+    Ok((0..mr.nrows()).map(|i| mr[(i, 0)]).collect())
+}
+
+type PyMeanCov<'py> = (Bound<'py, PyArray1<f64>>, Bound<'py, PyArray2<f64>>);
+
+fn gp_prediction_to_dict<'py>(py: Python<'py>, pred: GpPrediction) -> PyResult<Bound<'py, PyDict>> {
+    let out = PyDict::new(py);
+    out.set_item("mean", vec_f64_to_pyarray1(py, pred.mean))?;
+    out.set_item("variance", vec_f64_to_pyarray1(py, pred.variance))?;
+    out.set_item("std_dev", vec_f64_to_pyarray1(py, pred.std_dev))?;
+    Ok(out)
+}
+
+fn kernel_params_dict<'py>(
+    py: Python<'py>,
+    names: &[String],
+    log_params: &[f64],
+) -> PyResult<Bound<'py, PyDict>> {
+    let out = PyDict::new(py);
+    for (name, &lp) in names.iter().zip(log_params.iter()) {
+        out.set_item(name, lp.exp())?;
+    }
+    Ok(out)
+}
+
+/// Handle returned by `ModelBuilder.add_hsgp(...)` exposing non-centered HSGP graph nodes
+/// (`z`, `beta`, `f`) and the precomputed Solin-Särkkä Dirichlet Laplacian basis.
+#[pyclass(frozen, name = "HsgpHandle", module = "statoxide.bayes")]
+struct PyHsgpHandle {
+    inner: HsgpHandle,
+    builder: Arc<Mutex<ModelBuilder>>,
+}
+
+#[pymethods]
+impl PyHsgpHandle {
+    /// Non-centered standard-Normal basis weights `z ~ Normal(0, I_M)` as `Var`s.
+    #[getter]
+    fn z(&self) -> Vec<PyVar> {
+        self.inner
+            .z
+            .vars()
+            .iter()
+            .copied()
+            .map(|v| PyVar::from_param(&self.builder, Param::from(v)))
+            .collect()
+    }
+
+    /// Scaled spectral coefficients `beta_j = sqrt(S(omega_j)) * z_j` as `Var`s.
+    #[getter]
+    fn beta(&self) -> Vec<PyVar> {
+        self.inner
+            .beta
+            .iter()
+            .copied()
+            .map(|v| PyVar::from_param(&self.builder, Param::from(v)))
+            .collect()
+    }
+
+    /// Latent GP function evaluations `f = Phi @ beta` at training inputs as `Var`s.
+    #[getter]
+    fn f(&self) -> Vec<PyVar> {
+        self.inner
+            .f
+            .iter()
+            .copied()
+            .map(|v| PyVar::from_param(&self.builder, Param::from(v)))
+            .collect()
+    }
+
+    #[getter]
+    fn input_dim(&self) -> usize {
+        self.inner.basis.input_dim()
+    }
+
+    #[getter]
+    fn n_basis_total(&self) -> usize {
+        self.inner.basis.n_basis_total()
+    }
+
+    #[getter]
+    fn n_basis_per_dim(&self) -> Vec<usize> {
+        self.inner.basis.n_basis_per_dim().to_vec()
+    }
+
+    #[getter]
+    fn centers<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, self.inner.basis.centers())
+    }
+
+    #[getter]
+    fn boundaries<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, self.inner.basis.boundaries())
+    }
+
+    /// Return the precomputed training basis design matrix `Phi` of shape `(n_train, M)`.
+    fn phi<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.inner.basis.phi().as_ref())
+    }
+
+    /// Evaluate the Dirichlet Laplacian basis matrix `Phi_*` at query points `x_star`.
+    fn design_matrix<'py>(
+        &self,
+        py: Python<'py>,
+        x_star: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let xh = extract_design_2d_no_bool(x_star, "x_star")?;
+        let xr = xh.as_mat_ref()?;
+        let mat = py
+            .detach(|| self.inner.basis.design_matrix(xr))
+            .map_err(so_err_to_py)?;
+        mat_to_pyarray2(py, mat.as_ref())
+    }
+}
+
+/// Composable positive-definite Gaussian Process covariance kernel algebra (all 13 variants).
+#[pyclass(frozen, from_py_object, name = "GpKernel", module = "statoxide.bayes")]
+#[derive(Clone)]
+struct PyGpKernel {
+    inner: GpKernel,
+}
+
+#[pymethods]
+impl PyGpKernel {
+    /// Isotropic Squared-Exponential (RBF) kernel: `exp(-r^2 / (2 * length_scale^2))`.
+    #[staticmethod]
+    #[pyo3(signature = (length_scale = 1.0))]
+    fn rbf(#[pyo3(from_py_with = extract_f64_no_bool_py)] length_scale: f64) -> PyResult<Self> {
+        let k = GpKernel::Rbf { length_scale };
+        k.validate(None).map_err(so_err_to_py)?;
+        Ok(Self { inner: k })
+    }
+
+    /// Isotropic Matérn nu=1/2 (exponential) kernel.
+    #[staticmethod]
+    #[pyo3(signature = (length_scale = 1.0))]
+    fn matern12(
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] length_scale: f64,
+    ) -> PyResult<Self> {
+        let k = GpKernel::Matern12 { length_scale };
+        k.validate(None).map_err(so_err_to_py)?;
+        Ok(Self { inner: k })
+    }
+
+    /// Isotropic Matérn nu=3/2 kernel.
+    #[staticmethod]
+    #[pyo3(signature = (length_scale = 1.0))]
+    fn matern32(
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] length_scale: f64,
+    ) -> PyResult<Self> {
+        let k = GpKernel::Matern32 { length_scale };
+        k.validate(None).map_err(so_err_to_py)?;
+        Ok(Self { inner: k })
+    }
+
+    /// Isotropic Matérn nu=5/2 kernel.
+    #[staticmethod]
+    #[pyo3(signature = (length_scale = 1.0))]
+    fn matern52(
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] length_scale: f64,
+    ) -> PyResult<Self> {
+        let k = GpKernel::Matern52 { length_scale };
+        k.validate(None).map_err(so_err_to_py)?;
+        Ok(Self { inner: k })
+    }
+
+    /// Isotropic Rational Quadratic kernel: `(1 + r^2 / (2 * alpha * length_scale^2))^(-alpha)`.
+    #[staticmethod]
+    #[pyo3(signature = (length_scale = 1.0, alpha = 1.0))]
+    fn rational_quadratic(
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] length_scale: f64,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha: f64,
+    ) -> PyResult<Self> {
+        let k = GpKernel::RationalQuadratic {
+            length_scale,
+            alpha,
+        };
+        k.validate(None).map_err(so_err_to_py)?;
+        Ok(Self { inner: k })
+    }
+
+    /// Isotropic Periodic (Exp-Sine-Squared) kernel.
+    #[staticmethod]
+    #[pyo3(signature = (length_scale = 1.0, period = 1.0))]
+    fn periodic(
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] length_scale: f64,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] period: f64,
+    ) -> PyResult<Self> {
+        let k = GpKernel::Periodic {
+            length_scale,
+            period,
+        };
+        k.validate(None).map_err(so_err_to_py)?;
+        Ok(Self { inner: k })
+    }
+
+    /// Linear (Dot-Product) kernel: `sigma_0^2 + x @ x'`.
+    #[staticmethod]
+    #[pyo3(signature = (sigma_0 = 1.0))]
+    fn linear(#[pyo3(from_py_with = extract_f64_no_bool_py)] sigma_0: f64) -> PyResult<Self> {
+        let k = GpKernel::Linear { sigma_0 };
+        k.validate(None).map_err(so_err_to_py)?;
+        Ok(Self { inner: k })
+    }
+
+    /// Independent White-Noise kernel with diagonal `variance`.
+    #[staticmethod]
+    #[pyo3(signature = (variance = 1.0))]
+    fn white_noise(#[pyo3(from_py_with = extract_f64_no_bool_py)] variance: f64) -> PyResult<Self> {
+        let k = GpKernel::WhiteNoise { variance };
+        k.validate(None).map_err(so_err_to_py)?;
+        Ok(Self { inner: k })
+    }
+
+    /// Constant covariance kernel: `k(x, x') = c`.
+    #[staticmethod]
+    #[pyo3(signature = (c = 1.0))]
+    fn constant(#[pyo3(from_py_with = extract_f64_no_bool_py)] c: f64) -> PyResult<Self> {
+        let k = GpKernel::Constant { c };
+        k.validate(None).map_err(so_err_to_py)?;
+        Ok(Self { inner: k })
+    }
+
+    /// Automatic Relevance Determination (ARD) stationary kernel (`rbf`, `matern12`,
+    /// `matern32`, `matern52`, or `rational_quadratic`).
+    #[staticmethod]
+    #[pyo3(signature = (base, length_scales, alpha = 1.0))]
+    fn ard(
+        base: &str,
+        length_scales: &Bound<'_, PyAny>,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha: f64,
+    ) -> PyResult<Self> {
+        let ls = extract_f64_vec_no_bool(length_scales, "length_scales")?;
+        let base_enum = parse_ard_base_kernel(base, alpha)?;
+        let k = GpKernel::Ard {
+            base: base_enum,
+            length_scales: ls,
+        };
+        k.validate(None).map_err(so_err_to_py)?;
+        Ok(Self { inner: k })
+    }
+
+    /// Scale this kernel by signal variance `variance > 0`.
+    fn scale(
+        &self,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] variance: f64,
+    ) -> PyResult<Self> {
+        let k = GpKernel::Scale {
+            variance,
+            kernel: Box::new(self.inner.clone()),
+        };
+        k.validate(None).map_err(so_err_to_py)?;
+        Ok(Self { inner: k })
+    }
+
+    /// Combine two kernels additively (`self + rhs`).
+    fn add(&self, rhs: &Self) -> Self {
+        Self {
+            inner: GpKernel::Sum(Box::new(self.inner.clone()), Box::new(rhs.inner.clone())),
+        }
+    }
+
+    /// Combine two kernels multiplicatively (`self * rhs`).
+    fn mul(&self, rhs: &Self) -> Self {
+        Self {
+            inner: GpKernel::Product(Box::new(self.inner.clone()), Box::new(rhs.inner.clone())),
+        }
+    }
+
+    fn __add__(&self, other: &Self) -> Self {
+        self.add(other)
+    }
+
+    fn __mul__(&self, other: &Self) -> Self {
+        self.mul(other)
+    }
+
+    #[getter]
+    fn n_params(&self) -> usize {
+        self.inner.n_params()
+    }
+
+    #[getter]
+    fn param_names(&self) -> Vec<String> {
+        self.inner.param_names()
+    }
+
+    /// Pack all positive hyperparameters into unconstrained log-parameters.
+    fn pack_log_params<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let lp = self.inner.pack_log_params().map_err(so_err_to_py)?;
+        Ok(vec_f64_to_pyarray1(py, lp))
+    }
+
+    /// Rebuild a kernel with identical topology from unconstrained log-parameters.
+    fn with_log_params(&self, log_params: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let lp = extract_f64_vec_no_bool(log_params, "log_params")?;
+        let k = self.inner.with_log_params(&lp).map_err(so_err_to_py)?;
+        Ok(Self { inner: k })
+    }
+
+    /// Evaluate cross-covariance `k(x1, x2)`.
+    fn eval(&self, x1: &Bound<'_, PyAny>, x2: &Bound<'_, PyAny>) -> PyResult<f64> {
+        let v1 = extract_f64_vec_no_bool(x1, "x1")?;
+        let v2 = extract_f64_vec_no_bool(x2, "x2")?;
+        self.inner.eval(&v1, &v2).map_err(so_err_to_py)
+    }
+
+    /// Evaluate `(k(x1, x2), grad_log_params)` for a cross-pair.
+    fn eval_with_grads<'py>(
+        &self,
+        py: Python<'py>,
+        x1: &Bound<'py, PyAny>,
+        x2: &Bound<'py, PyAny>,
+    ) -> PyResult<(f64, Bound<'py, PyArray1<f64>>)> {
+        let v1 = extract_f64_vec_no_bool(x1, "x1")?;
+        let v2 = extract_f64_vec_no_bool(x2, "x2")?;
+        let (val, g) = self.inner.eval_with_grads(&v1, &v2).map_err(so_err_to_py)?;
+        Ok((val, vec_f64_to_pyarray1(py, g)))
+    }
+
+    /// Evaluate `(k(x, x), grad_log_params)` on the self-diagonal (including WhiteNoise).
+    fn eval_diag_with_grads<'py>(
+        &self,
+        py: Python<'py>,
+        x: &Bound<'py, PyAny>,
+    ) -> PyResult<(f64, Bound<'py, PyArray1<f64>>)> {
+        let v = extract_f64_vec_no_bool(x, "x")?;
+        let (val, g) = self.inner.eval_diag_with_grads(&v).map_err(so_err_to_py)?;
+        Ok((val, vec_f64_to_pyarray1(py, g)))
+    }
+
+    /// Evaluate `(k(x1, x2), grad_x1)` with respect to the first spatial argument `x1`.
+    fn eval_spatial_grad<'py>(
+        &self,
+        py: Python<'py>,
+        x1: &Bound<'py, PyAny>,
+        x2: &Bound<'py, PyAny>,
+    ) -> PyResult<(f64, Bound<'py, PyArray1<f64>>)> {
+        let v1 = extract_f64_vec_no_bool(x1, "x1")?;
+        let v2 = extract_f64_vec_no_bool(x2, "x2")?;
+        let (val, g) = self
+            .inner
+            .eval_spatial_grad(&v1, &v2)
+            .map_err(so_err_to_py)?;
+        Ok((val, vec_f64_to_pyarray1(py, g)))
+    }
+
+    /// Evaluate the symmetric Gram matrix `K(X, X)` of shape `(n, n)`.
+    fn gram<'py>(
+        &self,
+        py: Python<'py>,
+        x: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let xh = extract_design_2d_no_bool(x, "x")?;
+        let xr = xh.as_mat_ref()?;
+        let mat = py.detach(|| self.inner.gram(xr)).map_err(so_err_to_py)?;
+        mat_to_pyarray2(py, mat.as_ref())
+    }
+
+    /// Evaluate the cross-covariance matrix `K(X1, X2)` of shape `(n1, n2)`.
+    fn cross_gram<'py>(
+        &self,
+        py: Python<'py>,
+        x1: &Bound<'py, PyAny>,
+        x2: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let h1 = extract_design_2d_no_bool(x1, "x1")?;
+        let h2 = extract_design_2d_no_bool(x2, "x2")?;
+        let r1 = h1.as_mat_ref()?;
+        let r2 = h2.as_mat_ref()?;
+        let mat = py
+            .detach(|| self.inner.cross_gram(r1, r2))
+            .map_err(so_err_to_py)?;
+        mat_to_pyarray2(py, mat.as_ref())
+    }
+
+    /// Evaluate the self-covariance diagonal `k(x_i, x_i)` of shape `(n,)`.
+    fn diag<'py>(
+        &self,
+        py: Python<'py>,
+        x: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let xh = extract_design_2d_no_bool(x, "x")?;
+        let xr = xh.as_mat_ref()?;
+        let d = py.detach(|| self.inner.diag(xr)).map_err(so_err_to_py)?;
+        Ok(vec_f64_to_pyarray1(py, d))
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "GpKernel(n_params={}, params={:?})",
+            self.inner.n_params(),
+            self.inner.param_names()
+        )
+    }
+}
+
+const EXACT_GP_RESULT_KEYS: &[&str] = &[
+    "kernel",
+    "noise_variance",
+    "jitter",
+    "mean_y",
+    "log_marginal_likelihood",
+    "n_train",
+    "n_features",
+    "n_iter",
+    "converged",
+    "param_names",
+    "params",
+];
+
+/// Frozen fitted Exact O(N^3) Gaussian Process handle (`so_bayes::ExactGpFit`).
+#[pyclass(frozen, mapping, name = "ExactGpResult", module = "statoxide.bayes")]
+struct PyExactGpResult {
+    inner: ExactGpFit,
+}
+
+#[pymethods]
+impl PyExactGpResult {
+    /// Predict posterior `mean`, latent `variance`, and observation `std_dev` at `x_star`.
+    fn predict<'py>(
+        &self,
+        py: Python<'py>,
+        x_star: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let xh = extract_design_2d_no_bool(x_star, "x_star")?;
+        let xr = xh.as_mat_ref()?;
+        let pred = py.detach(|| self.inner.predict(xr)).map_err(so_err_to_py)?;
+        gp_prediction_to_dict(py, pred)
+    }
+
+    /// Predict `(mean, cov)` with full symmetric posterior latent covariance matrix.
+    fn predict_cov<'py>(
+        &self,
+        py: Python<'py>,
+        x_star: &Bound<'py, PyAny>,
+    ) -> PyResult<PyMeanCov<'py>> {
+        let xh = extract_design_2d_no_bool(x_star, "x_star")?;
+        let xr = xh.as_mat_ref()?;
+        let (mean, cov) = py
+            .detach(|| self.inner.predict_cov(xr))
+            .map_err(so_err_to_py)?;
+        Ok((
+            vec_f64_to_pyarray1(py, mean),
+            mat_to_pyarray2(py, cov.as_ref())?,
+        ))
+    }
+
+    /// Build a formatted `SummaryTable` describing the fitted Exact GP.
+    fn summary(&self) -> PySummaryTable {
+        PySummaryTable::new(self.inner.summary())
+    }
+
+    #[getter]
+    fn kernel(&self) -> PyGpKernel {
+        PyGpKernel {
+            inner: self.inner.kernel.clone(),
+        }
+    }
+
+    #[getter]
+    fn noise_variance(&self) -> f64 {
+        self.inner.noise_variance
+    }
+
+    #[getter]
+    fn jitter(&self) -> f64 {
+        self.inner.jitter
+    }
+
+    #[getter]
+    fn mean_y(&self) -> f64 {
+        self.inner.mean_y
+    }
+
+    #[getter]
+    fn log_marginal_likelihood(&self) -> f64 {
+        self.inner.log_marginal_likelihood
+    }
+
+    #[getter]
+    fn n_train(&self) -> usize {
+        self.inner.n_train
+    }
+
+    #[getter]
+    fn n_features(&self) -> usize {
+        self.inner.n_features
+    }
+
+    #[getter]
+    fn n_iter(&self) -> usize {
+        self.inner.n_iter
+    }
+
+    #[getter]
+    fn converged(&self) -> bool {
+        self.inner.converged
+    }
+
+    #[getter]
+    fn param_names(&self) -> Vec<String> {
+        self.inner.kernel.param_names()
+    }
+
+    #[getter]
+    fn params<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let names = self.inner.kernel.param_names();
+        let lp = self.inner.kernel.pack_log_params().map_err(so_err_to_py)?;
+        kernel_params_dict(py, &names, &lp)
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default)
+    }
+
+    fn __str__(&self) -> String {
+        self.inner.summary().to_string()
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "ExactGpResult(n_train={}, n_features={}, lml={:.6}, noise_variance={:.6e})",
+            self.inner.n_train,
+            self.inner.n_features,
+            self.inner.log_marginal_likelihood,
+            self.inner.noise_variance
+        )
+    }
+}
+
+impl PyReadonlyMapping for PyExactGpResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(EXACT_GP_RESULT_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("kernel", self.kernel().into_pyobject(py)?)?;
+        out.set_item("noise_variance", self.inner.noise_variance)?;
+        out.set_item("jitter", self.inner.jitter)?;
+        out.set_item("mean_y", self.inner.mean_y)?;
+        out.set_item(
+            "log_marginal_likelihood",
+            self.inner.log_marginal_likelihood,
+        )?;
+        out.set_item("n_train", self.inner.n_train)?;
+        out.set_item("n_features", self.inner.n_features)?;
+        out.set_item("n_iter", self.inner.n_iter)?;
+        out.set_item("converged", self.inner.converged)?;
+        out.set_item("param_names", self.inner.kernel.param_names())?;
+        out.set_item("params", self.params(py)?)?;
+        Ok(out)
+    }
+}
+
+/// Fit an Exact O(N^3) Gaussian Process regression model with exact-gradient L-BFGS-B optimization.
+#[pyfunction]
+#[pyo3(signature = (
+    x,
+    y,
+    kernel = None,
+    noise_variance = 1e-2,
+    optimize_hyperparams = true,
+    optimize_noise = true,
+    fit_mean = false,
+    jitter = 1e-8,
+    log_param_bounds = None,
+    max_iter = 200,
+    grad_tol = 1e-6,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full ExactGpConfig hyperparameter surface"
+)]
+fn fit_exact_gp(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
+    kernel: Option<PyRef<'_, PyGpKernel>>,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] noise_variance: f64,
+    #[pyo3(from_py_with = extract_strict_bool_py)] optimize_hyperparams: bool,
+    #[pyo3(from_py_with = extract_strict_bool_py)] optimize_noise: bool,
+    #[pyo3(from_py_with = extract_strict_bool_py)] fit_mean: bool,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] jitter: f64,
+    log_param_bounds: Option<&Bound<'_, PyAny>>,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] max_iter: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] grad_tol: f64,
+) -> PyResult<PyExactGpResult> {
+    let xh = extract_design_2d_no_bool(x, "x")?;
+    let xr = xh.as_mat_ref()?;
+    let ys = extract_f64_vec_no_bool(y, "y")?;
+    let bounds = extract_f64_bounds_pair(log_param_bounds)?;
+    let k = match kernel {
+        Some(kref) => kref.inner.clone(),
+        None => GpKernel::matern52(1.0).scale(1.0),
+    };
+    let cfg = ExactGpConfig {
+        kernel: k,
+        noise_variance,
+        optimize_hyperparams,
+        optimize_noise,
+        fit_mean,
+        jitter,
+        log_param_bounds: bounds,
+        max_iter,
+        grad_tol,
+    };
+    let fit = py
+        .detach(|| ExactGp::fit(xr, &ys, &cfg))
+        .map_err(so_err_to_py)?;
+    Ok(PyExactGpResult { inner: fit })
+}
+
+/// Evaluate exact GP log-marginal likelihood and analytic log-parameter gradients.
+#[pyfunction]
+#[pyo3(signature = (x, y, kernel, noise_variance = 1e-2, jitter = 1e-8))]
+fn exact_gp_lml_and_grad<'py>(
+    py: Python<'py>,
+    x: &Bound<'py, PyAny>,
+    y: &Bound<'py, PyAny>,
+    kernel: &PyGpKernel,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] noise_variance: f64,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] jitter: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let xh = extract_design_2d_no_bool(x, "x")?;
+    let xr = xh.as_mat_ref()?;
+    let ys = extract_f64_vec_no_bool(y, "y")?;
+    let k = kernel.inner.clone();
+    let (lml, g_k, g_n) = py
+        .detach(|| ExactGp::log_marginal_likelihood_and_grad(xr, &ys, &k, noise_variance, jitter))
+        .map_err(so_err_to_py)?;
+    let out = PyDict::new(py);
+    out.set_item("log_marginal_likelihood", lml)?;
+    out.set_item("grad_log_kernel", vec_f64_to_pyarray1(py, g_k))?;
+    out.set_item("grad_log_noise", g_n)?;
+    Ok(out)
+}
+
+const HSGP_RESULT_KEYS: &[&str] = &[
+    "kernel",
+    "variance",
+    "length_scales",
+    "alpha",
+    "noise_variance",
+    "mean_y",
+    "log_marginal_likelihood",
+    "n_train",
+    "n_iter",
+    "converged",
+    "input_dim",
+    "n_basis_per_dim",
+    "n_basis_total",
+    "boundary_factors",
+    "centers",
+    "boundaries",
+];
+
+/// Frozen fitted standalone O(M^3) Hilbert-Space GP handle (`so_bayes::HsgpFit`).
+#[pyclass(frozen, mapping, name = "HsgpResult", module = "statoxide.bayes")]
+struct PyHsgpResult {
+    inner: HsgpFit,
+}
+
+#[pymethods]
+impl PyHsgpResult {
+    /// Predict posterior `mean`, latent `variance`, and observation `std_dev` at `x_star`.
+    fn predict<'py>(
+        &self,
+        py: Python<'py>,
+        x_star: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let xh = extract_design_2d_no_bool(x_star, "x_star")?;
+        let xr = xh.as_mat_ref()?;
+        let pred = py.detach(|| self.inner.predict(xr)).map_err(so_err_to_py)?;
+        gp_prediction_to_dict(py, pred)
+    }
+
+    /// Predict `(mean, cov)` with full symmetric posterior latent covariance matrix.
+    fn predict_cov<'py>(
+        &self,
+        py: Python<'py>,
+        x_star: &Bound<'py, PyAny>,
+    ) -> PyResult<PyMeanCov<'py>> {
+        let xh = extract_design_2d_no_bool(x_star, "x_star")?;
+        let xr = xh.as_mat_ref()?;
+        let (mean, cov) = py
+            .detach(|| self.inner.predict_cov(xr))
+            .map_err(so_err_to_py)?;
+        Ok((
+            vec_f64_to_pyarray1(py, mean),
+            mat_to_pyarray2(py, cov.as_ref())?,
+        ))
+    }
+
+    /// Build a formatted `SummaryTable` describing the fitted HSGP model.
+    fn summary(&self) -> PySummaryTable {
+        PySummaryTable::new(self.inner.summary())
+    }
+
+    #[getter]
+    fn kernel(&self) -> &'static str {
+        hsgp_kernel_label(self.inner.kernel)
+    }
+
+    #[getter]
+    fn variance(&self) -> f64 {
+        self.inner.variance
+    }
+
+    #[getter]
+    fn length_scales<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.length_scales)
+    }
+
+    #[getter]
+    fn alpha(&self) -> Option<f64> {
+        self.inner.alpha
+    }
+
+    #[getter]
+    fn noise_variance(&self) -> f64 {
+        self.inner.noise_variance
+    }
+
+    #[getter]
+    fn mean_y(&self) -> f64 {
+        self.inner.mean_y
+    }
+
+    #[getter]
+    fn log_marginal_likelihood(&self) -> f64 {
+        self.inner.log_marginal_likelihood
+    }
+
+    #[getter]
+    fn n_train(&self) -> usize {
+        self.inner.n_train
+    }
+
+    #[getter]
+    fn n_iter(&self) -> usize {
+        self.inner.n_iter
+    }
+
+    #[getter]
+    fn converged(&self) -> bool {
+        self.inner.converged
+    }
+
+    #[getter]
+    fn input_dim(&self) -> usize {
+        self.inner.basis.input_dim()
+    }
+
+    #[getter]
+    fn n_basis_per_dim(&self) -> Vec<usize> {
+        self.inner.basis.n_basis_per_dim().to_vec()
+    }
+
+    #[getter]
+    fn n_basis_total(&self) -> usize {
+        self.inner.basis.n_basis_total()
+    }
+
+    #[getter]
+    fn boundary_factors<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, self.inner.basis.boundary_factors())
+    }
+
+    #[getter]
+    fn centers<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, self.inner.basis.centers())
+    }
+
+    #[getter]
+    fn boundaries<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, self.inner.basis.boundaries())
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default)
+    }
+
+    fn __str__(&self) -> String {
+        self.inner.summary().to_string()
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "HsgpResult(kernel={:?}, n_train={}, M={}, lml={:.6})",
+            hsgp_kernel_label(self.inner.kernel),
+            self.inner.n_train,
+            self.inner.basis.n_basis_total(),
+            self.inner.log_marginal_likelihood
+        )
+    }
+}
+
+impl PyReadonlyMapping for PyHsgpResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(HSGP_RESULT_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("kernel", hsgp_kernel_label(self.inner.kernel))?;
+        out.set_item("variance", self.inner.variance)?;
+        out.set_item(
+            "length_scales",
+            PyArray1::from_slice(py, &self.inner.length_scales),
+        )?;
+        out.set_item("alpha", self.inner.alpha)?;
+        out.set_item("noise_variance", self.inner.noise_variance)?;
+        out.set_item("mean_y", self.inner.mean_y)?;
+        out.set_item(
+            "log_marginal_likelihood",
+            self.inner.log_marginal_likelihood,
+        )?;
+        out.set_item("n_train", self.inner.n_train)?;
+        out.set_item("n_iter", self.inner.n_iter)?;
+        out.set_item("converged", self.inner.converged)?;
+        out.set_item("input_dim", self.inner.basis.input_dim())?;
+        out.set_item(
+            "n_basis_per_dim",
+            self.inner.basis.n_basis_per_dim().to_vec(),
+        )?;
+        out.set_item("n_basis_total", self.inner.basis.n_basis_total())?;
+        out.set_item(
+            "boundary_factors",
+            PyArray1::from_slice(py, self.inner.basis.boundary_factors()),
+        )?;
+        out.set_item(
+            "centers",
+            PyArray1::from_slice(py, self.inner.basis.centers()),
+        )?;
+        out.set_item(
+            "boundaries",
+            PyArray1::from_slice(py, self.inner.basis.boundaries()),
+        )?;
+        Ok(out)
+    }
+}
+
+/// Fit a standalone O(M^3) Hilbert-Space Gaussian Process (Solin-Särkkä 2020, d in 1..=3).
+#[pyfunction]
+#[pyo3(signature = (
+    x,
+    y,
+    kernel = "matern52",
+    n_basis = None,
+    boundary_factors = None,
+    variance = 1.0,
+    length_scales = None,
+    isotropic = true,
+    alpha = 1.0,
+    noise_variance = 1e-2,
+    optimize_hyperparams = true,
+    optimize_noise = true,
+    fit_mean = false,
+    log_param_bounds = None,
+    max_iter = 200,
+    grad_tol = 1e-6,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full HsgpConfig hyperparameter surface"
+)]
+fn fit_hsgp(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
+    kernel: &str,
+    n_basis: Option<&Bound<'_, PyAny>>,
+    boundary_factors: Option<&Bound<'_, PyAny>>,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] variance: f64,
+    length_scales: Option<&Bound<'_, PyAny>>,
+    #[pyo3(from_py_with = extract_strict_bool_py)] isotropic: bool,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha: f64,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] noise_variance: f64,
+    #[pyo3(from_py_with = extract_strict_bool_py)] optimize_hyperparams: bool,
+    #[pyo3(from_py_with = extract_strict_bool_py)] optimize_noise: bool,
+    #[pyo3(from_py_with = extract_strict_bool_py)] fit_mean: bool,
+    log_param_bounds: Option<&Bound<'_, PyAny>>,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] max_iter: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] grad_tol: f64,
+) -> PyResult<PyHsgpResult> {
+    let xh = extract_design_2d_no_bool(x, "x")?;
+    let xr = xh.as_mat_ref()?;
+    let ys = extract_f64_vec_no_bool(y, "y")?;
+    let hk = parse_hsgp_kernel(kernel)?;
+    let nb = extract_usize_or_vec(n_basis, "n_basis", 24)?;
+    let bf = extract_f64_or_vec(boundary_factors, "boundary_factors", 1.5)?;
+    let ls = extract_f64_or_vec(length_scales, "length_scales", 1.0)?;
+    let bounds = extract_f64_bounds_pair(log_param_bounds)?;
+    let cfg = HsgpConfig {
+        kernel: hk,
+        n_basis: nb,
+        boundary_factors: bf,
+        variance,
+        length_scales: ls,
+        isotropic,
+        alpha,
+        noise_variance,
+        optimize_hyperparams,
+        optimize_noise,
+        fit_mean,
+        log_param_bounds: bounds,
+        max_iter,
+        grad_tol,
+    };
+    let fit = py
+        .detach(|| HsgpModel::fit(xr, &ys, &cfg))
+        .map_err(so_err_to_py)?;
+    Ok(PyHsgpResult { inner: fit })
+}
+
+/// Evaluate exact d-dimensional Solin-Särkkä spectral density `S(omega)` for an HSGP kernel.
+#[pyfunction]
+#[pyo3(signature = (kernel, omega, variance, length_scales, alpha = None))]
+fn hsgp_spectral_density(
+    kernel: &str,
+    omega: &Bound<'_, PyAny>,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] variance: f64,
+    length_scales: &Bound<'_, PyAny>,
+    #[pyo3(from_py_with = extract_opt_f64_no_bool_py)] alpha: Option<f64>,
+) -> PyResult<f64> {
+    let hk = parse_hsgp_kernel(kernel)?;
+    let om = extract_f64_or_vec(Some(omega), "omega", 0.0)?;
+    let ls = extract_f64_or_vec(Some(length_scales), "length_scales", 1.0)?;
+    so_bayes::hsgp_spectral_density(hk, &om, variance, &ls, alpha).map_err(so_err_to_py)
+}
+
+/// Evaluate exact d-dimensional Rational Quadratic spectral density via 64-pt saddle quadrature.
+#[pyfunction]
+#[pyo3(signature = (omega, variance, length_scales, alpha))]
+fn hsgp_rq_spectral_density_quad(
+    omega: &Bound<'_, PyAny>,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] variance: f64,
+    length_scales: &Bound<'_, PyAny>,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha: f64,
+) -> PyResult<f64> {
+    let om = extract_f64_or_vec(Some(omega), "omega", 0.0)?;
+    let ls = extract_f64_or_vec(Some(length_scales), "length_scales", 1.0)?;
+    so_bayes::hsgp_rq_spectral_density_quad(&om, variance, &ls, alpha).map_err(so_err_to_py)
+}
+
+/// Exact 1D Markovian SDE kernel (`Matern12`, `Matern32`, `Matern52`, and sums) for `QuasiseparableGp1d`.
+#[pyclass(
+    frozen,
+    from_py_object,
+    name = "MarkovKernel1d",
+    module = "statoxide.bayes"
+)]
+#[derive(Clone)]
+struct PyMarkovKernel1d {
+    inner: MarkovKernel1d,
+}
+
+#[pymethods]
+impl PyMarkovKernel1d {
+    /// Scaled 1D Matérn nu=1/2 Markov kernel (state dim 1).
+    #[staticmethod]
+    #[pyo3(signature = (variance = 1.0, length_scale = 1.0))]
+    fn matern12(
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] variance: f64,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] length_scale: f64,
+    ) -> PyResult<Self> {
+        let k = MarkovKernel1d::Matern12 {
+            variance,
+            length_scale,
+        };
+        k.validate().map_err(so_err_to_py)?;
+        Ok(Self { inner: k })
+    }
+
+    /// Scaled 1D Matérn nu=3/2 Markov kernel (state dim 2).
+    #[staticmethod]
+    #[pyo3(signature = (variance = 1.0, length_scale = 1.0))]
+    fn matern32(
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] variance: f64,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] length_scale: f64,
+    ) -> PyResult<Self> {
+        let k = MarkovKernel1d::Matern32 {
+            variance,
+            length_scale,
+        };
+        k.validate().map_err(so_err_to_py)?;
+        Ok(Self { inner: k })
+    }
+
+    /// Scaled 1D Matérn nu=5/2 Markov kernel (state dim 3).
+    #[staticmethod]
+    #[pyo3(signature = (variance = 1.0, length_scale = 1.0))]
+    fn matern52(
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] variance: f64,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] length_scale: f64,
+    ) -> PyResult<Self> {
+        let k = MarkovKernel1d::Matern52 {
+            variance,
+            length_scale,
+        };
+        k.validate().map_err(so_err_to_py)?;
+        Ok(Self { inner: k })
+    }
+
+    /// Convert a compatible 1D `GpKernel` (`Matern12/32/52`, `Scale`, `Sum`) into `MarkovKernel1d`.
+    #[staticmethod]
+    fn from_gp_kernel(kernel: &PyGpKernel) -> PyResult<Self> {
+        let k = MarkovKernel1d::from_gp_kernel(&kernel.inner).map_err(so_err_to_py)?;
+        Ok(Self { inner: k })
+    }
+
+    /// Convert this `MarkovKernel1d` into an equivalent `GpKernel`.
+    fn to_gp_kernel(&self) -> PyGpKernel {
+        PyGpKernel {
+            inner: self.inner.to_gp_kernel(),
+        }
+    }
+
+    /// Combine two 1D Markov kernels additively into a block-diagonal state-space sum.
+    fn add(&self, rhs: &Self) -> Self {
+        let mut parts = Vec::new();
+        match &self.inner {
+            MarkovKernel1d::Sum(v) => parts.extend(v.iter().cloned()),
+            other => parts.push(other.clone()),
+        }
+        match &rhs.inner {
+            MarkovKernel1d::Sum(v) => parts.extend(v.iter().cloned()),
+            other => parts.push(other.clone()),
+        }
+        Self {
+            inner: MarkovKernel1d::Sum(parts),
+        }
+    }
+
+    fn __add__(&self, other: &Self) -> Self {
+        self.add(other)
+    }
+
+    #[getter]
+    fn state_dim(&self) -> usize {
+        self.inner.state_dim()
+    }
+
+    #[getter]
+    fn n_params(&self) -> usize {
+        self.inner.n_params()
+    }
+
+    #[getter]
+    fn param_names(&self) -> Vec<String> {
+        self.inner.param_names()
+    }
+
+    fn pack_log_params<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let lp = self.inner.pack_log_params().map_err(so_err_to_py)?;
+        Ok(vec_f64_to_pyarray1(py, lp))
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "MarkovKernel1d(state_dim={}, params={:?})",
+            self.inner.state_dim(),
+            self.inner.param_names()
+        )
+    }
+}
+
+fn extract_markov_kernel_opt(obj: Option<&Bound<'_, PyAny>>) -> PyResult<MarkovKernel1d> {
+    let Some(o) = obj.filter(|v| !v.is_none()) else {
+        return Ok(MarkovKernel1d::matern52(1.0, 1.0));
+    };
+    if let Ok(mk) = o.extract::<PyRef<'_, PyMarkovKernel1d>>() {
+        return Ok(mk.inner.clone());
+    }
+    if let Ok(gk) = o.extract::<PyRef<'_, PyGpKernel>>() {
+        return MarkovKernel1d::from_gp_kernel(&gk.inner).map_err(so_err_to_py);
+    }
+    Err(PyTypeError::new_err(
+        "kernel must be a MarkovKernel1d, compatible GpKernel, or None",
+    ))
+}
+
+const QUASISEPARABLE_GP1D_RESULT_KEYS: &[&str] = &[
+    "kernel",
+    "noise_variance",
+    "mean_y",
+    "log_marginal_likelihood",
+    "n_train",
+    "state_dim",
+    "n_iter",
+    "converged",
+    "param_names",
+    "params",
+];
+
+/// Frozen fitted exact O(N) 1D Markov SDE GP handle (`so_bayes::QuasiseparableGp1dFit`).
+#[pyclass(
+    frozen,
+    mapping,
+    name = "QuasiseparableGp1dResult",
+    module = "statoxide.bayes"
+)]
+struct PyQuasiseparableGp1dResult {
+    inner: QuasiseparableGp1dFit,
+}
+
+#[pymethods]
+impl PyQuasiseparableGp1dResult {
+    /// Predict exact posterior `mean`, latent `variance`, and observation `std_dev` at 1D `t_star`.
+    fn predict<'py>(
+        &self,
+        py: Python<'py>,
+        t_star: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let ts = extract_1d_time_coords(t_star, "t_star")?;
+        let pred = py
+            .detach(|| self.inner.predict(&ts))
+            .map_err(so_err_to_py)?;
+        gp_prediction_to_dict(py, pred)
+    }
+
+    /// Build a formatted `SummaryTable` describing the fitted 1D Markov GP.
+    fn summary(&self) -> PySummaryTable {
+        PySummaryTable::new(self.inner.summary())
+    }
+
+    #[getter]
+    fn kernel(&self) -> PyMarkovKernel1d {
+        PyMarkovKernel1d {
+            inner: self.inner.kernel.clone(),
+        }
+    }
+
+    #[getter]
+    fn noise_variance(&self) -> f64 {
+        self.inner.noise_variance
+    }
+
+    #[getter]
+    fn mean_y(&self) -> f64 {
+        self.inner.mean_y
+    }
+
+    #[getter]
+    fn log_marginal_likelihood(&self) -> f64 {
+        self.inner.log_marginal_likelihood
+    }
+
+    #[getter]
+    fn n_train(&self) -> usize {
+        self.inner.n_train
+    }
+
+    #[getter]
+    fn state_dim(&self) -> usize {
+        self.inner.kernel.state_dim()
+    }
+
+    #[getter]
+    fn n_iter(&self) -> usize {
+        self.inner.n_iter
+    }
+
+    #[getter]
+    fn converged(&self) -> bool {
+        self.inner.converged
+    }
+
+    #[getter]
+    fn param_names(&self) -> Vec<String> {
+        self.inner.kernel.param_names()
+    }
+
+    #[getter]
+    fn params<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let names = self.inner.kernel.param_names();
+        let lp = self.inner.kernel.pack_log_params().map_err(so_err_to_py)?;
+        kernel_params_dict(py, &names, &lp)
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default)
+    }
+
+    fn __str__(&self) -> String {
+        self.inner.summary().to_string()
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "QuasiseparableGp1dResult(n_train={}, state_dim={}, lml={:.6})",
+            self.inner.n_train,
+            self.inner.kernel.state_dim(),
+            self.inner.log_marginal_likelihood
+        )
+    }
+}
+
+impl PyReadonlyMapping for PyQuasiseparableGp1dResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(QUASISEPARABLE_GP1D_RESULT_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("kernel", self.kernel().into_pyobject(py)?)?;
+        out.set_item("noise_variance", self.inner.noise_variance)?;
+        out.set_item("mean_y", self.inner.mean_y)?;
+        out.set_item(
+            "log_marginal_likelihood",
+            self.inner.log_marginal_likelihood,
+        )?;
+        out.set_item("n_train", self.inner.n_train)?;
+        out.set_item("state_dim", self.inner.kernel.state_dim())?;
+        out.set_item("n_iter", self.inner.n_iter)?;
+        out.set_item("converged", self.inner.converged)?;
+        out.set_item("param_names", self.inner.kernel.param_names())?;
+        out.set_item("params", self.params(py)?)?;
+        Ok(out)
+    }
+}
+
+/// Fit an exact O(N) 1D Markov SDE Gaussian Process on arbitrary irregular 1D inputs `t`.
+#[pyfunction]
+#[pyo3(signature = (
+    t,
+    y,
+    kernel = None,
+    noise_variance = 1e-2,
+    optimize_hyperparams = true,
+    optimize_noise = true,
+    fit_mean = false,
+    log_param_bounds = None,
+    max_iter = 200,
+    grad_tol = 1e-6,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full QuasiseparableGp1dConfig hyperparameter surface"
+)]
+fn fit_quasiseparable_gp1d(
+    py: Python<'_>,
+    t: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
+    kernel: Option<&Bound<'_, PyAny>>,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] noise_variance: f64,
+    #[pyo3(from_py_with = extract_strict_bool_py)] optimize_hyperparams: bool,
+    #[pyo3(from_py_with = extract_strict_bool_py)] optimize_noise: bool,
+    #[pyo3(from_py_with = extract_strict_bool_py)] fit_mean: bool,
+    log_param_bounds: Option<&Bound<'_, PyAny>>,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] max_iter: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] grad_tol: f64,
+) -> PyResult<PyQuasiseparableGp1dResult> {
+    let ts = extract_1d_time_coords(t, "t")?;
+    let ys = extract_f64_vec_no_bool(y, "y")?;
+    let mk = extract_markov_kernel_opt(kernel)?;
+    let bounds = extract_f64_bounds_pair(log_param_bounds)?;
+    let cfg = QuasiseparableGp1dConfig {
+        kernel: mk,
+        noise_variance,
+        optimize_hyperparams,
+        optimize_noise,
+        fit_mean,
+        log_param_bounds: bounds,
+        max_iter,
+        grad_tol,
+    };
+    let fit = py
+        .detach(|| QuasiseparableGp1d::fit(&ts, &ys, &cfg))
+        .map_err(so_err_to_py)?;
+    Ok(PyQuasiseparableGp1dResult { inner: fit })
+}
+
+/// Evaluate exact O(N) 1D Markov GP log-marginal likelihood and forward-sensitivity gradients.
+#[pyfunction]
+#[pyo3(signature = (t, y, kernel, noise_variance = 1e-2))]
+fn quasiseparable_gp1d_lml_and_grad<'py>(
+    py: Python<'py>,
+    t: &Bound<'py, PyAny>,
+    y: &Bound<'py, PyAny>,
+    kernel: &Bound<'py, PyAny>,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] noise_variance: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let ts = extract_1d_time_coords(t, "t")?;
+    let ys = extract_f64_vec_no_bool(y, "y")?;
+    let mk = extract_markov_kernel_opt(Some(kernel))?;
+    let (lml, g_k, g_n) = py
+        .detach(|| {
+            QuasiseparableGp1d::log_marginal_likelihood_and_grad(&ts, &ys, &mk, noise_variance)
+        })
+        .map_err(so_err_to_py)?;
+    let out = PyDict::new(py);
+    out.set_item("log_marginal_likelihood", lml)?;
+    out.set_item("grad_log_kernel", vec_f64_to_pyarray1(py, g_k))?;
+    out.set_item("grad_log_noise", g_n)?;
+    Ok(out)
+}
+
+const SPARSE_GP_RESULT_KEYS: &[&str] = &[
+    "method",
+    "kernel",
+    "noise_variance",
+    "jitter",
+    "mean_y",
+    "objective",
+    "n_train",
+    "n_inducing",
+    "n_features",
+    "n_iter",
+    "converged",
+    "inducing_points",
+    "param_names",
+    "params",
+];
+
+/// Frozen fitted inducing-point O(N M^2) Sparse GP handle (`so_bayes::SparseGpFit`).
+#[pyclass(frozen, mapping, name = "SparseGpResult", module = "statoxide.bayes")]
+struct PySparseGpResult {
+    inner: SparseGpFit,
+}
+
+#[pymethods]
+impl PySparseGpResult {
+    /// Predict posterior `mean`, latent `variance`, and observation `std_dev` at `x_star`.
+    fn predict<'py>(
+        &self,
+        py: Python<'py>,
+        x_star: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let xh = extract_design_2d_no_bool(x_star, "x_star")?;
+        let xr = xh.as_mat_ref()?;
+        let pred = py.detach(|| self.inner.predict(xr)).map_err(so_err_to_py)?;
+        gp_prediction_to_dict(py, pred)
+    }
+
+    /// Predict `(mean, cov)` with full symmetric posterior latent covariance matrix.
+    fn predict_cov<'py>(
+        &self,
+        py: Python<'py>,
+        x_star: &Bound<'py, PyAny>,
+    ) -> PyResult<PyMeanCov<'py>> {
+        let xh = extract_design_2d_no_bool(x_star, "x_star")?;
+        let xr = xh.as_mat_ref()?;
+        let (mean, cov) = py
+            .detach(|| self.inner.predict_cov(xr))
+            .map_err(so_err_to_py)?;
+        Ok((
+            vec_f64_to_pyarray1(py, mean),
+            mat_to_pyarray2(py, cov.as_ref())?,
+        ))
+    }
+
+    /// Build a formatted `SummaryTable` describing the fitted Sparse GP.
+    fn summary(&self) -> PySummaryTable {
+        PySummaryTable::new(self.inner.summary())
+    }
+
+    #[getter]
+    fn method(&self) -> &'static str {
+        sparse_gp_method_label(self.inner.method)
+    }
+
+    #[getter]
+    fn kernel(&self) -> PyGpKernel {
+        PyGpKernel {
+            inner: self.inner.kernel.clone(),
+        }
+    }
+
+    #[getter]
+    fn noise_variance(&self) -> f64 {
+        self.inner.noise_variance
+    }
+
+    #[getter]
+    fn jitter(&self) -> f64 {
+        self.inner.jitter
+    }
+
+    #[getter]
+    fn mean_y(&self) -> f64 {
+        self.inner.mean_y
+    }
+
+    #[getter]
+    fn objective(&self) -> f64 {
+        self.inner.objective
+    }
+
+    #[getter]
+    fn n_train(&self) -> usize {
+        self.inner.n_train
+    }
+
+    #[getter]
+    fn n_inducing(&self) -> usize {
+        self.inner.n_inducing
+    }
+
+    #[getter]
+    fn n_features(&self) -> usize {
+        self.inner.n_features
+    }
+
+    #[getter]
+    fn n_iter(&self) -> usize {
+        self.inner.n_iter
+    }
+
+    #[getter]
+    fn converged(&self) -> bool {
+        self.inner.converged
+    }
+
+    #[getter]
+    fn inducing_points<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.inner.inducing_points.as_ref())
+    }
+
+    #[getter]
+    fn param_names(&self) -> Vec<String> {
+        self.inner.kernel.param_names()
+    }
+
+    #[getter]
+    fn params<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let names = self.inner.kernel.param_names();
+        let lp = self.inner.kernel.pack_log_params().map_err(so_err_to_py)?;
+        kernel_params_dict(py, &names, &lp)
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default)
+    }
+
+    fn __str__(&self) -> String {
+        self.inner.summary().to_string()
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "SparseGpResult(method={:?}, n_train={}, M={}, objective={:.6})",
+            sparse_gp_method_label(self.inner.method),
+            self.inner.n_train,
+            self.inner.n_inducing,
+            self.inner.objective
+        )
+    }
+}
+
+impl PyReadonlyMapping for PySparseGpResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(SPARSE_GP_RESULT_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("method", sparse_gp_method_label(self.inner.method))?;
+        out.set_item("kernel", self.kernel().into_pyobject(py)?)?;
+        out.set_item("noise_variance", self.inner.noise_variance)?;
+        out.set_item("jitter", self.inner.jitter)?;
+        out.set_item("mean_y", self.inner.mean_y)?;
+        out.set_item("objective", self.inner.objective)?;
+        out.set_item("n_train", self.inner.n_train)?;
+        out.set_item("n_inducing", self.inner.n_inducing)?;
+        out.set_item("n_features", self.inner.n_features)?;
+        out.set_item("n_iter", self.inner.n_iter)?;
+        out.set_item("converged", self.inner.converged)?;
+        out.set_item(
+            "inducing_points",
+            mat_to_pyarray2(py, self.inner.inducing_points.as_ref())?,
+        )?;
+        out.set_item("param_names", self.inner.kernel.param_names())?;
+        out.set_item("params", self.params(py)?)?;
+        Ok(out)
+    }
+}
+
+/// Fit an inducing-point O(N M^2) Sparse Gaussian Process (`vfe`, `dtc`, or `fitc`).
+#[pyfunction]
+#[pyo3(signature = (
+    x,
+    y,
+    kernel = None,
+    method = "vfe",
+    n_inducing = 64,
+    inducing_points = None,
+    noise_variance = 1e-2,
+    optimize_hyperparams = true,
+    optimize_noise = true,
+    optimize_inducing = false,
+    fit_mean = false,
+    jitter = 1e-6,
+    log_param_bounds = None,
+    max_iter = 200,
+    grad_tol = 1e-6,
+    seed = 42,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full SparseGpConfig hyperparameter surface"
+)]
+fn fit_sparse_gp(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
+    kernel: Option<PyRef<'_, PyGpKernel>>,
+    method: &str,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] n_inducing: usize,
+    inducing_points: Option<&Bound<'_, PyAny>>,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] noise_variance: f64,
+    #[pyo3(from_py_with = extract_strict_bool_py)] optimize_hyperparams: bool,
+    #[pyo3(from_py_with = extract_strict_bool_py)] optimize_noise: bool,
+    #[pyo3(from_py_with = extract_strict_bool_py)] optimize_inducing: bool,
+    #[pyo3(from_py_with = extract_strict_bool_py)] fit_mean: bool,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] jitter: f64,
+    log_param_bounds: Option<&Bound<'_, PyAny>>,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] max_iter: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] grad_tol: f64,
+    #[pyo3(from_py_with = extract_u64_no_bool_py)] seed: u64,
+) -> PyResult<PySparseGpResult> {
+    let xh = extract_design_2d_no_bool(x, "x")?;
+    let xr = xh.as_mat_ref()?;
+    let ys = extract_f64_vec_no_bool(y, "y")?;
+    let z_opt = match inducing_points.filter(|o| !o.is_none()) {
+        Some(zo) => {
+            let zh = extract_design_2d_no_bool(zo, "inducing_points")?;
+            let zr = zh.as_mat_ref()?;
+            Some(so_linalg::Mat::from_fn(zr.nrows(), zr.ncols(), |r, c| {
+                zr[(r, c)]
+            }))
+        }
+        None => None,
+    };
+    let k = match kernel {
+        Some(kref) => kref.inner.clone(),
+        None => GpKernel::matern52(1.0).scale(1.0),
+    };
+    let m_enum = parse_sparse_gp_method(method)?;
+    let bounds = extract_f64_bounds_pair(log_param_bounds)?;
+    let cfg = SparseGpConfig {
+        kernel: k,
+        method: m_enum,
+        n_inducing,
+        inducing_points: z_opt,
+        noise_variance,
+        optimize_hyperparams,
+        optimize_noise,
+        optimize_inducing,
+        fit_mean,
+        jitter,
+        log_param_bounds: bounds,
+        max_iter,
+        grad_tol,
+        seed,
+    };
+    let fit = py
+        .detach(|| SparseGp::fit(xr, &ys, &cfg))
+        .map_err(so_err_to_py)?;
+    Ok(PySparseGpResult { inner: fit })
+}
+
+/// Evaluate Sparse GP objective (`vfe`, `dtc`, or `fitc`) and exact analytic gradients wrt
+/// kernel log-parameters, `ln(noise_variance)`, and inducing locations `Z`.
+#[pyfunction]
+#[pyo3(signature = (x, z, y, kernel, noise_variance = 1e-2, method = "vfe", jitter = 1e-6))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "PyO3 pyfunction exposes explicit Python keyword parameters"
+)]
+fn sparse_gp_objective_and_grad<'py>(
+    py: Python<'py>,
+    x: &Bound<'py, PyAny>,
+    z: &Bound<'py, PyAny>,
+    y: &Bound<'py, PyAny>,
+    kernel: &PyGpKernel,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] noise_variance: f64,
+    method: &str,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] jitter: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let xh = extract_design_2d_no_bool(x, "x")?;
+    let zh = extract_design_2d_no_bool(z, "z")?;
+    let xr = xh.as_mat_ref()?;
+    let zr = zh.as_mat_ref()?;
+    let ys = extract_f64_vec_no_bool(y, "y")?;
+    let k = kernel.inner.clone();
+    let m_enum = parse_sparse_gp_method(method)?;
+    let res = py
+        .detach(|| SparseGp::objective_and_grad(xr, zr, &ys, &k, noise_variance, m_enum, jitter))
+        .map_err(so_err_to_py)?;
+    let out = PyDict::new(py);
+    out.set_item("objective", res.objective)?;
+    out.set_item(
+        "grad_log_kernel",
+        vec_f64_to_pyarray1(py, res.grad_log_kernel),
+    )?;
+    out.set_item("grad_log_noise", res.grad_log_noise)?;
+    out.set_item(
+        "grad_inducing",
+        mat_to_pyarray2(py, res.grad_inducing.as_ref())?,
+    )?;
+    Ok(out)
+}
+
+// ============================================================================
 // Submodule registration
 // ============================================================================
 
@@ -5355,12 +7348,30 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_class::<PyCompiledModel>()?;
     sub.add_class::<PyInferenceData>()?;
     sub.add_class::<PyBayesFormulaModel>()?;
+    // Wave C2 Composable GP classes
+    sub.add_class::<PyGpKernel>()?;
+    sub.add_class::<PyMarkovKernel1d>()?;
+    sub.add_class::<PyHsgpHandle>()?;
+    sub.add_class::<PyExactGpResult>()?;
+    sub.add_class::<PyHsgpResult>()?;
+    sub.add_class::<PyQuasiseparableGp1dResult>()?;
+    sub.add_class::<PySparseGpResult>()?;
     // Module-level MCMC, Sparse Laplace & Formula PPL entrypoints
     sub.add_function(wrap_pyfunction!(sample_walnuts, &sub)?)?;
     sub.add_function(wrap_pyfunction!(sample_mclmc, &sub)?)?;
     sub.add_function(wrap_pyfunction!(eval_marginal_laplace, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_marginal_laplace, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_bayes_formula, &sub)?)?;
+    // Wave C2 Composable GP entrypoints
+    sub.add_function(wrap_pyfunction!(fit_exact_gp, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(exact_gp_lml_and_grad, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_hsgp, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(hsgp_spectral_density, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(hsgp_rq_spectral_density_quad, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_quasiseparable_gp1d, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(quasiseparable_gp1d_lml_and_grad, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_sparse_gp, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(sparse_gp_objective_and_grad, &sub)?)?;
     // Calibration diagnostics suite
     sub.add_function(wrap_pyfunction!(sbc_from_ranks, &sub)?)?;
     sub.add_function(wrap_pyfunction!(sbc_from_draws, &sub)?)?;

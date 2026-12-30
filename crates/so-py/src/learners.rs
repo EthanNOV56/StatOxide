@@ -14,11 +14,12 @@ use so_learners::{
     FittedPenalizedLogit, FittedRidge, FittedSplineGamClassifier, FittedSplineGamRegressor,
     ForestConfig, GbdtConfig, GbdtLoss, GrfCausalForest, GrfConfig, GrfIvForest, GrfPrediction,
     GrfQuantileForest, GrfRegressionForest, HistGbdtClassifier, HistGbdtRegressor,
-    HistGbdtSurvival, InterventionalTreeShapExplainer, PenalizedLogitLearner, ProbPredictor,
-    RandomForestClassifier, RandomForestRegressor, RidgeLearner, SplineBasisKind, SplineGamLearner,
-    SurvivalAftDist, SurvivalGbdtConfig, SurvivalGbdtLoss, SurvivalTieMethod, TreeConfig,
-    TreeCriterion, TreeNode, TreeShapAlgorithm, TreeShapExplainer, TreeShapInteractions,
-    TreeShapValues,
+    HistGbdtSurvival, InterventionalTreeShapExplainer, IsotonicCalibrator, IsotonicConfig,
+    IsotonicDirection, IsotonicOutOfBounds, IsotonicRegression, PenalizedLogitLearner,
+    ProbPredictor, RandomForestClassifier, RandomForestRegressor, RidgeLearner, SplineBasisKind,
+    SplineGamLearner, SurvivalAftDist, SurvivalGbdtConfig, SurvivalGbdtLoss, SurvivalTieMethod,
+    TreeConfig, TreeCriterion, TreeNode, TreeShapAlgorithm, TreeShapExplainer,
+    TreeShapInteractions, TreeShapValues,
 };
 use so_reg::RidgeCvCriterion;
 
@@ -28,9 +29,10 @@ use crate::numpy_bridge::{
     vec_f64_to_pyarray1, vec_i64_to_pyarray1, vec_usize_to_pyarray1,
 };
 use crate::result_common::{
-    PyReadonlyMapping, extract_f64_vec_no_bool, extract_usize_vec_no_bool, mapping_contains,
-    mapping_get, mapping_getitem, mapping_items, mapping_iter, mapping_keys, mapping_len,
-    mapping_values, reject_bool_sequence,
+    PyReadonlyMapping, extract_design_2d_no_bool, extract_f64_no_bool_py, extract_f64_vec_no_bool,
+    extract_opt_f64_no_bool_py, extract_usize_vec_no_bool, mapping_contains, mapping_get,
+    mapping_getitem, mapping_items, mapping_iter, mapping_keys, mapping_len, mapping_values,
+    reject_bool_sequence,
 };
 use crate::{conf_ints_to_pylist, so_err_to_py};
 
@@ -3928,6 +3930,503 @@ fn fit_spline_gam_classifier(
 }
 
 // ============================================================================
+// 6. Exact O(n) Weighted PAVA Isotonic Regression & Probability Calibration
+// ============================================================================
+
+fn parse_isotonic_direction(name: &str) -> PyResult<IsotonicDirection> {
+    match name.to_ascii_lowercase().as_str() {
+        "increasing" | "inc" => Ok(IsotonicDirection::Increasing),
+        "decreasing" | "dec" => Ok(IsotonicDirection::Decreasing),
+        "auto" => Ok(IsotonicDirection::Auto),
+        other => Err(PyValueError::new_err(format!(
+            "invalid isotonic direction `{other}` (expected 'increasing', 'decreasing', or 'auto')"
+        ))),
+    }
+}
+
+fn parse_isotonic_out_of_bounds(name: &str) -> PyResult<IsotonicOutOfBounds> {
+    match name.to_ascii_lowercase().as_str() {
+        "clip" => Ok(IsotonicOutOfBounds::Clip),
+        "nan" => Ok(IsotonicOutOfBounds::Nan),
+        "raise" => Ok(IsotonicOutOfBounds::Raise),
+        other => Err(PyValueError::new_err(format!(
+            "invalid isotonic out_of_bounds `{other}` (expected 'clip', 'nan', or 'raise')"
+        ))),
+    }
+}
+
+fn isotonic_out_of_bounds_label(oob: IsotonicOutOfBounds) -> &'static str {
+    match oob {
+        IsotonicOutOfBounds::Clip => "clip",
+        IsotonicOutOfBounds::Nan => "nan",
+        IsotonicOutOfBounds::Raise => "raise",
+    }
+}
+
+/// Extract a 1D `Vec<f64>` from either a 1D numeric array/sequence or a single-column `(n, 1)` matrix.
+fn extract_isotonic_1d(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<f64>> {
+    if let Ok(vec1) = extract_f64_vec_no_bool(obj, name) {
+        return Ok(vec1);
+    }
+    let mat_h = extract_design_2d_no_bool(obj, name)?;
+    let mat = mat_h.as_mat_ref()?;
+    if mat.ncols() != 1 {
+        return Err(PyValueError::new_err(format!(
+            "`{name}` must be 1D or single-column (n, 1), got shape ({}, {})",
+            mat.nrows(),
+            mat.ncols()
+        )));
+    }
+    Ok((0..mat.nrows()).map(|i| mat[(i, 0)]).collect())
+}
+
+const ISOTONIC_RESULT_KEYS: &[&str] = &[
+    "x_thresholds",
+    "y_thresholds",
+    "increasing",
+    "out_of_bounds",
+    "x_min",
+    "x_max",
+    "y_min",
+    "y_max",
+    "n_obs",
+    "n_knots",
+];
+
+/// Frozen fitted exact O(n) weighted PAVA isotonic regression handle (`so_learners::IsotonicRegression`).
+#[pyclass(
+    frozen,
+    mapping,
+    name = "IsotonicResult",
+    module = "statoxide.learners"
+)]
+struct PyIsotonicResult {
+    inner: IsotonicRegression,
+}
+
+#[pymethods]
+impl PyIsotonicResult {
+    /// Predict piecewise-linear isotonic values for 1D (or single-column `(n, 1)`) queries `x_new`.
+    fn predict<'py>(
+        &self,
+        py: Python<'py>,
+        x_new: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let xs = extract_isotonic_1d(x_new, "x_new")?;
+        let preds = py
+            .detach(|| self.inner.predict_slice(&xs))
+            .map_err(so_err_to_py)?;
+        Ok(vec_f64_to_pyarray1(py, preds))
+    }
+
+    /// Predict at a single scalar query `x_q`.
+    fn predict_one(
+        &self,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] x_q: f64,
+    ) -> PyResult<f64> {
+        self.inner.predict_one(x_q).map_err(so_err_to_py)
+    }
+
+    /// Return a human-readable summary string.
+    fn summary(&self) -> String {
+        self.inner.summary()
+    }
+
+    #[getter]
+    fn x_thresholds<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.x_thresholds)
+    }
+
+    #[getter]
+    fn y_thresholds<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.y_thresholds)
+    }
+
+    #[getter]
+    fn increasing(&self) -> bool {
+        self.inner.increasing
+    }
+
+    #[getter]
+    fn out_of_bounds(&self) -> &'static str {
+        isotonic_out_of_bounds_label(self.inner.out_of_bounds)
+    }
+
+    #[getter]
+    fn x_min(&self) -> f64 {
+        self.inner.x_min
+    }
+
+    #[getter]
+    fn x_max(&self) -> f64 {
+        self.inner.x_max
+    }
+
+    #[getter]
+    fn y_min(&self) -> Option<f64> {
+        self.inner.y_min
+    }
+
+    #[getter]
+    fn y_max(&self) -> Option<f64> {
+        self.inner.y_max
+    }
+
+    #[getter]
+    fn n_obs(&self) -> usize {
+        self.inner.n_obs
+    }
+
+    #[getter]
+    fn n_knots(&self) -> usize {
+        self.inner.x_thresholds.len()
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default)
+    }
+
+    fn __str__(&self) -> String {
+        self.inner.summary()
+    }
+
+    fn __repr__(&self) -> String {
+        self.inner.summary()
+    }
+}
+
+impl PyReadonlyMapping for PyIsotonicResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(ISOTONIC_RESULT_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item(
+            "x_thresholds",
+            PyArray1::from_slice(py, &self.inner.x_thresholds),
+        )?;
+        out.set_item(
+            "y_thresholds",
+            PyArray1::from_slice(py, &self.inner.y_thresholds),
+        )?;
+        out.set_item("increasing", self.inner.increasing)?;
+        out.set_item(
+            "out_of_bounds",
+            isotonic_out_of_bounds_label(self.inner.out_of_bounds),
+        )?;
+        out.set_item("x_min", self.inner.x_min)?;
+        out.set_item("x_max", self.inner.x_max)?;
+        out.set_item("y_min", self.inner.y_min)?;
+        out.set_item("y_max", self.inner.y_max)?;
+        out.set_item("n_obs", self.inner.n_obs)?;
+        out.set_item("n_knots", self.inner.x_thresholds.len())?;
+        Ok(out)
+    }
+}
+
+/// Fit an exact O(n) weighted Pool Adjacent Violators Algorithm (PAVA) isotonic regression model.
+#[pyfunction]
+#[pyo3(signature = (
+    x,
+    y,
+    direction = "increasing",
+    y_min = None,
+    y_max = None,
+    out_of_bounds = "clip",
+    weights = None,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full IsotonicConfig hyperparameter surface"
+)]
+fn fit_isotonic(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
+    direction: &str,
+    #[pyo3(from_py_with = extract_opt_f64_no_bool_py)] y_min: Option<f64>,
+    #[pyo3(from_py_with = extract_opt_f64_no_bool_py)] y_max: Option<f64>,
+    out_of_bounds: &str,
+    weights: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PyIsotonicResult> {
+    let xs = extract_isotonic_1d(x, "x")?;
+    let ys = extract_f64_vec_no_bool(y, "y")?;
+    let ws = match weights.filter(|o| !o.is_none()) {
+        Some(w) => Some(extract_f64_vec_no_bool(w, "weights")?),
+        None => None,
+    };
+    let cfg = IsotonicConfig {
+        direction: parse_isotonic_direction(direction)?,
+        y_min,
+        y_max,
+        out_of_bounds: parse_isotonic_out_of_bounds(out_of_bounds)?,
+    };
+    let inner = py
+        .detach(|| IsotonicRegression::fit(&xs, &ys, ws.as_deref(), &cfg))
+        .map_err(so_err_to_py)?;
+    Ok(PyIsotonicResult { inner })
+}
+
+const ISOTONIC_CALIBRATOR_KEYS: &[&str] = &[
+    "x_thresholds",
+    "y_thresholds",
+    "x_min",
+    "x_max",
+    "n_obs",
+    "n_knots",
+];
+
+/// Frozen non-decreasing probability calibrator backed by `so_learners::IsotonicCalibrator`.
+#[pyclass(
+    frozen,
+    mapping,
+    name = "IsotonicCalibrator",
+    module = "statoxide.learners"
+)]
+struct PyIsotonicCalibrator {
+    inner: IsotonicCalibrator,
+}
+
+#[pymethods]
+impl PyIsotonicCalibrator {
+    /// Calibrate 1D (or `(n, 1)`) raw scores into safe probabilities in `[1e-12, 1 - 1e-12]`.
+    fn calibrate<'py>(
+        &self,
+        py: Python<'py>,
+        scores: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let s = extract_isotonic_1d(scores, "scores")?;
+        let probs = py
+            .detach(|| self.inner.calibrate(&s))
+            .map_err(so_err_to_py)?;
+        Ok(vec_f64_to_pyarray1(py, probs))
+    }
+
+    /// Calibrate 1D (or `(n, 1)`) raw scores into `[0, 1]` probabilities without interior clamping.
+    fn calibrate_unclipped<'py>(
+        &self,
+        py: Python<'py>,
+        scores: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let s = extract_isotonic_1d(scores, "scores")?;
+        let probs = py
+            .detach(|| self.inner.calibrate_unclipped(&s))
+            .map_err(so_err_to_py)?;
+        Ok(vec_f64_to_pyarray1(py, probs))
+    }
+
+    /// Alias for `.calibrate(x_new)` matching `ProbPredictor` conventions.
+    fn predict_proba<'py>(
+        &self,
+        py: Python<'py>,
+        x_new: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        self.calibrate(py, x_new)
+    }
+
+    /// Predict binary class labels (`0` or `1`) by thresholding calibrated probabilities at `threshold`.
+    #[pyo3(signature = (x_new, threshold = 0.5))]
+    fn predict<'py>(
+        &self,
+        py: Python<'py>,
+        x_new: &Bound<'py, PyAny>,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] threshold: f64,
+    ) -> PyResult<Bound<'py, PyArray1<i64>>> {
+        if !threshold.is_finite() || !(0.0..=1.0).contains(&threshold) {
+            return Err(PyValueError::new_err(format!(
+                "threshold must lie in [0, 1], got {threshold}"
+            )));
+        }
+        let s = extract_isotonic_1d(x_new, "x_new")?;
+        let probs = py
+            .detach(|| self.inner.calibrate(&s))
+            .map_err(so_err_to_py)?;
+        let labels: Vec<i64> = probs
+            .into_iter()
+            .map(|p| i64::from(p >= threshold))
+            .collect();
+        Ok(vec_i64_to_pyarray1(py, labels))
+    }
+
+    /// Return a human-readable summary string.
+    fn summary(&self) -> String {
+        self.inner.summary()
+    }
+
+    #[getter]
+    fn x_thresholds<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.inner().x_thresholds)
+    }
+
+    #[getter]
+    fn y_thresholds<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.inner().y_thresholds)
+    }
+
+    #[getter]
+    fn x_min(&self) -> f64 {
+        self.inner.inner().x_min
+    }
+
+    #[getter]
+    fn x_max(&self) -> f64 {
+        self.inner.inner().x_max
+    }
+
+    #[getter]
+    fn n_obs(&self) -> usize {
+        self.inner.inner().n_obs
+    }
+
+    #[getter]
+    fn n_knots(&self) -> usize {
+        self.inner.inner().x_thresholds.len()
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default)
+    }
+
+    fn __str__(&self) -> String {
+        self.inner.summary()
+    }
+
+    fn __repr__(&self) -> String {
+        self.inner.summary()
+    }
+}
+
+impl PyReadonlyMapping for PyIsotonicCalibrator {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(ISOTONIC_CALIBRATOR_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let curve = self.inner.inner();
+        let out = PyDict::new(py);
+        out.set_item(
+            "x_thresholds",
+            PyArray1::from_slice(py, &curve.x_thresholds),
+        )?;
+        out.set_item(
+            "y_thresholds",
+            PyArray1::from_slice(py, &curve.y_thresholds),
+        )?;
+        out.set_item("x_min", curve.x_min)?;
+        out.set_item("x_max", curve.x_max)?;
+        out.set_item("n_obs", curve.n_obs)?;
+        out.set_item("n_knots", curve.x_thresholds.len())?;
+        Ok(out)
+    }
+}
+
+/// Fit a monotone probability calibrator mapping uncalibrated `scores` to targets `y` in `[0, 1]`.
+#[pyfunction]
+#[pyo3(signature = (scores, y, weights = None))]
+fn fit_isotonic_calibrator(
+    py: Python<'_>,
+    scores: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
+    weights: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PyIsotonicCalibrator> {
+    let s = extract_isotonic_1d(scores, "scores")?;
+    let ys = extract_f64_vec_no_bool(y, "y")?;
+    let ws = match weights.filter(|o| !o.is_none()) {
+        Some(w) => Some(extract_f64_vec_no_bool(w, "weights")?),
+        None => None,
+    };
+    let inner = py
+        .detach(|| IsotonicCalibrator::fit(&s, &ys, ws.as_deref()))
+        .map_err(so_err_to_py)?;
+    Ok(PyIsotonicCalibrator { inner })
+}
+
+// ============================================================================
 // Submodule registration
 // ============================================================================
 
@@ -3955,6 +4454,8 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_class::<PyPenalizedLogitLearnerModel>()?;
     sub.add_class::<PySplineGamRegressorModel>()?;
     sub.add_class::<PySplineGamClassifierModel>()?;
+    sub.add_class::<PyIsotonicResult>()?;
+    sub.add_class::<PyIsotonicCalibrator>()?;
 
     sub.add_function(wrap_pyfunction!(fit_decision_tree_regressor, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_decision_tree_classifier, &sub)?)?;
@@ -3974,6 +4475,8 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_function(wrap_pyfunction!(fit_penalized_logit_learner, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_spline_gam_regressor, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_spline_gam_classifier, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_isotonic, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_isotonic_calibrator, &sub)?)?;
 
     parent.add_submodule(&sub)?;
     py.import("sys")?

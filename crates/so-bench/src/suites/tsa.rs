@@ -1,12 +1,18 @@
 use std::f64::consts::PI;
 use std::hint::black_box;
 
-use so_core::SoRng;
+use so_core::{Alternative, ConfigBuilder, SoRng};
 use so_linalg::{Mat, MatRef, mat_ref_col_major, mat_ref_row_major, mat_to_row_major};
 use so_tsa::{
-    ArimaConfig, ArimaModel, ArimaOrder, CscvConfig, CscvMetric, GarchConfig, GarchModel,
-    SeasonalOrder, StateInit, StateSpaceSpec, StlConfig, VarModel, VarTrend, cscv_overfitting_test,
-    kalman_filter, kalman_smoother, stl_decompose,
+    ArdlCase, ArdlConfig, ArdlModel, ArimaConfig, ArimaModel, ArimaOrder, BatchModelSpec,
+    BocpdModel, CpdCost, CpdPenalty, CscvConfig, CscvMetric, DfmMqConfig, DmLoss, DynamicFactorMq,
+    ForecastRunner, ForecastRunnerConfig, GarchConfig, GarchModel, HierarchyMatrix, MidasConfig,
+    MidasModel, MidasWeight, MinTraceMethod, PanelSeries, ReconcileMethod, SeasonalOrder,
+    StateInit, StateSpaceSpec, StlConfig, VarModel, VarTrend, binseg_detect, bocpd_detect,
+    clark_west_test, cscv_overfitting_test, diebold_mariano_test, es_acerbi_szekely_test,
+    es_mcneil_frey_test, kalman_filter, kalman_smoother, kernel_cpd_detect, pelt_detect,
+    politis_white_block_length, reconcile_forecasts, reconcile_permbu, seasonal_naive_forecast,
+    stl_decompose, var_christoffersen_test, var_kupiec_test,
 };
 
 use crate::harness::{BenchCaseResult, RunConfig, run_case};
@@ -426,9 +432,461 @@ fn bench_cscv_studentized_row_major(cfg: &RunConfig) -> Result<Option<BenchCaseR
     )
 }
 
+fn bench_batch_forecast_1000_series(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let n_series = if cfg.quick { 120 } else { 1_000 };
+    let t_len = 48usize;
+    let mut rng = SoRng::seed(707);
+    let mut panel = Vec::with_capacity(n_series);
+    for idx in 0..n_series {
+        let ds: Vec<f64> = (0..t_len).map(|t| t as f64).collect();
+        let mut y = Vec::with_capacity(t_len);
+        for t in 0..t_len {
+            let v = if (t + idx) % 4 == 0 {
+                5.0 + 2.0 * rng.next_f64()
+            } else {
+                0.0
+            };
+            y.push(v);
+        }
+        panel.push(PanelSeries::new(format!("s_{idx:04}"), ds, y).map_err(|e| e.to_string())?);
+    }
+    let runner_cfg = ForecastRunnerConfig::builder()
+        .add_model(BatchModelSpec::CrostonSba { alpha: 0.1 })
+        .add_model(BatchModelSpec::Adida)
+        .add_model(BatchModelSpec::SeasonalNaive { period: 4 })
+        .with_horizon(6)
+        .with_alpha(0.05)
+        .build()
+        .map_err(|e| e.to_string())?;
+    let runner = ForecastRunner::new(runner_cfg).map_err(|e| e.to_string())?;
+    let (warmup, iters) = if cfg.quick { (1, 5) } else { (2, 7) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "batch_forecast_1000_series",
+        warmup,
+        iters,
+        || {
+            let out = runner
+                .forecast_panel(black_box(&panel))
+                .map_err(|e| e.to_string())?;
+            if out.series.len() != n_series
+                || out.series[0].unique_id != "s_0000"
+                || out.series[n_series - 1].unique_id != format!("s_{:04}", n_series - 1)
+            {
+                return Err("batch_forecast_1000_series deterministic order mismatch".to_owned());
+            }
+            let all_finite = out.series.iter().all(|s| {
+                s.forecasts
+                    .iter()
+                    .all(|f| f.mean.iter().all(|v| v.is_finite()))
+            });
+            if !all_finite {
+                return Err("batch_forecast_1000_series produced non-finite forecast".to_owned());
+            }
+            Ok(Some(0.0))
+        },
+    )
+}
+
+fn bench_mintrace_shrink_reconcile(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let (n_groups, per_group, t_len, h) = if cfg.quick {
+        (4, 4, 120, 6)
+    } else {
+        (8, 8, 250, 12)
+    };
+    let n_bot = n_groups * per_group;
+    let n_up = 1 + n_groups;
+    let n_all = n_up + n_bot;
+    let s_up = Mat::from_fn(n_up, n_bot, |r, c| {
+        if r == 0 || c / per_group == r - 1 {
+            1.0
+        } else {
+            0.0
+        }
+    });
+    let hier = HierarchyMatrix::from_upper(s_up.as_ref()).map_err(|e| e.to_string())?;
+    let mut rng = SoRng::seed(808);
+    let base_mat = Mat::from_fn(n_all, h, |r, j| {
+        10.0 + 0.5 * (r as f64) + 0.2 * (j as f64) + rng.standard_normal()
+    });
+    let resid_mat = Mat::from_fn(t_len, n_all, |t, r| {
+        0.3 * ((t as f64) * 0.05).sin() + (0.5 + 0.01 * (r as f64)) * rng.standard_normal()
+    });
+    let base_col_buf = mat_to_col_major(base_mat.as_ref());
+    let base_col = mat_ref_col_major(&base_col_buf, n_all, h).map_err(|e| e.to_string())?;
+    let base_row_buf = mat_to_row_major(base_mat.as_ref());
+    let base_row = mat_ref_row_major(&base_row_buf, n_all, h).map_err(|e| e.to_string())?;
+    let res_col_buf = mat_to_col_major(resid_mat.as_ref());
+    let res_col = mat_ref_col_major(&res_col_buf, t_len, n_all).map_err(|e| e.to_string())?;
+    let res_row_buf = mat_to_row_major(resid_mat.as_ref());
+    let res_row = mat_ref_row_major(&res_row_buf, t_len, n_all).map_err(|e| e.to_string())?;
+    let (warmup, iters) = if cfg.quick { (2, 7) } else { (3, 11) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "mintrace_shrink_reconcile",
+        warmup,
+        iters,
+        || {
+            let rc = reconcile_forecasts(
+                &hier,
+                black_box(base_col),
+                ReconcileMethod::MinTrace(MinTraceMethod::Shrink),
+                Some(black_box(res_col)),
+                None,
+                None,
+            )
+            .map_err(|e| e.to_string())?;
+            let rr = reconcile_forecasts(
+                &hier,
+                black_box(base_row),
+                ReconcileMethod::MinTrace(MinTraceMethod::Shrink),
+                Some(black_box(res_row)),
+                None,
+                None,
+            )
+            .map_err(|e| e.to_string())?;
+
+            let mut diff = rc.coherence_error.max(rr.coherence_error);
+            for j in 0..h {
+                for i in 0..n_all {
+                    diff = diff.max((rc.reconciled[(i, j)] - rr.reconciled[(i, j)]).abs());
+                }
+            }
+            if !diff.is_finite() || diff > 1e-10 {
+                return Err(format!("mintrace_shrink_reconcile failed: diff={diff:.3e}"));
+            }
+            Ok(Some(diff))
+        },
+    )
+}
+
+fn bench_pelt_l2_n50k(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let n = if cfg.quick { 10_000 } else { 50_000 };
+    let n_breaks = 5usize;
+    let step = n / n_breaks;
+    let mut rng = SoRng::seed(909);
+    let y_mat = Mat::from_fn(n, 1, |i, _| {
+        let regime = (i / step) as f64;
+        let mu = if (i / step).is_multiple_of(2) {
+            3.5 * regime
+        } else {
+            -2.5 * regime
+        };
+        mu + 0.8 * rng.standard_normal()
+    });
+    let col_buf = mat_to_col_major(y_mat.as_ref());
+    let y_col = mat_ref_col_major(&col_buf, n, 1).map_err(|e| e.to_string())?;
+    let row_buf = mat_to_row_major(y_mat.as_ref());
+    let y_row = mat_ref_row_major(&row_buf, n, 1).map_err(|e| e.to_string())?;
+    let (warmup, iters) = if cfg.quick { (1, 5) } else { (2, 7) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "pelt_l2_n50k",
+        warmup,
+        iters,
+        || {
+            let rc = pelt_detect(black_box(y_col), CpdCost::L2, CpdPenalty::Bic, 50)
+                .map_err(|e| e.to_string())?;
+            let rr = pelt_detect(black_box(y_row), CpdCost::L2, CpdPenalty::Bic, 50)
+                .map_err(|e| e.to_string())?;
+            if rc.changepoints != rr.changepoints || rc.changepoints.len() < n_breaks - 1 {
+                return Err(format!(
+                    "pelt_l2_n50k mismatch: col={:?} row={:?}",
+                    rc.changepoints, rr.changepoints
+                ));
+            }
+            let diff = (rc.total_cost - rr.total_cost).abs();
+            if !diff.is_finite() || diff > 1e-9 {
+                return Err(format!("pelt_l2_n50k cost parity failed: diff={diff:.3e}"));
+            }
+            Ok(Some(diff))
+        },
+    )
+}
+
+fn bench_dynamic_factor_mq_em(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let (t_len, n_m, n_q) = if cfg.quick { (72, 4, 2) } else { (144, 6, 3) };
+    let n_all = n_m + n_q;
+    let mut rng = SoRng::seed(1010);
+    let mut f = vec![0.0_f64; t_len];
+    for t in 1..t_len {
+        f[t] = 0.7 * f[t - 1] + rng.standard_normal();
+    }
+    let y_mat = Mat::from_fn(t_len, n_all, |t, col| {
+        if col < n_m {
+            if t == t_len - 1 && col == n_m - 1 {
+                f64::NAN
+            } else {
+                (0.7 + 0.1 * (col as f64)) * f[t] + 0.3 * rng.standard_normal()
+            }
+        } else if t >= 4 && (t + 1).is_multiple_of(3) {
+            let mm = (f[t] + 2.0 * f[t - 1] + 3.0 * f[t - 2] + 2.0 * f[t - 3] + f[t - 4]) / 3.0;
+            0.9 * mm + 0.25 * rng.standard_normal()
+        } else {
+            f64::NAN
+        }
+    });
+    let col_buf = mat_to_col_major(y_mat.as_ref());
+    let y_col = mat_ref_col_major(&col_buf, t_len, n_all).map_err(|e| e.to_string())?;
+    let row_buf = mat_to_row_major(y_mat.as_ref());
+    let y_row = mat_ref_row_major(&row_buf, t_len, n_all).map_err(|e| e.to_string())?;
+    let mq_cfg = DfmMqConfig::builder()
+        .with_n_factors(1)
+        .with_factor_order(1)
+        .with_frequencies(n_m, n_q)
+        .with_max_iter(25)
+        .build()
+        .map_err(|e| e.to_string())?;
+    let (warmup, iters) = if cfg.quick { (1, 3) } else { (1, 5) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "dynamic_factor_mq_em",
+        warmup,
+        iters,
+        || {
+            let fc = DynamicFactorMq::fit(black_box(y_col), &mq_cfg).map_err(|e| e.to_string())?;
+            let fr = DynamicFactorMq::fit(black_box(y_row), &mq_cfg).map_err(|e| e.to_string())?;
+            let diff = (fc.log_likelihood - fr.log_likelihood).abs();
+            if !fc.log_likelihood.is_finite() || !diff.is_finite() || diff > 1e-10 {
+                return Err(format!(
+                    "dynamic_factor_mq_em layout parity failed: diff={diff:.3e}"
+                ));
+            }
+            Ok(Some(diff))
+        },
+    )
+}
+
+fn bench_changepoint_suite_binseg_kernel_bocpd(
+    cfg: &RunConfig,
+) -> Result<Option<BenchCaseResult>, String> {
+    let n = if cfg.quick { 240 } else { 600 };
+    let mid = n / 2;
+    let mut rng = SoRng::seed(1101);
+    let y_vec: Vec<f64> = (0..n)
+        .map(|i| (if i < mid { 0.0 } else { 5.0 }) + 0.5 * rng.standard_normal())
+        .collect();
+    let y_mat = Mat::from_fn(n, 1, |i, _| y_vec[i]);
+    let col_buf = mat_to_col_major(y_mat.as_ref());
+    let y_col = mat_ref_col_major(&col_buf, n, 1).map_err(|e| e.to_string())?;
+    let row_buf = mat_to_row_major(y_mat.as_ref());
+    let y_row = mat_ref_row_major(&row_buf, n, 1).map_err(|e| e.to_string())?;
+    let (warmup, iters) = if cfg.quick { (1, 5) } else { (2, 7) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "changepoint_suite_binseg_kernel_bocpd",
+        warmup,
+        iters,
+        || {
+            let bs_c = binseg_detect(black_box(y_col), CpdCost::L2, CpdPenalty::Bic, 15, Some(5))
+                .map_err(|e| e.to_string())?;
+            let bs_r = binseg_detect(black_box(y_row), CpdCost::L2, CpdPenalty::Bic, 15, Some(5))
+                .map_err(|e| e.to_string())?;
+            let k_c = kernel_cpd_detect(
+                black_box(y_col),
+                None,
+                CpdPenalty::Manual(12.0),
+                15,
+                200,
+                48,
+            )
+            .map_err(|e| e.to_string())?;
+            let bocpd = bocpd_detect(
+                black_box(&y_vec),
+                BocpdModel::NormalUnknownMeanVar {
+                    mu0: 0.0,
+                    kappa0: 0.1,
+                    alpha0: 1.0,
+                    beta0: 1.0,
+                },
+                1.0 / 100.0,
+                1e-12,
+                0.5,
+            )
+            .map_err(|e| e.to_string())?;
+            if bs_c.changepoints != bs_r.changepoints
+                || bs_c.changepoints.is_empty()
+                || k_c.changepoints.is_empty()
+                || bocpd.detected_changepoints.is_empty()
+            {
+                return Err("changepoint_suite_binseg_kernel_bocpd failed detection".to_owned());
+            }
+            Ok(Some((bs_c.total_cost - bs_r.total_cost).abs()))
+        },
+    )
+}
+
+fn bench_reconcile_permbu_and_seasonal_naive(
+    cfg: &RunConfig,
+) -> Result<Option<BenchCaseResult>, String> {
+    let m_draws = if cfg.quick { 80 } else { 200 };
+    let s_upper = Mat::from_fn(3, 4, |r, c| match r {
+        0 => 1.0,
+        1 => {
+            if c < 2 {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        _ => {
+            if c >= 2 {
+                1.0
+            } else {
+                0.0
+            }
+        }
+    });
+    let hier = HierarchyMatrix::from_upper(s_upper.as_ref()).map_err(|e| e.to_string())?;
+    let mut rng = SoRng::seed(1202);
+    let resid = Mat::from_fn(m_draws, 7, |_, _| rng.standard_normal());
+    let marg = Mat::from_fn(7, m_draws, |r, k| {
+        10.0 + (r as f64) + 0.05 * ((k as f64) - 0.5 * (m_draws as f64))
+    });
+    let y_sn: Vec<f64> = (0..72)
+        .map(|t| 5.0 + 2.0 * ((t % 12) as f64) + 0.1 * rng.standard_normal())
+        .collect();
+    let (warmup, iters) = if cfg.quick { (1, 5) } else { (2, 9) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "reconcile_permbu_and_seasonal_naive",
+        warmup,
+        iters,
+        || {
+            let p_res = reconcile_permbu(
+                &hier,
+                &[black_box(marg.as_ref())],
+                black_box(resid.as_ref()),
+                Some(42),
+            )
+            .map_err(|e| e.to_string())?;
+            let sn = seasonal_naive_forecast(black_box(&y_sn), 12, 6, 0.05)
+                .map_err(|e| e.to_string())?;
+            let sn_err = (sn.mean[0] - y_sn[60]).abs();
+            let err = p_res.coherence_error.max(sn_err);
+            if !err.is_finite() || err > 1e-10 {
+                return Err(format!(
+                    "reconcile_permbu_and_seasonal_naive failed: err={err:.3e}"
+                ));
+            }
+            Ok(Some(err))
+        },
+    )
+}
+
+fn bench_macro_fin_midas_ardl_and_risk_tests(
+    cfg: &RunConfig,
+) -> Result<Option<BenchCaseResult>, String> {
+    let t_len = if cfg.quick { 140 } else { 260 };
+    let mut rng = SoRng::seed(1303);
+    let x_hf = Mat::from_fn(t_len, 6, |_, _| rng.standard_normal());
+    let y_midas: Vec<f64> = (0..t_len)
+        .map(|t| {
+            1.0 + 2.0 * (0.5 * x_hf[(t, 0)] + 0.3 * x_hf[(t, 1)] + 0.2 * x_hf[(t, 2)])
+                + 0.3 * rng.standard_normal()
+        })
+        .collect();
+    let midas_cfg = MidasConfig::builder()
+        .with_weight(MidasWeight::ExpAlmon { degree: 2 })
+        .with_max_iter(60)
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let mut x_coint = Mat::<f64>::zeros(t_len, 1);
+    let mut y_coint = vec![0.0_f64; t_len];
+    for t in 1..t_len {
+        x_coint[(t, 0)] = x_coint[(t - 1, 0)] + rng.standard_normal();
+        let ect = y_coint[t - 1] - (1.0 + 1.8 * x_coint[(t - 1, 0)]);
+        y_coint[t] = y_coint[t - 1] - 0.4 * ect + 0.4 * rng.standard_normal();
+    }
+    let ardl_cfg = ArdlConfig::builder()
+        .with_case(ArdlCase::CaseIII)
+        .with_p(2)
+        .with_q(vec![2])
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let e1: Vec<f64> = (0..t_len).map(|_| 1.4 * rng.standard_normal()).collect();
+    let e2: Vec<f64> = (0..t_len).map(|_| 0.7 * rng.standard_normal()).collect();
+    let yh1 = vec![0.0_f64; t_len];
+    let yh2: Vec<f64> = y_midas.iter().map(|&v| 0.7 * v).collect();
+    let losses: Vec<f64> = (0..t_len).map(|_| rng.standard_normal()).collect();
+    let var_5 = vec![1.644_853_626_951_472_2; t_len];
+    let es_5 = vec![2.062_712_807_507_425_7; t_len];
+    let (warmup, iters) = if cfg.quick { (1, 5) } else { (2, 7) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "macro_fin_midas_ardl_and_risk_tests",
+        warmup,
+        iters,
+        || {
+            let m_fit = MidasModel::fit(black_box(&y_midas), x_hf.as_ref(), None, &midas_cfg)
+                .map_err(|e| e.to_string())?;
+            let a_fit = ArdlModel::fit(black_box(&y_coint), x_coint.as_ref(), &ardl_cfg)
+                .map_err(|e| e.to_string())?;
+            let pw = politis_white_block_length(black_box(&y_coint)).map_err(|e| e.to_string())?;
+            let dm = diebold_mariano_test(
+                black_box(&e1),
+                black_box(&e2),
+                1,
+                DmLoss::Squared,
+                true,
+                false,
+                Alternative::Greater,
+            )
+            .map_err(|e| e.to_string())?;
+            let cw =
+                clark_west_test(black_box(&y_midas), &yh1, &yh2, 1).map_err(|e| e.to_string())?;
+            let kup =
+                var_kupiec_test(black_box(&losses), &var_5, 0.05).map_err(|e| e.to_string())?;
+            let chr = var_christoffersen_test(black_box(&losses), &var_5, 0.05)
+                .map_err(|e| e.to_string())?;
+            let mf = es_mcneil_frey_test(black_box(&losses), &var_5, &es_5, None, 0, 7)
+                .map_err(|e| e.to_string())?;
+            let as_res = es_acerbi_szekely_test(black_box(&losses), &var_5, &es_5, 0.05, None)
+                .map_err(|e| e.to_string())?;
+
+            if !m_fit.log_likelihood.is_finite()
+                || !a_fit.bounds_test.f_stat.is_finite()
+                || !pw.stationary_block_length.is_finite()
+                || !dm.statistic.is_finite()
+                || !cw.statistic.is_finite()
+                || !kup.lr_uc.is_finite()
+                || !chr.lr_cc.is_finite()
+                || !mf.statistic.is_finite()
+                || !as_res.z2.is_finite()
+            {
+                return Err("macro_fin_midas_ardl_and_risk_tests non-finite output".to_owned());
+            }
+            Ok(Some(0.0))
+        },
+    )
+}
+
 pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
     type CaseFn = fn(&RunConfig) -> Result<Option<BenchCaseResult>, String>;
-    let cases: [CaseFn; 9] = [
+    let cases: [CaseFn; 16] = [
         bench_kalman_filter_smoother,
         bench_arima_101_mle,
         bench_garch_11_mle,
@@ -438,6 +896,13 @@ pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
         bench_stl_decompose_seasonal,
         bench_cscv_studentized_col_major,
         bench_cscv_studentized_row_major,
+        bench_batch_forecast_1000_series,
+        bench_mintrace_shrink_reconcile,
+        bench_pelt_l2_n50k,
+        bench_dynamic_factor_mq_em,
+        bench_changepoint_suite_binseg_kernel_bocpd,
+        bench_reconcile_permbu_and_seasonal_naive,
+        bench_macro_fin_midas_ardl_and_risk_tests,
     ];
     let mut results = Vec::with_capacity(cases.len());
     for func in cases {

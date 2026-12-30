@@ -149,6 +149,7 @@ CRATE_TO_PYI_MODULE: dict[str, str] = {
     "so-survival": "survival",
     "so-multivar": "multivar",
     "so-bayes": "bayes",
+    "so-survey": "survey",
     "so-py": "__init__",
 }
 

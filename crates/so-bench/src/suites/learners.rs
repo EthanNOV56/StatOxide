@@ -3,8 +3,9 @@ use std::hint::black_box;
 use so_core::SoRng;
 use so_learners::{
     ForestConfig, GbdtConfig, GbdtLoss, GrfCausalForest, GrfConfig, HistGbdtRegressor,
-    HistGbdtSurvival, RandomForestRegressor, RidgeLearner, SurvivalAftDist, SurvivalGbdtConfig,
-    SurvivalGbdtLoss, SurvivalTieMethod, TreeShapAlgorithm, TreeShapExplainer,
+    HistGbdtSurvival, IsotonicConfig, IsotonicRegression, RandomForestRegressor, RidgeLearner,
+    SurvivalAftDist, SurvivalGbdtConfig, SurvivalGbdtLoss, SurvivalTieMethod, TreeShapAlgorithm,
+    TreeShapExplainer,
 };
 use so_linalg::{Mat, MatRef, mat_ref_col_major, mat_ref_row_major, mat_to_row_major};
 use so_special::expit;
@@ -549,9 +550,91 @@ fn bench_hist_gbdt_survival_aft_n4k_p12(
     )
 }
 
+fn bench_isotonic_pava_n100k_col_major(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let n = if cfg.quick { 20_000 } else { 100_000 };
+    let mut rng = SoRng::seed(909);
+    let x_vec: Vec<f64> = (0..n).map(|_| rng.standard_normal()).collect();
+    let y_vec: Vec<f64> = x_vec
+        .iter()
+        .map(|&xi| 1.5 * xi + 0.4 * xi.sin() + 0.8 * rng.standard_normal())
+        .collect();
+    let x_col = mat_ref_col_major(&x_vec, n, 1).map_err(|e| e.to_string())?;
+    let iso_cfg = IsotonicConfig::default();
+    let (warmup, iters) = if cfg.quick { (2, 7) } else { (3, 11) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "isotonic_pava_n100k_col_major",
+        warmup,
+        iters,
+        || {
+            let model =
+                IsotonicRegression::fit_mat(black_box(x_col), black_box(&y_vec), None, &iso_cfg)
+                    .map_err(|e| e.to_string())?;
+            let preds = model
+                .predict_slice(black_box(&x_vec[..1_024]))
+                .map_err(|e| e.to_string())?;
+            let err = rmse(&preds, &y_vec[..1_024]);
+            if !err.is_finite() || model.x_thresholds.is_empty() {
+                return Err(format!(
+                    "isotonic_pava_n100k_col_major failed: rmse={err:.3e}"
+                ));
+            }
+            Ok(Some(err))
+        },
+    )
+}
+
+fn bench_isotonic_pava_n100k_row_major(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let n = if cfg.quick { 20_000 } else { 100_000 };
+    let mut rng = SoRng::seed(909);
+    let x_vec: Vec<f64> = (0..n).map(|_| rng.standard_normal()).collect();
+    let y_vec: Vec<f64> = x_vec
+        .iter()
+        .map(|&xi| 1.5 * xi + 0.4 * xi.sin() + 0.8 * rng.standard_normal())
+        .collect();
+    let x_col = mat_ref_col_major(&x_vec, n, 1).map_err(|e| e.to_string())?;
+    let x_row = mat_ref_row_major(&x_vec, n, 1).map_err(|e| e.to_string())?;
+    let iso_cfg = IsotonicConfig::default();
+    let ref_model =
+        IsotonicRegression::fit_mat(x_col, &y_vec, None, &iso_cfg).map_err(|e| e.to_string())?;
+    let (warmup, iters) = if cfg.quick { (2, 7) } else { (3, 11) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "isotonic_pava_n100k_row_major",
+        warmup,
+        iters,
+        || {
+            let model =
+                IsotonicRegression::fit_mat(black_box(x_row), black_box(&y_vec), None, &iso_cfg)
+                    .map_err(|e| e.to_string())?;
+            let diff = model
+                .y_thresholds
+                .iter()
+                .zip(ref_model.y_thresholds.iter())
+                .map(|(&a, &b)| (a - b).abs())
+                .fold(0.0_f64, f64::max);
+            if !diff.is_finite()
+                || diff > 1e-12
+                || model.x_thresholds.len() != ref_model.x_thresholds.len()
+            {
+                return Err(format!(
+                    "isotonic_pava_n100k_row_major parity failed: diff={diff:.3e}"
+                ));
+            }
+            Ok(Some(diff))
+        },
+    )
+}
+
 pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
     type CaseFn = fn(&RunConfig) -> Result<Option<BenchCaseResult>, String>;
-    let cases: [CaseFn; 9] = [
+    let cases: [CaseFn; 11] = [
         bench_hist_gbdt_reg_n10k_p20,
         bench_random_forest_honest_n2k_p15,
         bench_grf_causal_forest_n2k_p10,
@@ -561,6 +644,8 @@ pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
         bench_tree_shap_linear_n1k_p16,
         bench_hist_gbdt_survival_cox_n4k_p12,
         bench_hist_gbdt_survival_aft_n4k_p12,
+        bench_isotonic_pava_n100k_col_major,
+        bench_isotonic_pava_n100k_row_major,
     ];
     let mut results = Vec::with_capacity(cases.len());
     for func in cases {

@@ -9,7 +9,7 @@
 use numpy::{PyArray1, PyArrayMethods};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList};
+use pyo3::types::{PyDict, PyIterator, PyList};
 use so_core::{Alternative, ConfInt, SoRng, validate_finite_slice};
 use so_dist::{
     Beta, Cauchy, ChiSquared, ContinuousDist, Exponential, FisherF, Gamma, GeneralizedExtremeValue,
@@ -17,16 +17,23 @@ use so_dist::{
     Logistic, Normal, Pareto, Rayleigh, SkewNormal, StudentT, Uniform, Weibull,
 };
 use so_stats::{
-    AdDistribution, AlphaSpending, BandwidthRule, BootstrapMethod, BoxCoxResult,
-    ConformalIntervals, CupedResult, DiffEntropyMethod, KappaResult, KappaWeights, Kde1d, KdeNd,
-    KendallVariant, KernelKind, LeveneCenter, LillieforsDist, MetaMethod, MsprtResult,
+    AciMethod, AciResult, AdDistribution, AlphaSpending, ApsResult, BandwidthRule, BootstrapMethod,
+    BoxCoxResult, ConformalIntervals, CpsResult, CupedResult, DiffEntropyMethod,
+    EnsembleAggregation, KappaResult, KappaWeights, Kde1d, KdeNd, KendallVariant, KernelKind,
+    LeveneCenter, LillieforsDist, MetaMethod, MondrianApsResult, MondrianIntervals, MsprtResult,
     MultipleTestingMethod, Ols1dResult, PermutationKind, PostHocComparison, PropCiMethod,
-    QuantileMethod, TieMethod, WilcoxonZeroMethod,
+    QuantileMethod, RcpsBound, RcpsResult, TieMethod, WilcoxonZeroMethod,
 };
 
 use crate::numpy_bridge::{
     Array1F64, Array2F64, ScalarOrArray1, extract_bool_vec, extract_design_2d, extract_usize_vec,
-    mat_to_pyarray2, vec_bool_to_pyarray1, vec_f64_to_pyarray1,
+    mat_to_pyarray2, vec_bool_to_pyarray1, vec_f64_to_pyarray1, vec_i64_to_pyarray1,
+};
+use crate::result_common::{
+    PyReadonlyMapping, extract_f64_no_bool_py, extract_f64_vec_no_bool,
+    extract_opt_usize_no_bool_py, extract_strict_bool_py, extract_u64_no_bool_py,
+    extract_usize_no_bool_py, mapping_contains, mapping_get, mapping_getitem, mapping_items,
+    mapping_iter, mapping_keys, mapping_len, mapping_values,
 };
 use crate::{conf_int_to_dict, hypothesis_test_to_dict, so_err_to_py};
 
@@ -3265,12 +3272,1235 @@ fn r2_oos(
 }
 
 // ============================================================================
+// 9. Wave B3 Full Conformal Delta
+// ============================================================================
+
+fn parse_ensemble_aggregation(name: &str) -> PyResult<EnsembleAggregation> {
+    match name.to_ascii_lowercase().as_str() {
+        "mean" | "average" | "avg" => Ok(EnsembleAggregation::Mean),
+        "median" => Ok(EnsembleAggregation::Median),
+        other => Err(PyValueError::new_err(format!(
+            "invalid ensemble aggregation `{other}` (expected 'mean' or 'median')"
+        ))),
+    }
+}
+
+fn parse_aci_method(
+    method: &str,
+    gamma: f64,
+    gammas: Option<&Bound<'_, PyAny>>,
+) -> PyResult<AciMethod> {
+    match method.to_ascii_lowercase().as_str() {
+        "aci" => Ok(AciMethod::Aci { gamma }),
+        "ag_aci" | "ag-aci" | "agaci" => match gammas {
+            Some(g) => Ok(AciMethod::AgAci {
+                gammas: extract_f64_vec_no_bool(g, "gammas")?,
+            }),
+            None => Ok(AciMethod::ag_aci_default()),
+        },
+        other => Err(PyValueError::new_err(format!(
+            "invalid ACI method `{other}` (expected 'aci' or 'ag_aci')"
+        ))),
+    }
+}
+
+fn parse_rcps_bound(name: &str) -> PyResult<RcpsBound> {
+    match name.to_ascii_lowercase().as_str() {
+        "hoeffding_bentkus" | "hoeffding-bentkus" | "hb" => Ok(RcpsBound::HoeffdingBentkus),
+        "waudby_smith_ramdas" | "waudby-smith-ramdas" | "wsr" => Ok(RcpsBound::WaudbySmithRamdas),
+        other => Err(PyValueError::new_err(format!(
+            "invalid RCPS bound `{other}` (expected 'hoeffding_bentkus' or 'waudby_smith_ramdas')"
+        ))),
+    }
+}
+
+fn rcps_bound_str(bound: RcpsBound) -> &'static str {
+    match bound {
+        RcpsBound::HoeffdingBentkus => "hoeffding_bentkus",
+        RcpsBound::WaudbySmithRamdas => "waudby_smith_ramdas",
+    }
+}
+
+fn aps_result_to_dict<'py>(py: Python<'py>, res: ApsResult) -> PyResult<Bound<'py, PyDict>> {
+    let mean_set_size = res.mean_set_size();
+    let out = PyDict::new(py);
+    out.set_item("sets", res.sets)?;
+    out.set_item("quantile", res.quantile)?;
+    out.set_item("alpha", res.alpha)?;
+    out.set_item("randomized", res.randomized)?;
+    out.set_item("mean_set_size", mean_set_size)?;
+    Ok(out)
+}
+
+fn group_quantiles_to_pydict<'py>(
+    py: Python<'py>,
+    map: &std::collections::BTreeMap<usize, f64>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let out = PyDict::new(py);
+    for (&g, &q) in map {
+        out.set_item(g, q)?;
+    }
+    Ok(out)
+}
+
+// ----------------------------------------------------------------------------
+// Frozen PyReadonlyMapping handles for Wave B3 Conformal
+// ----------------------------------------------------------------------------
+
+const MONDRIAN_INTERVALS_KEYS: &[&str] = &[
+    "lower",
+    "upper",
+    "quantile",
+    "alpha",
+    "mean_width",
+    "group_quantiles",
+];
+
+/// Frozen group-conditional Mondrian split conformal regression intervals.
+#[pyclass(
+    frozen,
+    mapping,
+    name = "MondrianIntervals",
+    module = "statoxide.stats"
+)]
+pub(crate) struct PyMondrianIntervals {
+    inner: MondrianIntervals,
+}
+
+impl PyReadonlyMapping for PyMondrianIntervals {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(MONDRIAN_INTERVALS_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item(
+            "lower",
+            vec_f64_to_pyarray1(py, self.inner.intervals.lower.clone()),
+        )?;
+        d.set_item(
+            "upper",
+            vec_f64_to_pyarray1(py, self.inner.intervals.upper.clone()),
+        )?;
+        d.set_item("quantile", self.inner.intervals.quantile)?;
+        d.set_item("alpha", self.inner.intervals.alpha)?;
+        d.set_item("mean_width", self.inner.intervals.mean_width())?;
+        d.set_item(
+            "group_quantiles",
+            group_quantiles_to_pydict(py, &self.inner.group_quantiles)?,
+        )?;
+        Ok(d)
+    }
+}
+
+#[pymethods]
+impl PyMondrianIntervals {
+    #[getter]
+    fn lower<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.intervals.lower.clone())
+    }
+
+    #[getter]
+    fn upper<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.intervals.upper.clone())
+    }
+
+    #[getter]
+    fn quantile(&self) -> Option<f64> {
+        self.inner.intervals.quantile
+    }
+
+    #[getter]
+    fn alpha(&self) -> f64 {
+        self.inner.intervals.alpha
+    }
+
+    #[getter]
+    fn mean_width(&self) -> f64 {
+        self.inner.intervals.mean_width()
+    }
+
+    #[getter]
+    fn group_quantiles<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        group_quantiles_to_pydict(py, &self.inner.group_quantiles)
+    }
+
+    /// Compute empirical marginal coverage on ground-truth labels `y_true`.
+    fn coverage(&self, py: Python<'_>, y_true: &Bound<'_, PyAny>) -> PyResult<f64> {
+        let yh = Array1F64::extract(y_true)?;
+        let ys = yh.as_slice()?;
+        let inner = &self.inner;
+        py.detach(|| inner.intervals.coverage(ys))
+            .map_err(so_err_to_py)
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default.as_ref())
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "MondrianIntervals(n_test={}, n_groups={}, alpha={})",
+            self.inner.intervals.len(),
+            self.inner.group_quantiles.len(),
+            self.inner.intervals.alpha
+        )
+    }
+}
+
+const MONDRIAN_APS_KEYS: &[&str] = &[
+    "sets",
+    "quantile",
+    "alpha",
+    "randomized",
+    "mean_set_size",
+    "group_quantiles",
+];
+
+/// Frozen group-conditional Mondrian Adaptive Prediction Sets result.
+#[pyclass(
+    frozen,
+    mapping,
+    name = "MondrianApsResult",
+    module = "statoxide.stats"
+)]
+pub(crate) struct PyMondrianApsResult {
+    inner: MondrianApsResult,
+}
+
+impl PyReadonlyMapping for PyMondrianApsResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(MONDRIAN_APS_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("sets", self.inner.aps.sets.clone())?;
+        d.set_item("quantile", self.inner.aps.quantile)?;
+        d.set_item("alpha", self.inner.aps.alpha)?;
+        d.set_item("randomized", self.inner.aps.randomized)?;
+        d.set_item("mean_set_size", self.inner.aps.mean_set_size())?;
+        d.set_item(
+            "group_quantiles",
+            group_quantiles_to_pydict(py, &self.inner.group_quantiles)?,
+        )?;
+        Ok(d)
+    }
+}
+
+#[pymethods]
+impl PyMondrianApsResult {
+    #[getter]
+    fn sets(&self) -> Vec<Vec<usize>> {
+        self.inner.aps.sets.clone()
+    }
+
+    #[getter]
+    fn quantile(&self) -> f64 {
+        self.inner.aps.quantile
+    }
+
+    #[getter]
+    fn alpha(&self) -> f64 {
+        self.inner.aps.alpha
+    }
+
+    #[getter]
+    fn randomized(&self) -> bool {
+        self.inner.aps.randomized
+    }
+
+    #[getter]
+    fn mean_set_size(&self) -> f64 {
+        self.inner.aps.mean_set_size()
+    }
+
+    #[getter]
+    fn group_quantiles<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        group_quantiles_to_pydict(py, &self.inner.group_quantiles)
+    }
+
+    /// Compute empirical marginal coverage on ground-truth integer class labels `y_true`.
+    fn coverage(&self, py: Python<'_>, y_true: &Bound<'_, PyAny>) -> PyResult<f64> {
+        let labels = extract_usize_vec(y_true)?;
+        let inner = &self.inner;
+        py.detach(|| inner.aps.coverage(&labels))
+            .map_err(so_err_to_py)
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default.as_ref())
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "MondrianApsResult(n_test={}, n_groups={}, mean_set_size={:.3})",
+            self.inner.aps.sets.len(),
+            self.inner.group_quantiles.len(),
+            self.inner.aps.mean_set_size()
+        )
+    }
+}
+
+const ACI_RESULT_KEYS: &[&str] = &[
+    "lower",
+    "upper",
+    "quantile",
+    "alpha",
+    "mean_width",
+    "alpha_trajectory",
+    "errors",
+    "empirical_miscoverage",
+];
+
+/// Frozen online Adaptive Conformal Inference (`ACI` / `AgACI`) result.
+#[pyclass(frozen, mapping, name = "AciResult", module = "statoxide.stats")]
+pub(crate) struct PyAciResult {
+    inner: AciResult,
+}
+
+impl PyReadonlyMapping for PyAciResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(ACI_RESULT_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item(
+            "lower",
+            vec_f64_to_pyarray1(py, self.inner.intervals.lower.clone()),
+        )?;
+        d.set_item(
+            "upper",
+            vec_f64_to_pyarray1(py, self.inner.intervals.upper.clone()),
+        )?;
+        d.set_item("quantile", self.inner.intervals.quantile)?;
+        d.set_item("alpha", self.inner.intervals.alpha)?;
+        d.set_item("mean_width", self.inner.intervals.mean_width())?;
+        d.set_item(
+            "alpha_trajectory",
+            vec_f64_to_pyarray1(py, self.inner.alpha_trajectory.clone()),
+        )?;
+        d.set_item(
+            "errors",
+            vec_i64_to_pyarray1(
+                py,
+                self.inner.errors.iter().map(|&b| i64::from(b)).collect(),
+            ),
+        )?;
+        d.set_item("empirical_miscoverage", self.inner.empirical_miscoverage)?;
+        Ok(d)
+    }
+}
+
+#[pymethods]
+impl PyAciResult {
+    #[getter]
+    fn lower<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.intervals.lower.clone())
+    }
+
+    #[getter]
+    fn upper<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.intervals.upper.clone())
+    }
+
+    #[getter]
+    fn quantile(&self) -> Option<f64> {
+        self.inner.intervals.quantile
+    }
+
+    #[getter]
+    fn alpha(&self) -> f64 {
+        self.inner.intervals.alpha
+    }
+
+    #[getter]
+    fn mean_width(&self) -> f64 {
+        self.inner.intervals.mean_width()
+    }
+
+    #[getter]
+    fn alpha_trajectory<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.alpha_trajectory.clone())
+    }
+
+    #[getter]
+    fn errors<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<i64>> {
+        vec_i64_to_pyarray1(
+            py,
+            self.inner.errors.iter().map(|&b| i64::from(b)).collect(),
+        )
+    }
+
+    #[getter]
+    fn empirical_miscoverage(&self) -> f64 {
+        self.inner.empirical_miscoverage
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default.as_ref())
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "AciResult(n_test={}, alpha={}, empirical_miscoverage={:.4})",
+            self.inner.intervals.len(),
+            self.inner.intervals.alpha,
+            self.inner.empirical_miscoverage
+        )
+    }
+}
+
+const CPS_RESULT_KEYS: &[&str] = &["sorted_residuals", "test_preds", "test_scales", "n_test"];
+
+/// Frozen Split Conformal Predictive System (Vovk et al. 2019).
+#[pyclass(frozen, mapping, name = "CpsResult", module = "statoxide.stats")]
+pub(crate) struct PyCpsResult {
+    inner: CpsResult,
+}
+
+impl PyReadonlyMapping for PyCpsResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(CPS_RESULT_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item(
+            "sorted_residuals",
+            vec_f64_to_pyarray1(py, self.inner.sorted_residuals.clone()),
+        )?;
+        d.set_item(
+            "test_preds",
+            vec_f64_to_pyarray1(py, self.inner.test_preds.clone()),
+        )?;
+        d.set_item(
+            "test_scales",
+            vec_f64_to_pyarray1(py, self.inner.test_scales.clone()),
+        )?;
+        d.set_item("n_test", self.inner.len())?;
+        Ok(d)
+    }
+}
+
+#[pymethods]
+impl PyCpsResult {
+    #[getter]
+    fn sorted_residuals<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.sorted_residuals.clone())
+    }
+
+    #[getter]
+    fn test_preds<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.test_preds.clone())
+    }
+
+    #[getter]
+    fn test_scales<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.test_scales.clone())
+    }
+
+    #[getter]
+    fn n_test(&self) -> usize {
+        self.inner.len()
+    }
+
+    /// Lower and upper predictive CDF bounds `(Pi_j^-(y), Pi_j^+(y))`.
+    fn cdf_bounds(
+        &self,
+        #[pyo3(from_py_with = extract_usize_no_bool_py)] test_idx: usize,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] y: f64,
+    ) -> PyResult<(f64, f64)> {
+        self.inner.cdf_bounds(test_idx, y).map_err(so_err_to_py)
+    }
+
+    /// Predictive CDF `Pi_j(y; tau)` for `tau` in `[0, 1]`.
+    #[pyo3(signature = (test_idx, y, tau = 0.5))]
+    fn cdf(
+        &self,
+        #[pyo3(from_py_with = extract_usize_no_bool_py)] test_idx: usize,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] y: f64,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] tau: f64,
+    ) -> PyResult<f64> {
+        self.inner.cdf(test_idx, y, tau).map_err(so_err_to_py)
+    }
+
+    /// Randomized predictive CDF `Pi_j(y; U)` using deterministic `SoRng::seed(seed)`.
+    #[pyo3(signature = (test_idx, y, seed = 42))]
+    fn cdf_randomized(
+        &self,
+        #[pyo3(from_py_with = extract_usize_no_bool_py)] test_idx: usize,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] y: f64,
+        #[pyo3(from_py_with = extract_u64_no_bool_py)] seed: u64,
+    ) -> PyResult<f64> {
+        let mut rng = SoRng::seed(seed);
+        self.inner
+            .cdf_randomized(test_idx, y, &mut rng)
+            .map_err(so_err_to_py)
+    }
+
+    /// Exact conformal predictive quantile inverse `Q_j(p)` for `p` in `(0, 1)`.
+    fn quantile(
+        &self,
+        #[pyo3(from_py_with = extract_usize_no_bool_py)] test_idx: usize,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] p: f64,
+    ) -> PyResult<f64> {
+        self.inner.quantile(test_idx, p).map_err(so_err_to_py)
+    }
+
+    /// Equal-tailed `(1 - alpha)` prediction interval `[Q_j(alpha/2), Q_j(1 - alpha/2)]`.
+    #[pyo3(signature = (test_idx, alpha = 0.1))]
+    fn interval(
+        &self,
+        #[pyo3(from_py_with = extract_usize_no_bool_py)] test_idx: usize,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha: f64,
+    ) -> PyResult<(f64, f64)> {
+        self.inner.interval(test_idx, alpha).map_err(so_err_to_py)
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default.as_ref())
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "CpsResult(n_cal={}, n_test={})",
+            self.inner.sorted_residuals.len(),
+            self.inner.len()
+        )
+    }
+}
+
+const RCPS_RESULT_KEYS: &[&str] = &[
+    "lambda_hat",
+    "selected_index",
+    "empirical_risks",
+    "upper_confidence_bounds",
+    "alpha",
+    "delta",
+    "bound",
+];
+
+/// Frozen Risk-Controlling Prediction Sets (`RCPS`, Bates et al. 2021) result.
+#[pyclass(frozen, mapping, name = "RcpsResult", module = "statoxide.stats")]
+pub(crate) struct PyRcpsResult {
+    inner: RcpsResult,
+}
+
+impl PyReadonlyMapping for PyRcpsResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(RCPS_RESULT_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("lambda_hat", self.inner.lambda_hat)?;
+        d.set_item("selected_index", self.inner.selected_index)?;
+        d.set_item(
+            "empirical_risks",
+            vec_f64_to_pyarray1(py, self.inner.empirical_risks.clone()),
+        )?;
+        d.set_item(
+            "upper_confidence_bounds",
+            vec_f64_to_pyarray1(py, self.inner.upper_confidence_bounds.clone()),
+        )?;
+        d.set_item("alpha", self.inner.alpha)?;
+        d.set_item("delta", self.inner.delta)?;
+        d.set_item("bound", rcps_bound_str(self.inner.bound))?;
+        Ok(d)
+    }
+}
+
+#[pymethods]
+impl PyRcpsResult {
+    #[getter]
+    fn lambda_hat(&self) -> Option<f64> {
+        self.inner.lambda_hat
+    }
+
+    #[getter]
+    fn selected_index(&self) -> Option<usize> {
+        self.inner.selected_index
+    }
+
+    #[getter]
+    fn empirical_risks<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.empirical_risks.clone())
+    }
+
+    #[getter]
+    fn upper_confidence_bounds<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.upper_confidence_bounds.clone())
+    }
+
+    #[getter]
+    fn alpha(&self) -> f64 {
+        self.inner.alpha
+    }
+
+    #[getter]
+    fn delta(&self) -> f64 {
+        self.inner.delta
+    }
+
+    #[getter]
+    fn bound(&self) -> &'static str {
+        rcps_bound_str(self.inner.bound)
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default.as_ref())
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "RcpsResult(lambda_hat={:?}, alpha={}, delta={}, bound='{}')",
+            self.inner.lambda_hat,
+            self.inner.alpha,
+            self.inner.delta,
+            rcps_bound_str(self.inner.bound)
+        )
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Wave B3 Conformal Top-level Functions
+// ----------------------------------------------------------------------------
+
+/// K-fold Cross-Validation+ (`CV+`) distribution-free prediction intervals (Barber et al. 2021).
+#[pyfunction]
+#[pyo3(signature = (oof_residuals, fold_ids, fold_test_preds, alpha = 0.1))]
+fn cv_plus_intervals<'py>(
+    py: Python<'py>,
+    oof_residuals: &Bound<'py, PyAny>,
+    fold_ids: &Bound<'py, PyAny>,
+    fold_test_preds: &Bound<'py, PyAny>,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let rh = Array1F64::extract(oof_residuals)?;
+    let fids = extract_usize_vec(fold_ids)?;
+    let ph = Array2F64::extract(fold_test_preds)?;
+    let rs = rh.as_slice()?;
+    let pref = ph.as_mat_ref()?;
+    let res = py
+        .detach(|| so_stats::cv_plus_intervals(rs, &fids, pref, alpha))
+        .map_err(so_err_to_py)?;
+    conformal_to_dict(py, res)
+}
+
+/// Jackknife+-after-Bootstrap (`J+aB`, Kim, Xu & Barber 2020) conformal prediction intervals.
+#[pyfunction]
+#[pyo3(signature = (
+    y_train,
+    in_bag_counts,
+    boot_train_preds,
+    boot_test_preds,
+    alpha = 0.1,
+    aggregation = "mean",
+))]
+fn jackknife_plus_after_bootstrap<'py>(
+    py: Python<'py>,
+    y_train: &Bound<'py, PyAny>,
+    in_bag_counts: &Bound<'py, PyAny>,
+    boot_train_preds: &Bound<'py, PyAny>,
+    boot_test_preds: &Bound<'py, PyAny>,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha: f64,
+    aggregation: &str,
+) -> PyResult<Bound<'py, PyDict>> {
+    let yh = Array1F64::extract(y_train)?;
+    let ibh = Array2F64::extract(in_bag_counts)?;
+    let btr = Array2F64::extract(boot_train_preds)?;
+    let bte = Array2F64::extract(boot_test_preds)?;
+    let ys = yh.as_slice()?;
+    let ibref = ibh.as_mat_ref()?;
+    let btrref = btr.as_mat_ref()?;
+    let bteref = bte.as_mat_ref()?;
+    let agg = parse_ensemble_aggregation(aggregation)?;
+    let res = py
+        .detach(|| so_stats::jackknife_plus_after_bootstrap(ys, ibref, btrref, bteref, alpha, agg))
+        .map_err(so_err_to_py)?;
+    conformal_to_dict(py, res)
+}
+
+/// Regularized Adaptive Prediction Sets (`RAPS`, Angelopoulos et al. 2021).
+#[pyfunction]
+#[pyo3(signature = (
+    cal_probs,
+    cal_labels,
+    test_probs,
+    alpha = 0.1,
+    lambda_reg = 0.01,
+    k_reg = 1,
+    randomized = true,
+    disallow_zero_sets = true,
+    seed = 42,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full RAPS regularization, randomization, and zero-set options"
+)]
+fn raps_prediction_sets<'py>(
+    py: Python<'py>,
+    cal_probs: &Bound<'py, PyAny>,
+    cal_labels: &Bound<'py, PyAny>,
+    test_probs: &Bound<'py, PyAny>,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha: f64,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] lambda_reg: f64,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] k_reg: usize,
+    #[pyo3(from_py_with = extract_strict_bool_py)] randomized: bool,
+    #[pyo3(from_py_with = extract_strict_bool_py)] disallow_zero_sets: bool,
+    #[pyo3(from_py_with = extract_u64_no_bool_py)] seed: u64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let cph = Array2F64::extract(cal_probs)?;
+    let cl = extract_usize_vec(cal_labels)?;
+    let tph = Array2F64::extract(test_probs)?;
+    let cpref = cph.as_mat_ref()?;
+    let tpref = tph.as_mat_ref()?;
+    let res = py
+        .detach(|| {
+            let mut rng = SoRng::seed(seed);
+            let rng_opt = if randomized { Some(&mut rng) } else { None };
+            so_stats::raps_prediction_sets(
+                cpref,
+                &cl,
+                tpref,
+                alpha,
+                lambda_reg,
+                k_reg,
+                randomized,
+                disallow_zero_sets,
+                rng_opt,
+            )
+        })
+        .map_err(so_err_to_py)?;
+    aps_result_to_dict(py, res)
+}
+
+/// Group-conditional Mondrian split conformal regression.
+#[pyfunction]
+#[pyo3(signature = (
+    cal_y,
+    cal_pred,
+    cal_groups,
+    test_pred,
+    test_groups,
+    alpha = 0.1,
+    allow_unseen_groups = false,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full Mondrian conformal regression signature"
+)]
+fn mondrian_conformal_regression(
+    py: Python<'_>,
+    cal_y: &Bound<'_, PyAny>,
+    cal_pred: &Bound<'_, PyAny>,
+    cal_groups: &Bound<'_, PyAny>,
+    test_pred: &Bound<'_, PyAny>,
+    test_groups: &Bound<'_, PyAny>,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha: f64,
+    #[pyo3(from_py_with = extract_strict_bool_py)] allow_unseen_groups: bool,
+) -> PyResult<PyMondrianIntervals> {
+    let cy = Array1F64::extract(cal_y)?;
+    let cp = Array1F64::extract(cal_pred)?;
+    let cg = extract_usize_vec(cal_groups)?;
+    let tp = Array1F64::extract(test_pred)?;
+    let tg = extract_usize_vec(test_groups)?;
+    let cys = cy.as_slice()?;
+    let cps = cp.as_slice()?;
+    let tps = tp.as_slice()?;
+    let inner = py
+        .detach(|| {
+            so_stats::mondrian_conformal_regression(
+                cys,
+                cps,
+                &cg,
+                tps,
+                &tg,
+                alpha,
+                allow_unseen_groups,
+            )
+        })
+        .map_err(so_err_to_py)?;
+    Ok(PyMondrianIntervals { inner })
+}
+
+/// Group-conditional Mondrian Adaptive Prediction Sets (`mondrian_aps`).
+#[pyfunction]
+#[pyo3(signature = (
+    cal_probs,
+    cal_labels,
+    cal_groups,
+    test_probs,
+    test_groups,
+    alpha = 0.1,
+    randomized = true,
+    allow_unseen_groups = false,
+    seed = 42,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full Mondrian APS signature"
+)]
+fn mondrian_aps(
+    py: Python<'_>,
+    cal_probs: &Bound<'_, PyAny>,
+    cal_labels: &Bound<'_, PyAny>,
+    cal_groups: &Bound<'_, PyAny>,
+    test_probs: &Bound<'_, PyAny>,
+    test_groups: &Bound<'_, PyAny>,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha: f64,
+    #[pyo3(from_py_with = extract_strict_bool_py)] randomized: bool,
+    #[pyo3(from_py_with = extract_strict_bool_py)] allow_unseen_groups: bool,
+    #[pyo3(from_py_with = extract_u64_no_bool_py)] seed: u64,
+) -> PyResult<PyMondrianApsResult> {
+    let cph = Array2F64::extract(cal_probs)?;
+    let cl = extract_usize_vec(cal_labels)?;
+    let cg = extract_usize_vec(cal_groups)?;
+    let tph = Array2F64::extract(test_probs)?;
+    let tg = extract_usize_vec(test_groups)?;
+    let cpref = cph.as_mat_ref()?;
+    let tpref = tph.as_mat_ref()?;
+    let inner = py
+        .detach(|| {
+            let mut rng = SoRng::seed(seed);
+            let rng_opt = if randomized { Some(&mut rng) } else { None };
+            so_stats::mondrian_aps(
+                cpref,
+                &cl,
+                &cg,
+                tpref,
+                &tg,
+                alpha,
+                randomized,
+                allow_unseen_groups,
+                rng_opt,
+            )
+        })
+        .map_err(so_err_to_py)?;
+    Ok(PyMondrianApsResult { inner })
+}
+
+/// Weighted Conformal Regression under covariate shift (Tibshirani et al. 2019).
+#[pyfunction]
+#[pyo3(signature = (cal_y, cal_pred, cal_weights, test_pred, test_weights, alpha = 0.1))]
+fn weighted_conformal_regression<'py>(
+    py: Python<'py>,
+    cal_y: &Bound<'py, PyAny>,
+    cal_pred: &Bound<'py, PyAny>,
+    cal_weights: &Bound<'py, PyAny>,
+    test_pred: &Bound<'py, PyAny>,
+    test_weights: &Bound<'py, PyAny>,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let cy = Array1F64::extract(cal_y)?;
+    let cp = Array1F64::extract(cal_pred)?;
+    let cw = Array1F64::extract(cal_weights)?;
+    let tp = Array1F64::extract(test_pred)?;
+    let tw = Array1F64::extract(test_weights)?;
+    let cys = cy.as_slice()?;
+    let cps = cp.as_slice()?;
+    let cws = cw.as_slice()?;
+    let tps = tp.as_slice()?;
+    let tws = tw.as_slice()?;
+    let res = py
+        .detach(|| so_stats::weighted_conformal_regression(cys, cps, cws, tps, tws, alpha))
+        .map_err(so_err_to_py)?;
+    conformal_to_dict(py, res)
+}
+
+/// Ensemble Batch Prediction Intervals (`EnbPI`, Xu & Xie 2021) for time-series forecasting.
+#[pyfunction]
+#[pyo3(signature = (
+    y_train,
+    in_bag_counts,
+    boot_train_preds,
+    boot_test_preds,
+    y_test = None,
+    alpha = 0.1,
+    aggregation = "mean",
+    symmetric = true,
+    window_size = None,
+    stride = 1,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full EnbPI streaming conformal interval options"
+)]
+fn enbpi_intervals<'py>(
+    py: Python<'py>,
+    y_train: &Bound<'py, PyAny>,
+    in_bag_counts: &Bound<'py, PyAny>,
+    boot_train_preds: &Bound<'py, PyAny>,
+    boot_test_preds: &Bound<'py, PyAny>,
+    y_test: Option<&Bound<'py, PyAny>>,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha: f64,
+    aggregation: &str,
+    #[pyo3(from_py_with = extract_strict_bool_py)] symmetric: bool,
+    #[pyo3(from_py_with = extract_opt_usize_no_bool_py)] window_size: Option<usize>,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] stride: usize,
+) -> PyResult<Bound<'py, PyDict>> {
+    let yh = Array1F64::extract(y_train)?;
+    let ibh = Array2F64::extract(in_bag_counts)?;
+    let btr = Array2F64::extract(boot_train_preds)?;
+    let bte = Array2F64::extract(boot_test_preds)?;
+    let yte = match y_test {
+        Some(y) => Some(Array1F64::extract(y)?),
+        None => None,
+    };
+    let ys = yh.as_slice()?;
+    let ibref = ibh.as_mat_ref()?;
+    let btrref = btr.as_mat_ref()?;
+    let bteref = bte.as_mat_ref()?;
+    let ytes = match &yte {
+        Some(h) => Some(h.as_slice()?),
+        None => None,
+    };
+    let agg = parse_ensemble_aggregation(aggregation)?;
+    let res = py
+        .detach(|| {
+            so_stats::enbpi_intervals(
+                ys,
+                ibref,
+                btrref,
+                bteref,
+                ytes,
+                alpha,
+                agg,
+                symmetric,
+                window_size,
+                stride,
+            )
+        })
+        .map_err(so_err_to_py)?;
+    conformal_to_dict(py, res)
+}
+
+/// Online Adaptive Conformal Inference (`ACI`, Gibbs & Candes 2021) and `AgACI` (Zaffran et al. 2022).
+#[pyfunction]
+#[pyo3(signature = (
+    cal_scores,
+    test_preds,
+    test_y,
+    alpha = 0.1,
+    method = "aci",
+    gamma = 0.01,
+    gammas = None,
+    window_size = None,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches ACI and AgACI online adaptation parameters"
+)]
+fn aci_conformal(
+    py: Python<'_>,
+    cal_scores: &Bound<'_, PyAny>,
+    test_preds: &Bound<'_, PyAny>,
+    test_y: &Bound<'_, PyAny>,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha: f64,
+    method: &str,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] gamma: f64,
+    gammas: Option<&Bound<'_, PyAny>>,
+    #[pyo3(from_py_with = extract_opt_usize_no_bool_py)] window_size: Option<usize>,
+) -> PyResult<PyAciResult> {
+    let cs = Array1F64::extract(cal_scores)?;
+    let tp = Array1F64::extract(test_preds)?;
+    let ty = Array1F64::extract(test_y)?;
+    let css = cs.as_slice()?;
+    let tps = tp.as_slice()?;
+    let tys = ty.as_slice()?;
+    let aci_method = parse_aci_method(method, gamma, gammas)?;
+    let inner = py
+        .detach(|| so_stats::aci_conformal(css, tps, tys, alpha, aci_method, window_size))
+        .map_err(so_err_to_py)?;
+    Ok(PyAciResult { inner })
+}
+
+/// Construct a Split Conformal Predictive System (`CpsResult`, Vovk et al. 2019).
+#[pyfunction]
+#[pyo3(signature = (cal_y, cal_pred, test_pred, cal_scales = None, test_scales = None))]
+fn conformal_predictive_system(
+    py: Python<'_>,
+    cal_y: &Bound<'_, PyAny>,
+    cal_pred: &Bound<'_, PyAny>,
+    test_pred: &Bound<'_, PyAny>,
+    cal_scales: Option<&Bound<'_, PyAny>>,
+    test_scales: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PyCpsResult> {
+    let cy = Array1F64::extract(cal_y)?;
+    let cp = Array1F64::extract(cal_pred)?;
+    let tp = Array1F64::extract(test_pred)?;
+    let csc = match cal_scales {
+        Some(s) => Some(Array1F64::extract(s)?),
+        None => None,
+    };
+    let tsc = match test_scales {
+        Some(s) => Some(Array1F64::extract(s)?),
+        None => None,
+    };
+    let cys = cy.as_slice()?;
+    let cps = cp.as_slice()?;
+    let tps = tp.as_slice()?;
+    let cscs = match &csc {
+        Some(h) => Some(h.as_slice()?),
+        None => None,
+    };
+    let tscs = match &tsc {
+        Some(h) => Some(h.as_slice()?),
+        None => None,
+    };
+    let inner = py
+        .detach(|| so_stats::conformal_predictive_system(cys, cps, cscs, tps, tscs))
+        .map_err(so_err_to_py)?;
+    Ok(PyCpsResult { inner })
+}
+
+/// Risk-Controlling Prediction Sets (`RCPS`, Bates et al. 2021) monotone threshold selection.
+#[pyfunction]
+#[pyo3(signature = (losses, lambdas, alpha = 0.1, delta = 0.1, bound = "hoeffding_bentkus"))]
+fn rcps_threshold(
+    py: Python<'_>,
+    losses: &Bound<'_, PyAny>,
+    lambdas: &Bound<'_, PyAny>,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha: f64,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] delta: f64,
+    bound: &str,
+) -> PyResult<PyRcpsResult> {
+    let lh = Array2F64::extract(losses)?;
+    let lamh = Array1F64::extract(lambdas)?;
+    let lref = lh.as_mat_ref()?;
+    let lams = lamh.as_slice()?;
+    let rb = parse_rcps_bound(bound)?;
+    let inner = py
+        .detach(|| so_stats::rcps_threshold(lref, lams, alpha, delta, rb))
+        .map_err(so_err_to_py)?;
+    Ok(PyRcpsResult { inner })
+}
+
+// ============================================================================
 // Submodule registration
 // ============================================================================
 
 /// Register the `stats` submodule on `parent`.
 pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult<()> {
     let sub = PyModule::new(py, "stats")?;
+    // Wave B3 Conformal rich frozen handles
+    sub.add_class::<PyMondrianIntervals>()?;
+    sub.add_class::<PyMondrianApsResult>()?;
+    sub.add_class::<PyAciResult>()?;
+    sub.add_class::<PyCpsResult>()?;
+    sub.add_class::<PyRcpsResult>()?;
     // Descriptive & robust
     sub.add_function(wrap_pyfunction!(describe, &sub)?)?;
     sub.add_function(wrap_pyfunction!(quantile, &sub)?)?;
@@ -3403,6 +4633,17 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_function(wrap_pyfunction!(wls_1d, &sub)?)?;
     sub.add_function(wrap_pyfunction!(statistical_power, &sub)?)?;
     sub.add_function(wrap_pyfunction!(r2_oos, &sub)?)?;
+    // Wave B3 Conformal delta
+    sub.add_function(wrap_pyfunction!(cv_plus_intervals, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(jackknife_plus_after_bootstrap, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(raps_prediction_sets, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(mondrian_conformal_regression, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(mondrian_aps, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(weighted_conformal_regression, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(enbpi_intervals, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(aci_conformal, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(conformal_predictive_system, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(rcps_threshold, &sub)?)?;
 
     parent.add_submodule(&sub)?;
     py.import("sys")?

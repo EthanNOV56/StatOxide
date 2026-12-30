@@ -33,6 +33,9 @@ dependencies = [
     "nutpie",
     "scikit-survival",
     "shap",
+    "ruptures",
+    "mapie",
+    "hierarchicalforecast",
 ]
 
 [tool.uv]

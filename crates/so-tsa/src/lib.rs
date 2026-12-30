@@ -24,11 +24,16 @@
 )]
 
 pub mod arima;
+pub mod batch;
 pub mod bootstrap_ts;
+pub mod changepoint;
 pub mod coint;
 pub mod cscv;
 pub mod decomp;
 pub mod garch;
+pub mod intermittent;
+pub mod macro_fin;
+pub mod reconcile;
 pub mod regime;
 pub mod statespace;
 pub mod tests_ts;
@@ -40,10 +45,18 @@ pub use arima::{
     EtsConfig, EtsError, EtsFit, EtsModel, EtsSeasonal, EtsSpec, EtsTrend, ForecastResult,
     HannanRissanenFit, SeasonalOrder, ThetaFit, ThetaModel, hannan_rissanen_arma, is_ar_stationary,
 };
+pub use batch::{
+    BatchModelSpec, ForecastPanelResult, ForecastRunner, ForecastRunnerBuilder,
+    ForecastRunnerConfig, PanelSeries, SeriesForecast,
+};
 pub use bootstrap_ts::{
     McsConfig, McsResult, McsStat, SpaConfig, SpaResult, bootstrap_acf_with_plan,
     bootstrap_sharpe_with_plan, bootstrap_ts_with_plan, circular_block_bootstrap,
     model_confidence_set, moving_block_bootstrap, spa_test, stationary_bootstrap,
+};
+pub use changepoint::{
+    BocpdModel, BocpdResult, ChangepointResult, CpdCost, CpdPenalty, binseg_detect, bocpd_detect,
+    kernel_cpd_detect, pelt_detect,
 };
 pub use coint::{
     CointRegConfig, CointRegFit, CointTrend, PhillipsOuliarisResult, PoTestType, andrews_bandwidth,
@@ -59,6 +72,24 @@ pub use garch::{
     BnsJumpTestResult, DccConfig, DccGarch, DccGarchFit, GarchConfig, GarchFit, GarchForecast,
     GarchModel, InnovationDist, MeanSpec, VolForecastMethod, VolSpec, bipower_variation,
     bns_jump_test, realized_kernel, realized_variance,
+};
+pub use intermittent::{
+    Adida, AutoCes, AutoCesConfig, AutoCesConfigBuilder, AutoCesFit, CesSeasonality,
+    CrostonClassic, CrostonSba, Imapa, IntermittentFit, Tbats, TbatsConfig, TbatsConfigBuilder,
+    TbatsFit, Tsb, seasonal_naive_forecast,
+};
+pub use macro_fin::{
+    ArdlBoundsTest, ArdlCase, ArdlConfig, ArdlConfigBuilder, ArdlFit, ArdlModel,
+    BoundsCriticalValues, ClarkWestResult, DfmMqConfig, DfmMqConfigBuilder, DfmMqFit,
+    DieboldMarianoResult, DmLoss, DynamicFactorMq, EsAcerbiSzekelyResult, EsMcNeilFreyResult,
+    MidasConfig, MidasConfigBuilder, MidasFit, MidasModel, MidasPredictInput, MidasWeight,
+    PolitisWhiteResult, VarChristoffersenResult, VarKupiecResult, clark_west_test,
+    diebold_mariano_test, es_acerbi_szekely_test, es_mcneil_frey_test, politis_white_block_length,
+    var_christoffersen_test, var_kupiec_test,
+};
+pub use reconcile::{
+    ErmVariant, HierarchyMatrix, MinTraceMethod, PermbuResult, ReconcileMethod, ReconcileResult,
+    TopDownProportions, reconcile_forecasts, reconcile_permbu,
 };
 pub use regime::{MarkovSwitchingConfig, MarkovSwitchingFit, MarkovSwitchingModel};
 pub use statespace::{

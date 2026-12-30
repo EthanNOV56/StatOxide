@@ -19,6 +19,17 @@
 //!   `RLearner`), heterogeneity diagnostics (`blp_test`, `gates_test`, `uplift_qini_autoc`),
 //!   and globally optimal depth-1/2/3 Athey–Wager (2021) [`PolicyTree`].
 
+//! - [`propensity`]: Propensity-score calibration (Isotonic, Platt), overlap trimming
+//!   (`Fixed`, `Quantile`, Crump), Hájek IPW normalization, and Kish overlap ESS diagnostics.
+//! - [`dml_ext`]: Wave B4 `DoubleML+` & `EconML+` suite (`DmlLplr`, `DmlPlpr`, `DmlPq`,
+//!   `DmlLpq`, `DmlCvar`, `DmlQte`, `DmlApos`, `DmlDidMulti`, `OrthoIv`, `DynamicDml`,
+//!   `RScorer`) with exact AutoInfer 2.0 `Estimate`/`EstimateVec` emission.
+//! - [`discovery`]: Causal discovery (`CiTest::{FisherZ, Gsq, Kci, Rcit}`, `PcAlgorithm`,
+//!   `FciAlgorithm`, `GesAlgorithm`, `DirectLingam`, `Dagma`), Reisach `varsortability`,
+//!   and structural graph metrics (`structural_hamming_distance`, `skeleton_f1`, `orientation_f1`).
+//! - [`gcm`]: `DoWhy.gcm` parity (`StructuralCausalModel`, `attribute_anomalies`,
+//!   `distribution_change_attribution`, `intrinsic_causal_influence`).
+
 #![forbid(unsafe_code)]
 #![cfg_attr(
     not(test),
@@ -35,8 +46,12 @@
 )]
 
 pub mod classical;
+pub mod discovery;
+pub mod dml_ext;
 pub mod doubleml;
 pub mod econml;
+pub mod gcm;
+pub mod propensity;
 pub mod refutation;
 pub mod scm;
 pub(crate) mod utils;
@@ -45,6 +60,23 @@ pub use classical::{
     AipwConfig, AipwEstimator, CausalEstimand, ClassicalCausalResult, CovariateBalance, IpwConfig,
     IpwEstimator, MatchingConfig, MatchingEstimator, MatchingMetric, MatchingResult, OverlapMask,
     TmleConfig, TmleEstimator, TmleResult, covariate_balance_smd, crump_overlap_mask,
+};
+pub use discovery::{
+    CiTest, CiTestResult, Cpdag, Dagma, DagmaConfig, DagmaConfigBuilder, DirectLingam,
+    DirectLingamConfig, DirectLingamConfigBuilder, DiscoveryGraph, DiscoveryResult, Endpoint,
+    FciAlgorithm, FciConfig, FciConfigBuilder, GesAlgorithm, GesConfig, GesConfigBuilder, GesScore,
+    Pag, PcAlgorithm, PcConfig, PcConfigBuilder, ci_test, orientation_f1, skeleton_f1,
+    structural_hamming_distance, varsortability,
+};
+pub use dml_ext::{
+    DidCellKey, DidControlGroup, DidPrePeriodMode, DidScoreKind, DmlApos, DmlAposConfig,
+    DmlAposConfigBuilder, DmlAposResult, DmlCvar, DmlDidMulti, DmlDidMultiConfig,
+    DmlDidMultiConfigBuilder, DmlDidMultiResult, DmlExtResult, DmlLplr, DmlLplrConfig,
+    DmlLplrConfigBuilder, DmlLpq, DmlPlpr, DmlPlprConfig, DmlPlprConfigBuilder, DmlPq, DmlQte,
+    DmlQteConfig, DmlQteConfigBuilder, DmlQuantileConfig, DmlQuantileConfigBuilder, DynamicDml,
+    DynamicDmlConfig, DynamicDmlConfigBuilder, DynamicDmlResult, LplrScore, OrthoIv, OrthoIvConfig,
+    OrthoIvConfigBuilder, OrthoIvResult, PlprTransform, QteMethod, RScorer, RScorerConfig,
+    RScorerConfigBuilder, RScorerResult,
 };
 pub use doubleml::{
     DmlApo, DmlApoConfig, DmlConfig, DmlDid, DmlDidCs, DmlIivm, DmlIrm, DmlPliv, DmlPlr, DmlResult,
@@ -58,6 +90,17 @@ pub use econml::{
     PolicyEvaluation, PolicyNode, PolicyTree, RLearner, SLearner, SparseLinearDml,
     SparseLinearDmlConfig, TLearner, UpliftRateResult, XLearner, blp_test, gates_test,
     uplift_qini_autoc,
+};
+pub use gcm::{
+    AnomalyAttributionConfig, AnomalyAttributionConfigBuilder, AnomalyScorer, CausalMechanism,
+    CausalMechanismSpec, DistributionChangeConfig, DistributionChangeConfigBuilder,
+    DistributionChangeMetric, GcmAttributionResult, IntrinsicInfluenceConfig,
+    IntrinsicInfluenceConfigBuilder, IntrinsicMetric, StructuralCausalModel, attribute_anomalies,
+    distribution_change_attribution, intrinsic_causal_influence,
+};
+pub use propensity::{
+    PropensityCalibration, PropensityConfig, PropensityConfigBuilder, PropensityProcessor,
+    PropensityResult, PropensityTrim,
 };
 pub use refutation::{
     BenchmarkConfounderResult, CinelliHazlettResult, EValueResult, EValueScale, RefutationResult,

@@ -7,44 +7,58 @@
 //! VAR/SVAR/Johansen/VECM/Local Projections, Markov regime-switching, GARCH/DCC
 //! volatility & realized measures, and stationary bootstrap / Hansen SPA / MCS tests.
 
-use numpy::{PyArray1, PyArray2, PyArrayMethods};
+use numpy::{PyArray1, PyArray2, PyArray3, PyArrayMethods, PyReadonlyArray3};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyComplex, PyDict, PyList};
-use so_core::{CoefficientRow, ConfInt, HacKernel, SoError, SoRng, SummaryTable};
+use pyo3::types::{PyComplex, PyDict, PyIterator, PyList, PyString, PyType};
+use so_core::{
+    Alternative, CoefficientRow, ConfInt, ConfigBuilder, HacKernel, SoError, SoRng, SummaryTable,
+};
 use so_dist::{ContinuousDist, StudentT};
 use so_infer::{BootstrapCiMethod, ResamplingPlan, Rows, Sample};
 use so_linalg::Mat;
 use so_stats::bootstrap_mean_with_plan;
 use so_tsa::{
-    AcfResult, AdfResult, AdfTrend, ArEstimate, ArchLmResult, ArimaConfig, ArimaFit, ArimaModel,
-    ArimaOrder, AutoArima, AutoArimaConfig, AutoArimaCriterion, BdsResult, BnsJumpTestResult,
-    CointRegConfig, CointRegFit, CointTrend, CriticalValues, CscvConfig, CscvMetric, CscvResult,
+    AcfResult, AdfResult, AdfTrend, Adida, ArEstimate, ArchLmResult, ArdlBoundsTest, ArdlCase,
+    ArdlConfig, ArdlFit, ArdlModel, ArimaConfig, ArimaFit, ArimaModel, ArimaOrder, AutoArima,
+    AutoArimaConfig, AutoArimaCriterion, AutoCes, AutoCesConfig, AutoCesFit, BatchModelSpec,
+    BdsResult, BnsJumpTestResult, BocpdModel, BocpdResult, BoundsCriticalValues, CesSeasonality,
+    ChangepointResult, ClarkWestResult, CointRegConfig, CointRegFit, CointTrend, CpdCost,
+    CpdPenalty, CriticalValues, CrostonClassic, CrostonSba, CscvConfig, CscvMetric, CscvResult,
     DccConfig, DccGarch, DccGarchFit, DecomposeKind, DecomposeResult, DfGlsResult, DfGlsTrend,
-    DfmConfig, DfmFit, DynamicFactorModel, EngleGrangerResult, EtsConfig, EtsError, EtsFit,
-    EtsModel, EtsSeasonal, EtsSpec, EtsTrend, ForecastResult, GarchConfig, GarchFit, GarchForecast,
-    GarchModel, GrangerResult, HamiltonFilterResult, HannanRissanenFit, InnovationDist,
-    IrfBootstrapConfig, IrfResult, JohansenDetOrder, JohansenResult, KalmanFilterResult,
-    KalmanSmootherResult, KpssCriticalValues, KpssResult, KpssTrend, LagSelection,
-    LocalProjections, LocalProjectionsResult, MarkovSwitchingConfig, MarkovSwitchingFit,
-    MarkovSwitchingModel, McsConfig, McsResult, McsStat, MeanSpec, MstlConfig, MstlResult,
-    PhillipsOuliarisResult, PhillipsPerronResult, PoTestType, SeasonalOrder, SpaConfig, SpaResult,
-    SpectralDensity, StateInit, StateSpaceForecast, StateSpaceSpec, StlConfig, SvarFit, SvarIdent,
-    SvarModel, ThetaFit, ThetaModel, TimeMatrix, TimeVector, TrendCycleResult, UcConfig, UcFit,
-    UcLevel, UnobservedComponentsModel, VarFit, VarForecast, VarModel, VarOrderSelection, VarTrend,
-    VarianceRatioResult, VecmFit, VecmModel, VolForecastMethod, VolSpec, ZaBreak,
+    DfmConfig, DfmFit, DfmMqConfig, DfmMqFit, DieboldMarianoResult, DmLoss, DynamicFactorModel,
+    DynamicFactorMq, EngleGrangerResult, ErmVariant, EsAcerbiSzekelyResult, EsMcNeilFreyResult,
+    EtsConfig, EtsError, EtsFit, EtsModel, EtsSeasonal, EtsSpec, EtsTrend, ForecastPanelResult,
+    ForecastResult, ForecastRunner, ForecastRunnerConfig, GarchConfig, GarchFit, GarchForecast,
+    GarchModel, GrangerResult, HamiltonFilterResult, HannanRissanenFit, HierarchyMatrix, Imapa,
+    InnovationDist, IntermittentFit, IrfBootstrapConfig, IrfResult, JohansenDetOrder,
+    JohansenResult, KalmanFilterResult, KalmanSmootherResult, KpssCriticalValues, KpssResult,
+    KpssTrend, LagSelection, LocalProjections, LocalProjectionsResult, MarkovSwitchingConfig,
+    MarkovSwitchingFit, MarkovSwitchingModel, McsConfig, McsResult, McsStat, MeanSpec, MidasConfig,
+    MidasFit, MidasModel, MidasWeight, MinTraceMethod, MstlConfig, MstlResult, PanelSeries,
+    PermbuResult, PhillipsOuliarisResult, PhillipsPerronResult, PoTestType, PolitisWhiteResult,
+    ReconcileMethod, ReconcileResult, SeasonalOrder, SpaConfig, SpaResult, SpectralDensity,
+    StateInit, StateSpaceForecast, StateSpaceSpec, StlConfig, SvarFit, SvarIdent, SvarModel, Tbats,
+    TbatsConfig, TbatsFit, ThetaFit, ThetaModel, TimeMatrix, TimeVector, TopDownProportions,
+    TrendCycleResult, Tsb, UcConfig, UcFit, UcLevel, UnobservedComponentsModel,
+    VarChristoffersenResult, VarFit, VarForecast, VarKupiecResult, VarModel, VarOrderSelection,
+    VarTrend, VarianceRatioResult, VecmFit, VecmModel, VolForecastMethod, VolSpec, ZaBreak,
     ZivotAndrewsResult,
 };
 
+use crate::infer::{PyEstimateVec, PySample};
 use crate::numpy_bridge::{
     Array1F64, Array2F64, extract_design_2d, extract_usize_vec, mat_to_pyarray2,
     vec_f64_to_pyarray1, vec_mat_to_pyarray3, vec_usize_to_pyarray1, vec_vec_f64_to_pyarray2,
 };
 use crate::result_common::{
-    PySummaryTable, build_normal_summary_table, compute_confint_matrix, dict_to_pandas,
-    dict_to_polars, extract_f64_no_bool_py, extract_opt_usize_no_bool,
-    extract_opt_usize_no_bool_py, extract_u64_no_bool_py, extract_usize_no_bool_py,
-    extract_usize_tuple3_no_bool_py, extract_usize_tuple4_no_bool_py,
+    PyReadonlyMapping, PySummaryTable, build_normal_summary_table, compute_confint_matrix,
+    dict_to_pandas, dict_to_polars, extract_f64_no_bool_py, extract_f64_vec_no_bool,
+    extract_opt_f64_no_bool_py, extract_opt_strict_bool_py, extract_opt_usize_no_bool,
+    extract_opt_usize_no_bool_py, extract_strict_bool_py, extract_u64_no_bool_py,
+    extract_usize_no_bool_py, extract_usize_tuple3_no_bool_py, extract_usize_tuple4_no_bool_py,
+    extract_usize_vec_no_bool, is_py_or_np_bool, mapping_contains, mapping_get, mapping_getitem,
+    mapping_items, mapping_iter, mapping_keys, mapping_len, mapping_values,
 };
 use crate::{conf_ints_to_pylist, hypothesis_test_to_dict, parse_hac_kernel, so_err_to_py};
 
@@ -4295,6 +4309,4452 @@ fn cscv_overfitting_test<'py>(
 }
 
 // ============================================================================
+// Wave B3: Intermittent / Complex Seasonal, Batch Panel, Reconciliation,
+//          Changepoint Detection, Macroeconometrics & Financial Risk Backtests
+// ============================================================================
+
+fn parse_ces_seasonality(name: &str) -> PyResult<CesSeasonality> {
+    match name.to_ascii_lowercase().as_str() {
+        "none" | "n" => Ok(CesSeasonality::None),
+        "simple" | "s" => Ok(CesSeasonality::Simple),
+        "partial" | "p" => Ok(CesSeasonality::Partial),
+        "full" | "f" => Ok(CesSeasonality::Full),
+        other => Err(PyValueError::new_err(format!(
+            "invalid CES seasonality `{other}` (expected 'none', 'simple', 'partial', or 'full')"
+        ))),
+    }
+}
+
+fn ces_seasonality_str(s: CesSeasonality) -> &'static str {
+    match s {
+        CesSeasonality::None => "none",
+        CesSeasonality::Simple => "simple",
+        CesSeasonality::Partial => "partial",
+        CesSeasonality::Full => "full",
+    }
+}
+
+fn parse_reconcile_method(method: &str, erm_lambda: f64) -> PyResult<ReconcileMethod> {
+    match method.to_ascii_lowercase().as_str() {
+        "bottom_up" | "bottom-up" | "bu" => Ok(ReconcileMethod::BottomUp),
+        "top_down_ahp" | "top-down-ahp" | "average_proportions" | "ahp" => Ok(
+            ReconcileMethod::TopDownProportions(TopDownProportions::AverageProportions),
+        ),
+        "top_down_pha" | "top-down-pha" | "proportion_averages" | "pha" => Ok(
+            ReconcileMethod::TopDownProportions(TopDownProportions::ProportionAverages),
+        ),
+        "top_down_forecast" | "top-down-forecast" | "forecast_proportions" | "td_fp" => {
+            Ok(ReconcileMethod::TopDownForecastProportions)
+        }
+        "ols" | "mint_ols" | "mint-ols" => Ok(ReconcileMethod::MinTrace(MinTraceMethod::Ols)),
+        "wls_struct" | "wls-struct" | "mint_wls_struct" | "mint-wls-struct" => {
+            Ok(ReconcileMethod::MinTrace(MinTraceMethod::WlsStruct))
+        }
+        "wls_var" | "wls-var" | "mint_wls_var" | "mint-wls-var" => {
+            Ok(ReconcileMethod::MinTrace(MinTraceMethod::WlsVar))
+        }
+        "mint_shrink" | "mint-shrink" | "shrink" => {
+            Ok(ReconcileMethod::MinTrace(MinTraceMethod::Shrink))
+        }
+        "erm" | "erm_closed" | "erm-closed" | "closed" => {
+            Ok(ReconcileMethod::Erm(ErmVariant::Closed))
+        }
+        "erm_reg" | "erm-reg" => Ok(ReconcileMethod::Erm(ErmVariant::Reg { lambda: erm_lambda })),
+        "erm_reg_bu" | "erm-reg-bu" => Ok(ReconcileMethod::Erm(ErmVariant::RegBu {
+            lambda: erm_lambda,
+        })),
+        other => Err(PyValueError::new_err(format!(
+            "invalid reconcile method `{other}` (expected 'bottom_up', 'top_down_ahp', 'top_down_pha', 'top_down_forecast', 'mint_ols', 'mint_wls_struct', 'mint_wls_var', 'mint_shrink', 'erm_closed', 'erm_reg', or 'erm_reg_bu')"
+        ))),
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "maps all 6 CpdCost variants with cost-specific parameters"
+)]
+fn parse_cpd_cost(
+    cost: &str,
+    var_floor: f64,
+    gamma: Option<f64>,
+    clip_exponent: bool,
+    nystrom_threshold: usize,
+    nystrom_rank: usize,
+) -> PyResult<CpdCost> {
+    match cost.to_ascii_lowercase().as_str() {
+        "l2" | "mean" | "euclidean" => Ok(CpdCost::L2),
+        "normal" | "normal_mean_var" | "normal-mean-var" | "gaussian" => {
+            Ok(CpdCost::NormalMeanVar { var_floor })
+        }
+        "poisson" | "count" => Ok(CpdCost::Poisson),
+        "linear" | "linear_trend" | "linear-trend" | "trend" => Ok(CpdCost::LinearTrend),
+        "rbf" | "rbf_kernel" | "rbf-kernel" | "kernel" => Ok(CpdCost::RbfKernel {
+            gamma,
+            clip_exponent,
+            nystrom_threshold,
+            nystrom_rank,
+        }),
+        "rank" => Ok(CpdCost::Rank),
+        other => Err(PyValueError::new_err(format!(
+            "invalid changepoint cost `{other}` (expected 'l2', 'normal', 'poisson', 'linear_trend', 'rbf_kernel', or 'rank')"
+        ))),
+    }
+}
+
+fn parse_cpd_penalty(penalty: &Bound<'_, PyAny>) -> PyResult<CpdPenalty> {
+    if is_py_or_np_bool(penalty) {
+        return Err(PyTypeError::new_err(
+            "penalty must be 'bic', 'aic', 'mbic', or a non-negative float (not bool)",
+        ));
+    }
+    if let Ok(s) = penalty.extract::<String>() {
+        return match s.to_ascii_lowercase().as_str() {
+            "bic" => Ok(CpdPenalty::Bic),
+            "aic" => Ok(CpdPenalty::Aic),
+            "mbic" => Ok(CpdPenalty::Mbic),
+            other => Err(PyValueError::new_err(format!(
+                "invalid changepoint penalty `{other}` (expected 'bic', 'aic', 'mbic', or a numeric float)"
+            ))),
+        };
+    }
+    if let Ok(v) = penalty.extract::<f64>() {
+        return Ok(CpdPenalty::Manual(v));
+    }
+    Err(PyTypeError::new_err(
+        "penalty must be 'bic', 'aic', 'mbic', or a numeric float",
+    ))
+}
+
+fn parse_bocpd_model(
+    model: &str,
+    mu0: f64,
+    kappa0: f64,
+    alpha0: f64,
+    beta0: f64,
+) -> PyResult<BocpdModel> {
+    match model.to_ascii_lowercase().as_str() {
+        "normal" | "normal_unknown_mean_var" | "normal-unknown-mean-var" | "nig" => {
+            Ok(BocpdModel::NormalUnknownMeanVar {
+                mu0,
+                kappa0,
+                alpha0,
+                beta0,
+            })
+        }
+        "poisson" | "poisson_gamma" | "poisson-gamma" => {
+            Ok(BocpdModel::PoissonGamma { alpha0, beta0 })
+        }
+        other => Err(PyValueError::new_err(format!(
+            "invalid BOCPD model `{other}` (expected 'normal' or 'poisson_gamma')"
+        ))),
+    }
+}
+
+fn parse_midas_weight(weight: &str, degree: usize) -> PyResult<MidasWeight> {
+    match weight.to_ascii_lowercase().as_str() {
+        "exp_almon" | "exp-almon" | "nealmon" => Ok(MidasWeight::ExpAlmon { degree }),
+        "beta" => Ok(MidasWeight::Beta),
+        "beta_zero" | "beta-zero" | "beta0" => Ok(MidasWeight::BetaZero),
+        "almon_poly" | "almon-poly" | "almon" | "pdl" => Ok(MidasWeight::AlmonPoly { degree }),
+        other => Err(PyValueError::new_err(format!(
+            "invalid MIDAS weight `{other}` (expected 'exp_almon', 'beta', 'beta_zero', or 'almon_poly')"
+        ))),
+    }
+}
+
+fn midas_weight_str(weight: MidasWeight) -> &'static str {
+    match weight {
+        MidasWeight::ExpAlmon { .. } => "exp_almon",
+        MidasWeight::Beta => "beta",
+        MidasWeight::BetaZero => "beta_zero",
+        MidasWeight::AlmonPoly { .. } => "almon_poly",
+    }
+}
+
+fn parse_ardl_case(case: &str) -> PyResult<ArdlCase> {
+    match case.to_ascii_lowercase().as_str() {
+        "case_i" | "case-i" | "case1" | "1" | "i" => Ok(ArdlCase::CaseI),
+        "case_ii" | "case-ii" | "case2" | "2" | "ii" => Ok(ArdlCase::CaseII),
+        "case_iii" | "case-iii" | "case3" | "3" | "iii" => Ok(ArdlCase::CaseIII),
+        "case_iv" | "case-iv" | "case4" | "4" | "iv" => Ok(ArdlCase::CaseIV),
+        "case_v" | "case-v" | "case5" | "5" | "v" => Ok(ArdlCase::CaseV),
+        other => Err(PyValueError::new_err(format!(
+            "invalid ARDL case `{other}` (expected 'case_i'..'case_v' or '1'..'5')"
+        ))),
+    }
+}
+
+fn ardl_case_str(case: ArdlCase) -> &'static str {
+    match case {
+        ArdlCase::CaseI => "case_i",
+        ArdlCase::CaseII => "case_ii",
+        ArdlCase::CaseIII => "case_iii",
+        ArdlCase::CaseIV => "case_iv",
+        ArdlCase::CaseV => "case_v",
+    }
+}
+
+fn parse_dm_loss(loss: &str, power: Option<f64>) -> PyResult<DmLoss> {
+    match loss.to_ascii_lowercase().as_str() {
+        "squared" | "mse" | "l2" => Ok(DmLoss::Squared),
+        "absolute" | "mae" | "l1" => Ok(DmLoss::Absolute),
+        "power" | "lp" => {
+            let p = power.ok_or_else(|| {
+                PyValueError::new_err("loss='power' requires explicit positive `power` parameter")
+            })?;
+            Ok(DmLoss::Power(p))
+        }
+        other => Err(PyValueError::new_err(format!(
+            "invalid Diebold-Mariano loss `{other}` (expected 'squared', 'absolute', or 'power')"
+        ))),
+    }
+}
+
+fn parse_tsa_alternative(name: &str) -> PyResult<Alternative> {
+    match name.to_ascii_lowercase().as_str() {
+        "two-sided" | "two_sided" | "two.sided" => Ok(Alternative::TwoSided),
+        "less" => Ok(Alternative::Less),
+        "greater" => Ok(Alternative::Greater),
+        other => Err(PyValueError::new_err(format!(
+            "invalid alternative `{other}` (expected 'two-sided', 'less', or 'greater')"
+        ))),
+    }
+}
+
+fn bounds_crit_list_to_py<'py>(
+    py: Python<'py>,
+    crits: &[BoundsCriticalValues],
+) -> PyResult<Bound<'py, PyList>> {
+    let out = PyList::empty(py);
+    for c in crits {
+        let d = PyDict::new(py);
+        d.set_item("level", c.level)?;
+        d.set_item("i0", c.i0)?;
+        d.set_item("i1", c.i1)?;
+        out.append(d)?;
+    }
+    Ok(out)
+}
+
+fn ardl_bounds_to_dict<'py>(py: Python<'py>, bt: &ArdlBoundsTest) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("case", ardl_case_str(bt.case))?;
+    d.set_item("k_exog", bt.k_exog)?;
+    d.set_item("f_stat", bt.f_stat)?;
+    d.set_item("f_df1", bt.f_df1)?;
+    d.set_item("f_df2", bt.f_df2)?;
+    d.set_item("f_crit", bounds_crit_list_to_py(py, &bt.f_crit)?)?;
+    d.set_item("f_p_i0", bt.f_p_i0)?;
+    d.set_item("f_p_i1", bt.f_p_i1)?;
+    d.set_item("t_stat", bt.t_stat)?;
+    d.set_item("t_crit", bounds_crit_list_to_py(py, &bt.t_crit)?)?;
+    d.set_item("t_p_i0", bt.t_p_i0)?;
+    d.set_item("t_p_i1", bt.t_p_i1)?;
+    Ok(d)
+}
+
+fn dict_opt_usize_key(dict: &Bound<'_, PyDict>, key: &str) -> PyResult<Option<usize>> {
+    match dict.get_item(key)? {
+        Some(v) => extract_opt_usize_no_bool_py(&v),
+        None => Ok(None),
+    }
+}
+
+fn dict_opt_f64_key(dict: &Bound<'_, PyDict>, key: &str) -> PyResult<Option<f64>> {
+    match dict.get_item(key)? {
+        Some(v) => extract_opt_f64_no_bool_py(&v),
+        None => Ok(None),
+    }
+}
+
+fn dict_opt_bool_key(dict: &Bound<'_, PyDict>, key: &str) -> PyResult<Option<bool>> {
+    match dict.get_item(key)? {
+        Some(v) => extract_opt_strict_bool_py(&v),
+        None => Ok(None),
+    }
+}
+
+fn dict_opt_str_key(dict: &Bound<'_, PyDict>, key: &str) -> PyResult<Option<String>> {
+    match dict.get_item(key)? {
+        Some(v) if !v.is_none() => Ok(Some(v.extract::<String>()?)),
+        _ => Ok(None),
+    }
+}
+
+fn parse_batch_model_spec(obj: &Bound<'_, PyAny>) -> PyResult<BatchModelSpec> {
+    if let Ok(name) = obj.extract::<String>() {
+        return match name.to_ascii_lowercase().as_str() {
+            "auto_arima" | "auto-arima" => {
+                Ok(BatchModelSpec::AutoArima(AutoArimaConfig::default()))
+            }
+            "ets" => Ok(BatchModelSpec::Ets {
+                spec: parse_ets_spec("additive", "none", "none", None)?,
+                config: EtsConfig { max_iter: 250 },
+            }),
+            "theta" => Ok(BatchModelSpec::Theta { period: 1 }),
+            "croston_classic" | "croston-classic" => {
+                Ok(BatchModelSpec::CrostonClassic { alpha: 0.1 })
+            }
+            "croston_sba" | "croston-sba" => Ok(BatchModelSpec::CrostonSba { alpha: 0.1 }),
+            "tsb" => Ok(BatchModelSpec::Tsb {
+                alpha_d: 0.2,
+                alpha_p: 0.2,
+            }),
+            "adida" => Ok(BatchModelSpec::Adida),
+            "imapa" => Ok(BatchModelSpec::Imapa),
+            "auto_ces" | "auto-ces" | "ces" => {
+                Ok(BatchModelSpec::AutoCes(AutoCesConfig::default()))
+            }
+            "tbats" => Ok(BatchModelSpec::Tbats(TbatsConfig::default())),
+            "seasonal_naive" | "seasonal-naive" | "snaive" => {
+                Ok(BatchModelSpec::SeasonalNaive { period: 1 })
+            }
+            other => Err(PyValueError::new_err(format!(
+                "invalid BatchModelSpec `{other}` (expected one of 'auto_arima', 'ets', 'theta', 'croston_classic', 'croston_sba', 'tsb', 'adida', 'imapa', 'auto_ces', 'tbats', 'seasonal_naive')"
+            ))),
+        };
+    }
+
+    let dict = obj.cast::<PyDict>().map_err(|_| {
+        PyTypeError::new_err(
+            "each model in `models` must be a model name str or configuration dict",
+        )
+    })?;
+    let name = dict_opt_str_key(dict, "model")?.ok_or_else(|| {
+        PyValueError::new_err("BatchModelSpec dict requires a 'model' string key")
+    })?;
+    match name.to_ascii_lowercase().as_str() {
+        "auto_arima" | "auto-arima" => {
+            let mut cfg = AutoArimaConfig::default();
+            if let Some(v) = dict_opt_usize_key(dict, "max_p")? {
+                cfg.max_p = v;
+            }
+            if let Some(v) = dict_opt_usize_key(dict, "max_d")? {
+                cfg.max_d = v;
+            }
+            if let Some(v) = dict_opt_usize_key(dict, "max_q")? {
+                cfg.max_q = v;
+            }
+            if let Some(v) = dict_opt_usize_key(dict, "d")? {
+                cfg.d = Some(v);
+            }
+            if let Some(v) = dict_opt_usize_key(dict, "period")? {
+                cfg.period = v;
+            }
+            if let Some(v) = dict_opt_usize_key(dict, "max_sp")? {
+                cfg.max_sp = v;
+            }
+            if let Some(v) = dict_opt_usize_key(dict, "max_sd")? {
+                cfg.max_sd = v;
+            }
+            if let Some(v) = dict_opt_usize_key(dict, "max_sq")? {
+                cfg.max_sq = v;
+            }
+            if let Some(v) = dict_opt_usize_key(dict, "sd")? {
+                cfg.sd = Some(v);
+            }
+            if let Some(crit) = dict_opt_str_key(dict, "criterion")? {
+                cfg.criterion = parse_auto_arima_criterion(&crit)?;
+            }
+            if let Some(v) = dict_opt_usize_key(dict, "max_models")? {
+                cfg.max_models = v;
+            }
+            Ok(BatchModelSpec::AutoArima(cfg))
+        }
+        "ets" => {
+            let err = dict_opt_str_key(dict, "error")?.unwrap_or_else(|| "additive".to_owned());
+            let tr = dict_opt_str_key(dict, "trend")?.unwrap_or_else(|| "none".to_owned());
+            let seas = dict_opt_str_key(dict, "seasonal")?.unwrap_or_else(|| "none".to_owned());
+            let period = dict_opt_usize_key(dict, "period")?;
+            let max_iter = dict_opt_usize_key(dict, "max_iter")?.unwrap_or(250);
+            Ok(BatchModelSpec::Ets {
+                spec: parse_ets_spec(&err, &tr, &seas, period)?,
+                config: EtsConfig { max_iter },
+            })
+        }
+        "theta" => Ok(BatchModelSpec::Theta {
+            period: dict_opt_usize_key(dict, "period")?.unwrap_or(1),
+        }),
+        "croston_classic" | "croston-classic" => Ok(BatchModelSpec::CrostonClassic {
+            alpha: dict_opt_f64_key(dict, "alpha")?.unwrap_or(0.1),
+        }),
+        "croston_sba" | "croston-sba" => Ok(BatchModelSpec::CrostonSba {
+            alpha: dict_opt_f64_key(dict, "alpha")?.unwrap_or(0.1),
+        }),
+        "tsb" => Ok(BatchModelSpec::Tsb {
+            alpha_d: dict_opt_f64_key(dict, "alpha_d")?.unwrap_or(0.2),
+            alpha_p: dict_opt_f64_key(dict, "alpha_p")?.unwrap_or(0.2),
+        }),
+        "adida" => Ok(BatchModelSpec::Adida),
+        "imapa" => Ok(BatchModelSpec::Imapa),
+        "auto_ces" | "auto-ces" | "ces" => {
+            let mut b = AutoCesConfig::builder();
+            if let Some(p) = dict_opt_usize_key(dict, "period")? {
+                b = b.with_period(p);
+            }
+            if let Some(s) = dict_opt_str_key(dict, "seasonality")? {
+                b = b.with_seasonality(parse_ces_seasonality(&s)?);
+            }
+            if let Some(m) = dict_opt_usize_key(dict, "max_iter")? {
+                b = b.with_max_iter(m);
+            }
+            Ok(BatchModelSpec::AutoCes(b.build().map_err(so_err_to_py)?))
+        }
+        "tbats" => {
+            let mut b = TbatsConfig::builder();
+            if let Some(sp) = dict.get_item("seasonal_periods")?
+                && !sp.is_none()
+            {
+                let periods = extract_usize_vec_no_bool(&sp, "seasonal_periods")?;
+                b = b.with_seasonal_periods(periods);
+            }
+            if let Some(v) = dict_opt_bool_key(dict, "use_box_cox")? {
+                b = b.with_box_cox(v);
+            }
+            if let Some(v) = dict_opt_bool_key(dict, "use_trend")? {
+                b = b.with_trend(v);
+            }
+            if let Some(v) = dict_opt_bool_key(dict, "use_damped_trend")? {
+                b = b.with_damped_trend(v);
+            }
+            if let Some(v) = dict_opt_bool_key(dict, "use_arma_errors")? {
+                b = b.with_arma_errors(v);
+            }
+            if let Some(v) = dict_opt_bool_key(dict, "bias_adjust")? {
+                b = b.with_bias_adjust(v);
+            }
+            if let Some(v) = dict_opt_usize_key(dict, "max_harmonics")? {
+                b = b.with_max_harmonics(v);
+            }
+            if let Some(v) = dict_opt_usize_key(dict, "max_iter")? {
+                b = b.with_max_iter(v);
+            }
+            Ok(BatchModelSpec::Tbats(b.build().map_err(so_err_to_py)?))
+        }
+        "seasonal_naive" | "seasonal-naive" | "snaive" => Ok(BatchModelSpec::SeasonalNaive {
+            period: dict_opt_usize_key(dict, "period")?.unwrap_or(1),
+        }),
+        other => Err(PyValueError::new_err(format!(
+            "invalid BatchModelSpec model `{other}`"
+        ))),
+    }
+}
+
+fn extract_panel_series_list(obj: &Bound<'_, PyAny>) -> PyResult<Vec<PanelSeries>> {
+    if obj.is_instance_of::<PyDict>() || obj.is_instance_of::<PyString>() {
+        return Err(PyTypeError::new_err(
+            "`series` must be a sequence of {'unique_id', 'ds', 'y'} dicts or (unique_id, ds, y) tuples",
+        ));
+    }
+    let iter = obj.try_iter().map_err(|_| {
+        PyTypeError::new_err(
+            "`series` must be a sequence of {'unique_id', 'ds', 'y'} dicts or (unique_id, ds, y) tuples",
+        )
+    })?;
+    let mut panel = Vec::new();
+    for item in iter {
+        let elem = item?;
+        if let Ok(dict) = elem.cast::<PyDict>() {
+            let uid = dict
+                .get_item("unique_id")?
+                .ok_or_else(|| PyValueError::new_err("panel series dict requires 'unique_id'"))?
+                .extract::<String>()?;
+            let y_obj = dict
+                .get_item("y")?
+                .ok_or_else(|| PyValueError::new_err("panel series dict requires 'y'"))?;
+            let y = extract_f64_vec_no_bool(&y_obj, "series.y")?;
+            let ds = match dict.get_item("ds")? {
+                Some(ds_obj) if !ds_obj.is_none() => extract_f64_vec_no_bool(&ds_obj, "series.ds")?,
+                _ => (0..y.len()).map(|i| i as f64).collect(),
+            };
+            panel.push(PanelSeries::new(uid, ds, y).map_err(so_err_to_py)?);
+        } else {
+            let parts: Vec<Bound<'_, PyAny>> = elem
+                .try_iter()
+                .map_err(|_| {
+                    PyTypeError::new_err(
+                        "each panel series must be a dict or (unique_id, ds, y) / (unique_id, y) tuple",
+                    )
+                })?
+                .collect::<PyResult<Vec<_>>>()?;
+            if parts.len() == 2 {
+                let uid = parts[0].extract::<String>()?;
+                let y = extract_f64_vec_no_bool(&parts[1], "series.y")?;
+                let ds: Vec<f64> = (0..y.len()).map(|i| i as f64).collect();
+                panel.push(PanelSeries::new(uid, ds, y).map_err(so_err_to_py)?);
+            } else if parts.len() == 3 {
+                let uid = parts[0].extract::<String>()?;
+                let ds = extract_f64_vec_no_bool(&parts[1], "series.ds")?;
+                let y = extract_f64_vec_no_bool(&parts[2], "series.y")?;
+                panel.push(PanelSeries::new(uid, ds, y).map_err(so_err_to_py)?);
+            } else {
+                return Err(PyValueError::new_err(format!(
+                    "each panel series tuple must have length 2 or 3, got {}",
+                    parts.len()
+                )));
+            }
+        }
+    }
+    Ok(panel)
+}
+
+fn extract_hierarchy_matrix(obj: &Bound<'_, PyAny>) -> PyResult<HierarchyMatrix> {
+    if let Ok(h) = obj.extract::<PyRef<'_, PyHierarchyMatrix>>() {
+        return Ok(h.inner.clone());
+    }
+    let sh = Array2F64::extract(obj)?;
+    let sref = sh.as_mat_ref()?;
+    HierarchyMatrix::new(sref.to_owned_mat()).map_err(so_err_to_py)
+}
+
+fn extract_marginal_samples_3d(obj: &Bound<'_, PyAny>) -> PyResult<Vec<Mat<f64>>> {
+    if obj.is_instance_of::<PyDict>() || obj.is_instance_of::<PyString>() {
+        return Err(PyTypeError::new_err(
+            "marginal_samples must be a 3D float64 array (H, n_all, M) or sequence of 2D (n_all, M) arrays",
+        ));
+    }
+    if let Ok(arr3) = obj.extract::<PyReadonlyArray3<'_, f64>>() {
+        let view = arr3.as_array();
+        let shape = view.shape();
+        let (h_dim, n_all, m_draws) = (shape[0], shape[1], shape[2]);
+        let mut mats = Vec::with_capacity(h_dim);
+        for h in 0..h_dim {
+            let mat = Mat::from_fn(n_all, m_draws, |r, c| view[[h, r, c]]);
+            mats.push(mat);
+        }
+        return Ok(mats);
+    }
+    let iter = obj.try_iter().map_err(|_| {
+        PyTypeError::new_err(
+            "marginal_samples must be a 3D float64 array (H, n_all, M) or sequence of 2D (n_all, M) arrays",
+        )
+    })?;
+    let mut mats = Vec::new();
+    for item in iter {
+        let elem = item?;
+        let mh = Array2F64::extract(&elem)?;
+        mats.push(mh.as_mat_ref()?.to_owned_mat());
+    }
+    Ok(mats)
+}
+
+// ----------------------------------------------------------------------------
+// 1. IntermittentFitResult
+// ----------------------------------------------------------------------------
+
+const INTERMITTENT_FIT_KEYS: &[&str] = &[
+    "model_name",
+    "point_forecast",
+    "fitted",
+    "residuals",
+    "sigma",
+    "alpha_demand",
+    "alpha_interval",
+    "aggregation_level",
+    "n_obs",
+    "n_nonzero",
+];
+
+/// Frozen intermittent-demand fit handle (`CrostonClassic`, `CrostonSba`, `Tsb`, `Adida`, `Imapa`).
+#[pyclass(
+    frozen,
+    mapping,
+    name = "IntermittentFitResult",
+    module = "statoxide.tsa"
+)]
+pub(crate) struct PyIntermittentFitResult {
+    inner: IntermittentFit,
+}
+
+impl PyReadonlyMapping for PyIntermittentFitResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(INTERMITTENT_FIT_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("model_name", self.inner.model_name.as_str())?;
+        d.set_item("point_forecast", self.inner.point_forecast)?;
+        d.set_item("fitted", vec_f64_to_pyarray1(py, self.inner.fitted.clone()))?;
+        d.set_item(
+            "residuals",
+            vec_f64_to_pyarray1(py, self.inner.residuals.clone()),
+        )?;
+        d.set_item("sigma", self.inner.sigma)?;
+        d.set_item("alpha_demand", self.inner.alpha_demand)?;
+        d.set_item("alpha_interval", self.inner.alpha_interval)?;
+        d.set_item("aggregation_level", self.inner.aggregation_level)?;
+        d.set_item("n_obs", self.inner.n_obs)?;
+        d.set_item("n_nonzero", self.inner.n_nonzero)?;
+        Ok(d)
+    }
+}
+
+#[pymethods]
+impl PyIntermittentFitResult {
+    #[getter]
+    fn model_name(&self) -> &str {
+        &self.inner.model_name
+    }
+
+    #[getter]
+    fn point_forecast(&self) -> f64 {
+        self.inner.point_forecast
+    }
+
+    #[getter]
+    fn fitted<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.fitted.clone())
+    }
+
+    #[getter]
+    fn residuals<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.residuals.clone())
+    }
+
+    #[getter]
+    fn sigma(&self) -> f64 {
+        self.inner.sigma
+    }
+
+    #[getter]
+    fn alpha_demand(&self) -> f64 {
+        self.inner.alpha_demand
+    }
+
+    #[getter]
+    fn alpha_interval(&self) -> Option<f64> {
+        self.inner.alpha_interval
+    }
+
+    #[getter]
+    fn aggregation_level(&self) -> Option<usize> {
+        self.inner.aggregation_level
+    }
+
+    #[getter]
+    fn n_obs(&self) -> usize {
+        self.inner.n_obs
+    }
+
+    #[getter]
+    fn n_nonzero(&self) -> usize {
+        self.inner.n_nonzero
+    }
+
+    /// Produce `steps`-ahead forecasts with non-negative lower bounds at level `1 - alpha`.
+    #[pyo3(signature = (steps, alpha = 0.05))]
+    fn forecast<'py>(
+        &self,
+        py: Python<'py>,
+        #[pyo3(from_py_with = extract_usize_no_bool_py)] steps: usize,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha: f64,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let inner = &self.inner;
+        let fc = py
+            .detach(|| inner.forecast(steps, alpha))
+            .map_err(so_err_to_py)?;
+        forecast_result_to_dict(py, fc)
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default.as_ref())
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "IntermittentFitResult(model='{}', point_forecast={:.4}, n_obs={}, n_nonzero={})",
+            self.inner.model_name,
+            self.inner.point_forecast,
+            self.inner.n_obs,
+            self.inner.n_nonzero
+        )
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 2. AutoCesResult
+// ----------------------------------------------------------------------------
+
+const AUTO_CES_KEYS: &[&str] = &[
+    "seasonality",
+    "period",
+    "alpha_0",
+    "alpha_1",
+    "beta_0",
+    "beta_1",
+    "sigma2",
+    "log_likelihood",
+    "aic",
+    "aicc",
+    "bic",
+    "fitted",
+    "residuals",
+    "n_obs",
+];
+
+/// Frozen Complex Exponential Smoothing (`AutoCes`) fit handle.
+#[pyclass(frozen, mapping, name = "AutoCesResult", module = "statoxide.tsa")]
+pub(crate) struct PyAutoCesResult {
+    inner: AutoCesFit,
+}
+
+impl PyReadonlyMapping for PyAutoCesResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(AUTO_CES_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("seasonality", ces_seasonality_str(self.inner.seasonality))?;
+        d.set_item("period", self.inner.period)?;
+        d.set_item("alpha_0", self.inner.alpha_0)?;
+        d.set_item("alpha_1", self.inner.alpha_1)?;
+        d.set_item("beta_0", self.inner.beta_0)?;
+        d.set_item("beta_1", self.inner.beta_1)?;
+        d.set_item("sigma2", self.inner.sigma2)?;
+        d.set_item("log_likelihood", self.inner.log_likelihood)?;
+        d.set_item("aic", self.inner.aic)?;
+        d.set_item("aicc", self.inner.aicc)?;
+        d.set_item("bic", self.inner.bic)?;
+        d.set_item("fitted", vec_f64_to_pyarray1(py, self.inner.fitted.clone()))?;
+        d.set_item(
+            "residuals",
+            vec_f64_to_pyarray1(py, self.inner.residuals.clone()),
+        )?;
+        d.set_item("n_obs", self.inner.n_obs)?;
+        Ok(d)
+    }
+}
+
+#[pymethods]
+impl PyAutoCesResult {
+    #[getter]
+    fn seasonality(&self) -> &'static str {
+        ces_seasonality_str(self.inner.seasonality)
+    }
+
+    #[getter]
+    fn period(&self) -> usize {
+        self.inner.period
+    }
+
+    #[getter]
+    fn alpha_0(&self) -> f64 {
+        self.inner.alpha_0
+    }
+
+    #[getter]
+    fn alpha_1(&self) -> f64 {
+        self.inner.alpha_1
+    }
+
+    #[getter]
+    fn beta_0(&self) -> Option<f64> {
+        self.inner.beta_0
+    }
+
+    #[getter]
+    fn beta_1(&self) -> Option<f64> {
+        self.inner.beta_1
+    }
+
+    #[getter]
+    fn sigma2(&self) -> f64 {
+        self.inner.sigma2
+    }
+
+    #[getter]
+    fn log_likelihood(&self) -> f64 {
+        self.inner.log_likelihood
+    }
+
+    #[getter]
+    fn aic(&self) -> f64 {
+        self.inner.aic
+    }
+
+    #[getter]
+    fn aicc(&self) -> f64 {
+        self.inner.aicc
+    }
+
+    #[getter]
+    fn bic(&self) -> f64 {
+        self.inner.bic
+    }
+
+    #[getter]
+    fn fitted<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.fitted.clone())
+    }
+
+    #[getter]
+    fn residuals<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.residuals.clone())
+    }
+
+    #[getter]
+    fn n_obs(&self) -> usize {
+        self.inner.n_obs
+    }
+
+    /// Forecast `steps` periods ahead with symmetric Gaussian intervals at level `1 - alpha`.
+    #[pyo3(signature = (steps, alpha = 0.05))]
+    fn forecast<'py>(
+        &self,
+        py: Python<'py>,
+        #[pyo3(from_py_with = extract_usize_no_bool_py)] steps: usize,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha: f64,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let inner = &self.inner;
+        let fc = py
+            .detach(|| inner.forecast(steps, alpha))
+            .map_err(so_err_to_py)?;
+        forecast_result_to_dict(py, fc)
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default.as_ref())
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "AutoCesResult(seasonality='{}', period={}, aicc={:.2}, n_obs={})",
+            ces_seasonality_str(self.inner.seasonality),
+            self.inner.period,
+            self.inner.aicc,
+            self.inner.n_obs
+        )
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 3. TbatsResult
+// ----------------------------------------------------------------------------
+
+const TBATS_KEYS: &[&str] = &[
+    "seasonal_periods",
+    "harmonics",
+    "box_cox_lambda",
+    "use_trend",
+    "use_damped_trend",
+    "alpha",
+    "beta",
+    "phi",
+    "gamma_1",
+    "gamma_2",
+    "ar_coefs",
+    "ma_coefs",
+    "sigma2",
+    "log_likelihood",
+    "aic",
+    "aicc",
+    "bic",
+    "fitted",
+    "residuals",
+    "n_obs",
+    "bias_adjust",
+];
+
+/// Frozen TBATS multi-seasonal Box-Cox trigonometric state-space fit handle.
+#[pyclass(frozen, mapping, name = "TbatsResult", module = "statoxide.tsa")]
+pub(crate) struct PyTbatsResult {
+    inner: TbatsFit,
+}
+
+impl PyReadonlyMapping for PyTbatsResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(TBATS_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item(
+            "seasonal_periods",
+            vec_usize_to_pyarray1(py, self.inner.seasonal_periods.clone())?,
+        )?;
+        d.set_item(
+            "harmonics",
+            vec_usize_to_pyarray1(py, self.inner.harmonics.clone())?,
+        )?;
+        d.set_item("box_cox_lambda", self.inner.box_cox_lambda)?;
+        d.set_item("use_trend", self.inner.use_trend)?;
+        d.set_item("use_damped_trend", self.inner.use_damped_trend)?;
+        d.set_item("alpha", self.inner.alpha)?;
+        d.set_item("beta", self.inner.beta)?;
+        d.set_item("phi", self.inner.phi)?;
+        d.set_item(
+            "gamma_1",
+            vec_f64_to_pyarray1(py, self.inner.gamma_1.clone()),
+        )?;
+        d.set_item(
+            "gamma_2",
+            vec_f64_to_pyarray1(py, self.inner.gamma_2.clone()),
+        )?;
+        d.set_item(
+            "ar_coefs",
+            vec_f64_to_pyarray1(py, self.inner.ar_coefs.clone()),
+        )?;
+        d.set_item(
+            "ma_coefs",
+            vec_f64_to_pyarray1(py, self.inner.ma_coefs.clone()),
+        )?;
+        d.set_item("sigma2", self.inner.sigma2)?;
+        d.set_item("log_likelihood", self.inner.log_likelihood)?;
+        d.set_item("aic", self.inner.aic)?;
+        d.set_item("aicc", self.inner.aicc)?;
+        d.set_item("bic", self.inner.bic)?;
+        d.set_item("fitted", vec_f64_to_pyarray1(py, self.inner.fitted.clone()))?;
+        d.set_item(
+            "residuals",
+            vec_f64_to_pyarray1(py, self.inner.residuals.clone()),
+        )?;
+        d.set_item("n_obs", self.inner.n_obs)?;
+        d.set_item("bias_adjust", self.inner.bias_adjust)?;
+        Ok(d)
+    }
+}
+
+#[pymethods]
+impl PyTbatsResult {
+    #[getter]
+    fn seasonal_periods<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<i64>>> {
+        vec_usize_to_pyarray1(py, self.inner.seasonal_periods.clone())
+    }
+
+    #[getter]
+    fn harmonics<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<i64>>> {
+        vec_usize_to_pyarray1(py, self.inner.harmonics.clone())
+    }
+
+    #[getter]
+    fn box_cox_lambda(&self) -> Option<f64> {
+        self.inner.box_cox_lambda
+    }
+
+    #[getter]
+    fn use_trend(&self) -> bool {
+        self.inner.use_trend
+    }
+
+    #[getter]
+    fn use_damped_trend(&self) -> bool {
+        self.inner.use_damped_trend
+    }
+
+    #[getter]
+    fn alpha(&self) -> f64 {
+        self.inner.alpha
+    }
+
+    #[getter]
+    fn beta(&self) -> Option<f64> {
+        self.inner.beta
+    }
+
+    #[getter]
+    fn phi(&self) -> Option<f64> {
+        self.inner.phi
+    }
+
+    #[getter]
+    fn gamma_1<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.gamma_1.clone())
+    }
+
+    #[getter]
+    fn gamma_2<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.gamma_2.clone())
+    }
+
+    #[getter]
+    fn ar_coefs<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.ar_coefs.clone())
+    }
+
+    #[getter]
+    fn ma_coefs<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.ma_coefs.clone())
+    }
+
+    #[getter]
+    fn sigma2(&self) -> f64 {
+        self.inner.sigma2
+    }
+
+    #[getter]
+    fn log_likelihood(&self) -> f64 {
+        self.inner.log_likelihood
+    }
+
+    #[getter]
+    fn aic(&self) -> f64 {
+        self.inner.aic
+    }
+
+    #[getter]
+    fn aicc(&self) -> f64 {
+        self.inner.aicc
+    }
+
+    #[getter]
+    fn bic(&self) -> f64 {
+        self.inner.bic
+    }
+
+    #[getter]
+    fn fitted<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.fitted.clone())
+    }
+
+    #[getter]
+    fn residuals<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.residuals.clone())
+    }
+
+    #[getter]
+    fn n_obs(&self) -> usize {
+        self.inner.n_obs
+    }
+
+    #[getter]
+    fn bias_adjust(&self) -> bool {
+        self.inner.bias_adjust
+    }
+
+    /// Forecast `steps` periods ahead on the original observation scale.
+    #[pyo3(signature = (steps, alpha = 0.05))]
+    fn forecast<'py>(
+        &self,
+        py: Python<'py>,
+        #[pyo3(from_py_with = extract_usize_no_bool_py)] steps: usize,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha: f64,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let inner = &self.inner;
+        let fc = py
+            .detach(|| inner.forecast(steps, alpha))
+            .map_err(so_err_to_py)?;
+        forecast_result_to_dict(py, fc)
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default.as_ref())
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "TbatsResult(periods={:?}, harmonics={:?}, aicc={:.2}, n_obs={})",
+            self.inner.seasonal_periods, self.inner.harmonics, self.inner.aicc, self.inner.n_obs
+        )
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 4. ForecastPanelResult
+// ----------------------------------------------------------------------------
+
+const FORECAST_PANEL_KEYS: &[&str] = &["horizon", "alpha", "series"];
+
+/// Frozen panel-ordered batch forecast result returned by `forecast_panel`.
+#[pyclass(
+    frozen,
+    mapping,
+    name = "ForecastPanelResult",
+    module = "statoxide.tsa"
+)]
+pub(crate) struct PyForecastPanelResult {
+    inner: ForecastPanelResult,
+}
+
+impl PyForecastPanelResult {
+    fn series_to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let out = PyList::empty(py);
+        for sf in &self.inner.series {
+            let entry = PyDict::new(py);
+            entry.set_item("unique_id", sf.unique_id.as_str())?;
+            entry.set_item("model_names", sf.model_names.clone())?;
+            let fcs = PyList::empty(py);
+            for fc in &sf.forecasts {
+                fcs.append(forecast_result_to_dict(py, fc.clone())?)?;
+            }
+            entry.set_item("forecasts", fcs)?;
+            out.append(entry)?;
+        }
+        Ok(out)
+    }
+}
+
+impl PyReadonlyMapping for PyForecastPanelResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(FORECAST_PANEL_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("horizon", self.inner.horizon)?;
+        d.set_item("alpha", self.inner.alpha)?;
+        d.set_item("series", self.series_to_py(py)?)?;
+        Ok(d)
+    }
+}
+
+#[pymethods]
+impl PyForecastPanelResult {
+    #[getter]
+    fn horizon(&self) -> usize {
+        self.inner.horizon
+    }
+
+    #[getter]
+    fn alpha(&self) -> f64 {
+        self.inner.alpha
+    }
+
+    #[getter]
+    fn series<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        self.series_to_py(py)
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default.as_ref())
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "ForecastPanelResult(n_series={}, horizon={}, alpha={})",
+            self.inner.series.len(),
+            self.inner.horizon,
+            self.inner.alpha
+        )
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 5. HierarchyMatrix
+// ----------------------------------------------------------------------------
+
+const HIERARCHY_MATRIX_KEYS: &[&str] = &["s", "n_all", "n_bottom", "bottom_rows", "top_row"];
+
+/// Validated binary summing matrix $S$ for hierarchical and grouped forecast reconciliation.
+#[pyclass(frozen, mapping, name = "HierarchyMatrix", module = "statoxide.tsa")]
+pub(crate) struct PyHierarchyMatrix {
+    inner: HierarchyMatrix,
+}
+
+impl PyReadonlyMapping for PyHierarchyMatrix {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(HIERARCHY_MATRIX_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("s", mat_to_pyarray2(py, self.inner.as_mat())?)?;
+        d.set_item("n_all", self.inner.n_all())?;
+        d.set_item("n_bottom", self.inner.n_bottom())?;
+        d.set_item(
+            "bottom_rows",
+            vec_usize_to_pyarray1(py, self.inner.bottom_rows().to_vec())?,
+        )?;
+        d.set_item("top_row", self.inner.top_row())?;
+        Ok(d)
+    }
+}
+
+#[pymethods]
+impl PyHierarchyMatrix {
+    #[new]
+    fn new(s: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let sh = Array2F64::extract(s)?;
+        let sref = sh.as_mat_ref()?;
+        let inner = HierarchyMatrix::new(sref.to_owned_mat()).map_err(so_err_to_py)?;
+        Ok(Self { inner })
+    }
+
+    /// Construct canonical summing matrix `S = [S_upper; I_n_bottom]`.
+    #[classmethod]
+    fn from_upper(_cls: &Bound<'_, PyType>, s_upper: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let sh = Array2F64::extract(s_upper)?;
+        let sref = sh.as_mat_ref()?;
+        let inner = HierarchyMatrix::from_upper(sref).map_err(so_err_to_py)?;
+        Ok(Self { inner })
+    }
+
+    #[getter]
+    fn s<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.inner.as_mat())
+    }
+
+    #[getter]
+    fn n_all(&self) -> usize {
+        self.inner.n_all()
+    }
+
+    #[getter]
+    fn n_bottom(&self) -> usize {
+        self.inner.n_bottom()
+    }
+
+    #[getter]
+    fn bottom_rows<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<i64>>> {
+        vec_usize_to_pyarray1(py, self.inner.bottom_rows().to_vec())
+    }
+
+    #[getter]
+    fn top_row(&self) -> Option<usize> {
+        self.inner.top_row()
+    }
+
+    /// Return the summing matrix `S` as a 2D float64 NumPy array.
+    fn as_mat<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.inner.as_mat())
+    }
+
+    /// Maximum absolute coherence violation `max |Y - S Y_bot|`.
+    fn coherence_error(&self, py: Python<'_>, y: &Bound<'_, PyAny>) -> PyResult<f64> {
+        let yh = Array2F64::extract(y)?;
+        let yref = yh.as_mat_ref()?;
+        let inner = &self.inner;
+        py.detach(|| inner.coherence_error(yref))
+            .map_err(so_err_to_py)
+    }
+
+    /// Return `True` if `coherence_error(y) <= tol`.
+    #[pyo3(signature = (y, tol = 1e-8))]
+    fn is_coherent(
+        &self,
+        py: Python<'_>,
+        y: &Bound<'_, PyAny>,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] tol: f64,
+    ) -> PyResult<bool> {
+        let yh = Array2F64::extract(y)?;
+        let yref = yh.as_mat_ref()?;
+        let inner = &self.inner;
+        py.detach(|| inner.is_coherent(yref, tol))
+            .map_err(so_err_to_py)
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default.as_ref())
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "HierarchyMatrix(n_all={}, n_bottom={}, top_row={:?})",
+            self.inner.n_all(),
+            self.inner.n_bottom(),
+            self.inner.top_row()
+        )
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 6. ReconcileResult
+// ----------------------------------------------------------------------------
+
+const RECONCILE_RESULT_KEYS: &[&str] = &[
+    "reconciled",
+    "bottom_forecasts",
+    "p_matrix",
+    "shrinkage_lambda",
+    "reconciled_cov",
+    "coherence_error",
+];
+
+/// Frozen coherent forecast reconciliation result returned by `reconcile_forecasts`.
+#[pyclass(frozen, mapping, name = "ReconcileResult", module = "statoxide.tsa")]
+pub(crate) struct PyReconcileResult {
+    inner: ReconcileResult,
+}
+
+impl PyReadonlyMapping for PyReconcileResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(RECONCILE_RESULT_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item(
+            "reconciled",
+            mat_to_pyarray2(py, self.inner.reconciled.as_ref())?,
+        )?;
+        d.set_item(
+            "bottom_forecasts",
+            mat_to_pyarray2(py, self.inner.bottom_forecasts.as_ref())?,
+        )?;
+        match &self.inner.p_matrix {
+            Some(p) => d.set_item("p_matrix", vec_vec_f64_to_pyarray2(py, p)?)?,
+            None => d.set_item("p_matrix", py.None())?,
+        }
+        d.set_item("shrinkage_lambda", self.inner.shrinkage_lambda)?;
+        match &self.inner.reconciled_cov {
+            Some(cov) => d.set_item("reconciled_cov", vec_vec_f64_to_pyarray2(py, cov)?)?,
+            None => d.set_item("reconciled_cov", py.None())?,
+        }
+        d.set_item("coherence_error", self.inner.coherence_error)?;
+        Ok(d)
+    }
+}
+
+#[pymethods]
+impl PyReconcileResult {
+    #[getter]
+    fn reconciled<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.inner.reconciled.as_ref())
+    }
+
+    #[getter]
+    fn bottom_forecasts<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.inner.bottom_forecasts.as_ref())
+    }
+
+    #[getter]
+    fn p_matrix<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyArray2<f64>>>> {
+        match &self.inner.p_matrix {
+            Some(p) => Ok(Some(vec_vec_f64_to_pyarray2(py, p)?)),
+            None => Ok(None),
+        }
+    }
+
+    #[getter]
+    fn shrinkage_lambda(&self) -> Option<f64> {
+        self.inner.shrinkage_lambda
+    }
+
+    #[getter]
+    fn reconciled_cov<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyArray2<f64>>>> {
+        match &self.inner.reconciled_cov {
+            Some(cov) => Ok(Some(vec_vec_f64_to_pyarray2(py, cov)?)),
+            None => Ok(None),
+        }
+    }
+
+    #[getter]
+    fn coherence_error(&self) -> f64 {
+        self.inner.coherence_error
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default.as_ref())
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "ReconcileResult(shape=({}, {}), coherence_error={:.3e})",
+            self.inner.reconciled.nrows(),
+            self.inner.reconciled.ncols(),
+            self.inner.coherence_error
+        )
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 7. PermbuResult
+// ----------------------------------------------------------------------------
+
+const PERMBU_RESULT_KEYS: &[&str] = &["samples", "mean", "coherence_error"];
+
+/// Frozen coherent probabilistic PERMBU reconciliation result returned by `reconcile_permbu`.
+#[pyclass(frozen, mapping, name = "PermbuResult", module = "statoxide.tsa")]
+pub(crate) struct PyPermbuResult {
+    inner: PermbuResult,
+}
+
+impl PyReadonlyMapping for PyPermbuResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(PERMBU_RESULT_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("samples", vec_mat_to_pyarray3(py, &self.inner.samples)?)?;
+        d.set_item("mean", mat_to_pyarray2(py, self.inner.mean.as_ref())?)?;
+        d.set_item("coherence_error", self.inner.coherence_error)?;
+        Ok(d)
+    }
+}
+
+#[pymethods]
+impl PyPermbuResult {
+    #[getter]
+    fn samples<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray3<f64>>> {
+        vec_mat_to_pyarray3(py, &self.inner.samples)
+    }
+
+    #[getter]
+    fn mean<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.inner.mean.as_ref())
+    }
+
+    #[getter]
+    fn coherence_error(&self) -> f64 {
+        self.inner.coherence_error
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default.as_ref())
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "PermbuResult(horizons={}, coherence_error={:.3e})",
+            self.inner.samples.len(),
+            self.inner.coherence_error
+        )
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 8. ChangepointResult
+// ----------------------------------------------------------------------------
+
+const CHANGEPOINT_KEYS: &[&str] = &[
+    "changepoints",
+    "total_cost",
+    "penalty_value",
+    "n_obs",
+    "n_dims",
+    "segments",
+];
+
+/// Frozen offline changepoint detection result returned by `pelt_detect`, `binseg_detect`, `kernel_cpd_detect`.
+#[pyclass(frozen, mapping, name = "ChangepointResult", module = "statoxide.tsa")]
+pub(crate) struct PyChangepointResult {
+    inner: ChangepointResult,
+}
+
+impl PyReadonlyMapping for PyChangepointResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(CHANGEPOINT_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item(
+            "changepoints",
+            vec_usize_to_pyarray1(py, self.inner.changepoints.clone())?,
+        )?;
+        d.set_item("total_cost", self.inner.total_cost)?;
+        d.set_item("penalty_value", self.inner.penalty_value)?;
+        d.set_item("n_obs", self.inner.n_obs)?;
+        d.set_item("n_dims", self.inner.n_dims)?;
+        d.set_item("segments", self.inner.segments())?;
+        Ok(d)
+    }
+}
+
+#[pymethods]
+impl PyChangepointResult {
+    #[getter]
+    fn changepoints<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<i64>>> {
+        vec_usize_to_pyarray1(py, self.inner.changepoints.clone())
+    }
+
+    #[getter]
+    fn total_cost(&self) -> f64 {
+        self.inner.total_cost
+    }
+
+    #[getter]
+    fn penalty_value(&self) -> f64 {
+        self.inner.penalty_value
+    }
+
+    #[getter]
+    fn n_obs(&self) -> usize {
+        self.inner.n_obs
+    }
+
+    #[getter]
+    fn n_dims(&self) -> usize {
+        self.inner.n_dims
+    }
+
+    /// Return half-open `(start, end)` segment index tuples covering `0..n_obs`.
+    fn segments(&self) -> Vec<(usize, usize)> {
+        self.inner.segments()
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default.as_ref())
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "ChangepointResult(n_bkps={}, n_obs={}, n_dims={}, total_cost={:.4})",
+            self.inner.changepoints.len(),
+            self.inner.n_obs,
+            self.inner.n_dims,
+            self.inner.total_cost
+        )
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 9. BocpdResult
+// ----------------------------------------------------------------------------
+
+const BOCPD_KEYS: &[&str] = &[
+    "map_run_lengths",
+    "changepoint_probs",
+    "expected_run_lengths",
+    "detected_changepoints",
+    "log_evidence",
+];
+
+/// Frozen Bayesian Online Changepoint Detection result returned by `bocpd_detect`.
+#[pyclass(frozen, mapping, name = "BocpdResult", module = "statoxide.tsa")]
+pub(crate) struct PyBocpdResult {
+    inner: BocpdResult,
+}
+
+impl PyReadonlyMapping for PyBocpdResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(BOCPD_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item(
+            "map_run_lengths",
+            vec_usize_to_pyarray1(py, self.inner.map_run_lengths.clone())?,
+        )?;
+        d.set_item(
+            "changepoint_probs",
+            vec_f64_to_pyarray1(py, self.inner.changepoint_probs.clone()),
+        )?;
+        d.set_item(
+            "expected_run_lengths",
+            vec_f64_to_pyarray1(py, self.inner.expected_run_lengths.clone()),
+        )?;
+        d.set_item(
+            "detected_changepoints",
+            vec_usize_to_pyarray1(py, self.inner.detected_changepoints.clone())?,
+        )?;
+        d.set_item("log_evidence", self.inner.log_evidence)?;
+        Ok(d)
+    }
+}
+
+#[pymethods]
+impl PyBocpdResult {
+    #[getter]
+    fn map_run_lengths<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<i64>>> {
+        vec_usize_to_pyarray1(py, self.inner.map_run_lengths.clone())
+    }
+
+    #[getter]
+    fn changepoint_probs<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.changepoint_probs.clone())
+    }
+
+    #[getter]
+    fn expected_run_lengths<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.expected_run_lengths.clone())
+    }
+
+    #[getter]
+    fn detected_changepoints<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<i64>>> {
+        vec_usize_to_pyarray1(py, self.inner.detected_changepoints.clone())
+    }
+
+    #[getter]
+    fn log_evidence(&self) -> f64 {
+        self.inner.log_evidence
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default.as_ref())
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "BocpdResult(n_obs={}, n_detected={}, log_evidence={:.2})",
+            self.inner.map_run_lengths.len(),
+            self.inner.detected_changepoints.len(),
+            self.inner.log_evidence
+        )
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 10. MidasResult
+// ----------------------------------------------------------------------------
+
+const MIDAS_KEYS: &[&str] = &[
+    "weight",
+    "include_intercept",
+    "k_lags",
+    "n_low_exog",
+    "gamma",
+    "beta",
+    "theta",
+    "weights",
+    "param_names",
+    "params",
+    "std_errors",
+    "hac_std_errors",
+    "t_values",
+    "p_values",
+    "vcov",
+    "hac_vcov",
+    "fitted",
+    "residuals",
+    "sigma2",
+    "r_squared",
+    "adj_r_squared",
+    "log_likelihood",
+    "aic",
+    "bic",
+    "n_obs",
+    "converged",
+];
+
+/// Frozen Mixed Data Sampling (MIDAS) regression result returned by `fit_midas`.
+#[pyclass(frozen, mapping, name = "MidasResult", module = "statoxide.tsa")]
+pub(crate) struct PyMidasResult {
+    inner: MidasFit,
+}
+
+impl PyReadonlyMapping for PyMidasResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(MIDAS_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("weight", midas_weight_str(self.inner.weight))?;
+        d.set_item("include_intercept", self.inner.include_intercept)?;
+        d.set_item("k_lags", self.inner.k_lags)?;
+        d.set_item("n_low_exog", self.inner.n_low_exog)?;
+        d.set_item("gamma", vec_f64_to_pyarray1(py, self.inner.gamma.clone()))?;
+        d.set_item("beta", self.inner.beta)?;
+        d.set_item("theta", vec_f64_to_pyarray1(py, self.inner.theta.clone()))?;
+        d.set_item(
+            "weights",
+            vec_f64_to_pyarray1(py, self.inner.weights.clone()),
+        )?;
+        d.set_item("param_names", self.inner.param_names.clone())?;
+        d.set_item("params", vec_f64_to_pyarray1(py, self.inner.params.clone()))?;
+        d.set_item(
+            "std_errors",
+            vec_f64_to_pyarray1(py, self.inner.std_errors.clone()),
+        )?;
+        d.set_item(
+            "hac_std_errors",
+            vec_f64_to_pyarray1(py, self.inner.hac_std_errors.clone()),
+        )?;
+        d.set_item(
+            "t_values",
+            vec_f64_to_pyarray1(py, self.inner.t_values.clone()),
+        )?;
+        d.set_item(
+            "p_values",
+            vec_f64_to_pyarray1(py, self.inner.p_values.clone()),
+        )?;
+        d.set_item("vcov", mat_to_pyarray2(py, self.inner.vcov.as_ref())?)?;
+        d.set_item(
+            "hac_vcov",
+            mat_to_pyarray2(py, self.inner.hac_vcov.as_ref())?,
+        )?;
+        d.set_item("fitted", vec_f64_to_pyarray1(py, self.inner.fitted.clone()))?;
+        d.set_item(
+            "residuals",
+            vec_f64_to_pyarray1(py, self.inner.residuals.clone()),
+        )?;
+        d.set_item("sigma2", self.inner.sigma2)?;
+        d.set_item("r_squared", self.inner.r_squared)?;
+        d.set_item("adj_r_squared", self.inner.adj_r_squared)?;
+        d.set_item("log_likelihood", self.inner.log_likelihood)?;
+        d.set_item("aic", self.inner.aic)?;
+        d.set_item("bic", self.inner.bic)?;
+        d.set_item("n_obs", self.inner.n_obs)?;
+        d.set_item("converged", self.inner.converged)?;
+        Ok(d)
+    }
+}
+
+#[pymethods]
+impl PyMidasResult {
+    #[getter]
+    fn weight(&self) -> &'static str {
+        midas_weight_str(self.inner.weight)
+    }
+
+    #[getter]
+    fn include_intercept(&self) -> bool {
+        self.inner.include_intercept
+    }
+
+    #[getter]
+    fn k_lags(&self) -> usize {
+        self.inner.k_lags
+    }
+
+    #[getter]
+    fn n_low_exog(&self) -> usize {
+        self.inner.n_low_exog
+    }
+
+    #[getter]
+    fn gamma<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.gamma.clone())
+    }
+
+    #[getter]
+    fn beta(&self) -> f64 {
+        self.inner.beta
+    }
+
+    #[getter]
+    fn theta<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.theta.clone())
+    }
+
+    #[getter]
+    fn weights<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.weights.clone())
+    }
+
+    #[getter]
+    fn param_names(&self) -> Vec<String> {
+        self.inner.param_names.clone()
+    }
+
+    #[getter]
+    fn params<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.params.clone())
+    }
+
+    #[getter]
+    fn std_errors<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.std_errors.clone())
+    }
+
+    #[getter]
+    fn hac_std_errors<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.hac_std_errors.clone())
+    }
+
+    #[getter]
+    fn t_values<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.t_values.clone())
+    }
+
+    #[getter]
+    fn p_values<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.p_values.clone())
+    }
+
+    #[getter]
+    fn vcov<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.inner.vcov.as_ref())
+    }
+
+    #[getter]
+    fn hac_vcov<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.inner.hac_vcov.as_ref())
+    }
+
+    #[getter]
+    fn fitted<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.fitted.clone())
+    }
+
+    #[getter]
+    fn residuals<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.residuals.clone())
+    }
+
+    #[getter]
+    fn sigma2(&self) -> f64 {
+        self.inner.sigma2
+    }
+
+    #[getter]
+    fn r_squared(&self) -> f64 {
+        self.inner.r_squared
+    }
+
+    #[getter]
+    fn adj_r_squared(&self) -> f64 {
+        self.inner.adj_r_squared
+    }
+
+    #[getter]
+    fn log_likelihood(&self) -> f64 {
+        self.inner.log_likelihood
+    }
+
+    #[getter]
+    fn aic(&self) -> f64 {
+        self.inner.aic
+    }
+
+    #[getter]
+    fn bic(&self) -> f64 {
+        self.inner.bic
+    }
+
+    #[getter]
+    fn n_obs(&self) -> usize {
+        self.inner.n_obs
+    }
+
+    #[getter]
+    fn converged(&self) -> bool {
+        self.inner.converged
+    }
+
+    /// Predict low-frequency responses for new high-frequency lag matrix `x_hf` and optional `z_lf`.
+    #[pyo3(signature = (x_hf, z_lf = None))]
+    fn predict<'py>(
+        &self,
+        py: Python<'py>,
+        x_hf: &Bound<'py, PyAny>,
+        z_lf: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let xh = extract_design_2d(x_hf)?;
+        let zh = match z_lf {
+            Some(z) => Some(extract_design_2d(z)?),
+            None => None,
+        };
+        let xref = xh.as_mat_ref()?;
+        let zref = match &zh {
+            Some(h) => Some(h.as_mat_ref()?),
+            None => None,
+        };
+        let inner = &self.inner;
+        let preds = py
+            .detach(|| inner.predict(xref, zref))
+            .map_err(so_err_to_py)?;
+        Ok(vec_f64_to_pyarray1(py, preds))
+    }
+
+    /// Export MIDAS parameter estimates and scaled influence contributions as an `infer.EstimateVec`.
+    fn to_estimate_vec(&self, py: Python<'_>, sample: &PySample) -> PyResult<PyEstimateVec> {
+        let root = sample.root_sample()?;
+        let rows = root.rows();
+        let inner = &self.inner;
+        let ev = py
+            .detach(|| inner.to_estimate_vec(&rows))
+            .map_err(so_err_to_py)?;
+        Ok(PyEstimateVec::from_inner(ev))
+    }
+
+    /// Publication-ready summary table (Newey-West HAC standard errors).
+    fn summary(&self) -> PySummaryTable {
+        PySummaryTable::new(build_normal_summary_table(
+            format!("MIDAS ({})", midas_weight_str(self.inner.weight)),
+            vec![
+                ("Observations".to_owned(), self.inner.n_obs.to_string()),
+                ("HF Lags (K)".to_owned(), self.inner.k_lags.to_string()),
+                (
+                    "R-squared".to_owned(),
+                    format!("{:.4}", self.inner.r_squared),
+                ),
+                ("AIC".to_owned(), format!("{:.2}", self.inner.aic)),
+                ("BIC".to_owned(), format!("{:.2}", self.inner.bic)),
+            ],
+            &self.inner.param_names,
+            &self.inner.params,
+            &self.inner.hac_std_errors,
+            &self.inner.t_values,
+            &self.inner.p_values,
+            vec!["Standard errors: Newey-West HAC.".to_owned()],
+        ))
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default.as_ref())
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "MidasResult(weight='{}', k_lags={}, n_obs={}, r2={:.4}, converged={})",
+            midas_weight_str(self.inner.weight),
+            self.inner.k_lags,
+            self.inner.n_obs,
+            self.inner.r_squared,
+            self.inner.converged
+        )
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 11. ArdlResult
+// ----------------------------------------------------------------------------
+
+const ARDL_KEYS: &[&str] = &[
+    "p",
+    "q",
+    "case",
+    "n_obs",
+    "ect_coef",
+    "ect_se",
+    "long_run_coefs",
+    "long_run_se",
+    "long_run_vcov",
+    "uecm_param_names",
+    "uecm_params",
+    "uecm_se",
+    "residuals",
+    "sigma2",
+    "r_squared",
+    "log_likelihood",
+    "aic",
+    "bic",
+    "bounds_test",
+];
+
+/// Frozen Pesaran-Shin-Smith (2001) ARDL-ECM + cointegration bounds test result.
+#[pyclass(frozen, mapping, name = "ArdlResult", module = "statoxide.tsa")]
+pub(crate) struct PyArdlResult {
+    inner: ArdlFit,
+}
+
+impl PyReadonlyMapping for PyArdlResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(ARDL_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("p", self.inner.p)?;
+        d.set_item("q", vec_usize_to_pyarray1(py, self.inner.q.clone())?)?;
+        d.set_item("case", ardl_case_str(self.inner.case))?;
+        d.set_item("n_obs", self.inner.n_obs)?;
+        d.set_item("ect_coef", self.inner.ect_coef)?;
+        d.set_item("ect_se", self.inner.ect_se)?;
+        d.set_item(
+            "long_run_coefs",
+            vec_f64_to_pyarray1(py, self.inner.long_run_coefs.clone()),
+        )?;
+        d.set_item(
+            "long_run_se",
+            vec_f64_to_pyarray1(py, self.inner.long_run_se.clone()),
+        )?;
+        d.set_item(
+            "long_run_vcov",
+            mat_to_pyarray2(py, self.inner.long_run_vcov.as_ref())?,
+        )?;
+        d.set_item("uecm_param_names", self.inner.uecm_param_names.clone())?;
+        d.set_item(
+            "uecm_params",
+            vec_f64_to_pyarray1(py, self.inner.uecm_params.clone()),
+        )?;
+        d.set_item(
+            "uecm_se",
+            vec_f64_to_pyarray1(py, self.inner.uecm_se.clone()),
+        )?;
+        d.set_item(
+            "residuals",
+            vec_f64_to_pyarray1(py, self.inner.residuals.clone()),
+        )?;
+        d.set_item("sigma2", self.inner.sigma2)?;
+        d.set_item("r_squared", self.inner.r_squared)?;
+        d.set_item("log_likelihood", self.inner.log_likelihood)?;
+        d.set_item("aic", self.inner.aic)?;
+        d.set_item("bic", self.inner.bic)?;
+        d.set_item(
+            "bounds_test",
+            ardl_bounds_to_dict(py, &self.inner.bounds_test)?,
+        )?;
+        Ok(d)
+    }
+}
+
+#[pymethods]
+impl PyArdlResult {
+    #[getter]
+    fn p(&self) -> usize {
+        self.inner.p
+    }
+
+    #[getter]
+    fn q<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<i64>>> {
+        vec_usize_to_pyarray1(py, self.inner.q.clone())
+    }
+
+    #[getter]
+    fn case(&self) -> &'static str {
+        ardl_case_str(self.inner.case)
+    }
+
+    #[getter]
+    fn n_obs(&self) -> usize {
+        self.inner.n_obs
+    }
+
+    #[getter]
+    fn ect_coef(&self) -> f64 {
+        self.inner.ect_coef
+    }
+
+    #[getter]
+    fn ect_se(&self) -> f64 {
+        self.inner.ect_se
+    }
+
+    #[getter]
+    fn long_run_coefs<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.long_run_coefs.clone())
+    }
+
+    #[getter]
+    fn long_run_se<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.long_run_se.clone())
+    }
+
+    #[getter]
+    fn long_run_vcov<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.inner.long_run_vcov.as_ref())
+    }
+
+    #[getter]
+    fn uecm_param_names(&self) -> Vec<String> {
+        self.inner.uecm_param_names.clone()
+    }
+
+    #[getter]
+    fn uecm_params<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.uecm_params.clone())
+    }
+
+    #[getter]
+    fn uecm_se<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.uecm_se.clone())
+    }
+
+    #[getter]
+    fn residuals<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.residuals.clone())
+    }
+
+    #[getter]
+    fn sigma2(&self) -> f64 {
+        self.inner.sigma2
+    }
+
+    #[getter]
+    fn r_squared(&self) -> f64 {
+        self.inner.r_squared
+    }
+
+    #[getter]
+    fn log_likelihood(&self) -> f64 {
+        self.inner.log_likelihood
+    }
+
+    #[getter]
+    fn aic(&self) -> f64 {
+        self.inner.aic
+    }
+
+    #[getter]
+    fn bic(&self) -> f64 {
+        self.inner.bic
+    }
+
+    #[getter]
+    fn bounds_test<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        ardl_bounds_to_dict(py, &self.inner.bounds_test)
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default.as_ref())
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "ArdlResult(p={}, q={:?}, case='{}', f_stat={:.4}, n_obs={})",
+            self.inner.p,
+            self.inner.q,
+            ardl_case_str(self.inner.case),
+            self.inner.bounds_test.f_stat,
+            self.inner.n_obs
+        )
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 12. PolitisWhiteResult
+// ----------------------------------------------------------------------------
+
+const POLITIS_WHITE_KEYS: &[&str] = &[
+    "stationary_block_length",
+    "circular_block_length",
+    "bandwidth_m",
+    "spectral_g",
+    "long_run_var_c0",
+];
+
+/// Frozen Politis-White (2004) / Patton-Politis-White (2009) optimal block-length result.
+#[pyclass(frozen, mapping, name = "PolitisWhiteResult", module = "statoxide.tsa")]
+pub(crate) struct PyPolitisWhiteResult {
+    inner: PolitisWhiteResult,
+}
+
+impl PyReadonlyMapping for PyPolitisWhiteResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(POLITIS_WHITE_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item(
+            "stationary_block_length",
+            self.inner.stationary_block_length,
+        )?;
+        d.set_item("circular_block_length", self.inner.circular_block_length)?;
+        d.set_item("bandwidth_m", self.inner.bandwidth_m)?;
+        d.set_item("spectral_g", self.inner.spectral_g)?;
+        d.set_item("long_run_var_c0", self.inner.long_run_var_c0)?;
+        Ok(d)
+    }
+}
+
+#[pymethods]
+impl PyPolitisWhiteResult {
+    #[getter]
+    fn stationary_block_length(&self) -> f64 {
+        self.inner.stationary_block_length
+    }
+
+    #[getter]
+    fn circular_block_length(&self) -> f64 {
+        self.inner.circular_block_length
+    }
+
+    #[getter]
+    fn bandwidth_m(&self) -> usize {
+        self.inner.bandwidth_m
+    }
+
+    #[getter]
+    fn spectral_g(&self) -> f64 {
+        self.inner.spectral_g
+    }
+
+    #[getter]
+    fn long_run_var_c0(&self) -> f64 {
+        self.inner.long_run_var_c0
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default.as_ref())
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "PolitisWhiteResult(b_sb={:.3}, b_cb={:.3}, M={})",
+            self.inner.stationary_block_length,
+            self.inner.circular_block_length,
+            self.inner.bandwidth_m
+        )
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 13. DieboldMarianoResult
+// ----------------------------------------------------------------------------
+
+const DIEBOLD_MARIANO_KEYS: &[&str] = &[
+    "statistic",
+    "p_value",
+    "mean_loss_diff",
+    "lrv",
+    "df",
+    "used_bartlett_fallback",
+    "hln_corrected",
+];
+
+/// Frozen Diebold-Mariano / Harvey-Leybourne-Newbold predictive accuracy test result.
+#[pyclass(
+    frozen,
+    mapping,
+    name = "DieboldMarianoResult",
+    module = "statoxide.tsa"
+)]
+pub(crate) struct PyDieboldMarianoResult {
+    inner: DieboldMarianoResult,
+}
+
+impl PyReadonlyMapping for PyDieboldMarianoResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(DIEBOLD_MARIANO_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("statistic", self.inner.statistic)?;
+        d.set_item("p_value", self.inner.p_value)?;
+        d.set_item("mean_loss_diff", self.inner.mean_loss_diff)?;
+        d.set_item("lrv", self.inner.lrv)?;
+        d.set_item("df", self.inner.df)?;
+        d.set_item("used_bartlett_fallback", self.inner.used_bartlett_fallback)?;
+        d.set_item("hln_corrected", self.inner.hln_corrected)?;
+        Ok(d)
+    }
+}
+
+#[pymethods]
+impl PyDieboldMarianoResult {
+    #[getter]
+    fn statistic(&self) -> f64 {
+        self.inner.statistic
+    }
+
+    #[getter]
+    fn p_value(&self) -> f64 {
+        self.inner.p_value
+    }
+
+    #[getter]
+    fn mean_loss_diff(&self) -> f64 {
+        self.inner.mean_loss_diff
+    }
+
+    #[getter]
+    fn lrv(&self) -> f64 {
+        self.inner.lrv
+    }
+
+    #[getter]
+    fn df(&self) -> usize {
+        self.inner.df
+    }
+
+    #[getter]
+    fn used_bartlett_fallback(&self) -> bool {
+        self.inner.used_bartlett_fallback
+    }
+
+    #[getter]
+    fn hln_corrected(&self) -> bool {
+        self.inner.hln_corrected
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default.as_ref())
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "DieboldMarianoResult(statistic={:.4}, p_value={:.4}, df={})",
+            self.inner.statistic, self.inner.p_value, self.inner.df
+        )
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 14. ClarkWestResult
+// ----------------------------------------------------------------------------
+
+const CLARK_WEST_KEYS: &[&str] = &["statistic", "p_value", "mean_adj_diff", "lrv", "n_obs"];
+
+/// Frozen Clark-West (2007) nested predictive accuracy test result.
+#[pyclass(frozen, mapping, name = "ClarkWestResult", module = "statoxide.tsa")]
+pub(crate) struct PyClarkWestResult {
+    inner: ClarkWestResult,
+}
+
+impl PyReadonlyMapping for PyClarkWestResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(CLARK_WEST_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("statistic", self.inner.statistic)?;
+        d.set_item("p_value", self.inner.p_value)?;
+        d.set_item("mean_adj_diff", self.inner.mean_adj_diff)?;
+        d.set_item("lrv", self.inner.lrv)?;
+        d.set_item("n_obs", self.inner.n_obs)?;
+        Ok(d)
+    }
+}
+
+#[pymethods]
+impl PyClarkWestResult {
+    #[getter]
+    fn statistic(&self) -> f64 {
+        self.inner.statistic
+    }
+
+    #[getter]
+    fn p_value(&self) -> f64 {
+        self.inner.p_value
+    }
+
+    #[getter]
+    fn mean_adj_diff(&self) -> f64 {
+        self.inner.mean_adj_diff
+    }
+
+    #[getter]
+    fn lrv(&self) -> f64 {
+        self.inner.lrv
+    }
+
+    #[getter]
+    fn n_obs(&self) -> usize {
+        self.inner.n_obs
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default.as_ref())
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "ClarkWestResult(statistic={:.4}, p_value={:.4}, n_obs={})",
+            self.inner.statistic, self.inner.p_value, self.inner.n_obs
+        )
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 15. VarKupiecResult
+// ----------------------------------------------------------------------------
+
+const VAR_KUPIEC_KEYS: &[&str] = &[
+    "lr_uc",
+    "p_value",
+    "n_exceedances",
+    "n_obs",
+    "empirical_rate",
+    "expected_rate",
+];
+
+/// Frozen Kupiec (1995) Value-at-Risk unconditional coverage test result.
+#[pyclass(frozen, mapping, name = "VarKupiecResult", module = "statoxide.tsa")]
+pub(crate) struct PyVarKupiecResult {
+    inner: VarKupiecResult,
+}
+
+impl PyReadonlyMapping for PyVarKupiecResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(VAR_KUPIEC_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("lr_uc", self.inner.lr_uc)?;
+        d.set_item("p_value", self.inner.p_value)?;
+        d.set_item("n_exceedances", self.inner.n_exceedances)?;
+        d.set_item("n_obs", self.inner.n_obs)?;
+        d.set_item("empirical_rate", self.inner.empirical_rate)?;
+        d.set_item("expected_rate", self.inner.expected_rate)?;
+        Ok(d)
+    }
+}
+
+#[pymethods]
+impl PyVarKupiecResult {
+    #[getter]
+    fn lr_uc(&self) -> f64 {
+        self.inner.lr_uc
+    }
+
+    #[getter]
+    fn p_value(&self) -> f64 {
+        self.inner.p_value
+    }
+
+    #[getter]
+    fn n_exceedances(&self) -> usize {
+        self.inner.n_exceedances
+    }
+
+    #[getter]
+    fn n_obs(&self) -> usize {
+        self.inner.n_obs
+    }
+
+    #[getter]
+    fn empirical_rate(&self) -> f64 {
+        self.inner.empirical_rate
+    }
+
+    #[getter]
+    fn expected_rate(&self) -> f64 {
+        self.inner.expected_rate
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default.as_ref())
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "VarKupiecResult(lr_uc={:.4}, p_value={:.4}, n_exceedances={}/{})",
+            self.inner.lr_uc, self.inner.p_value, self.inner.n_exceedances, self.inner.n_obs
+        )
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 16. VarChristoffersenResult
+// ----------------------------------------------------------------------------
+
+const VAR_CHRISTOFFERSEN_KEYS: &[&str] = &[
+    "lr_uc",
+    "p_value_uc",
+    "lr_ind",
+    "p_value_ind",
+    "lr_cc",
+    "p_value_cc",
+    "n_exceedances",
+    "n_obs",
+    "transitions",
+];
+
+/// Frozen Christoffersen (1998) Markov independence & conditional VaR coverage test result.
+#[pyclass(
+    frozen,
+    mapping,
+    name = "VarChristoffersenResult",
+    module = "statoxide.tsa"
+)]
+pub(crate) struct PyVarChristoffersenResult {
+    inner: VarChristoffersenResult,
+}
+
+impl PyVarChristoffersenResult {
+    fn transitions_array<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<i64>>> {
+        let t = self.inner.transitions;
+        let rows = vec![
+            vec![
+                i64::try_from(t[0][0])
+                    .map_err(|_| PyValueError::new_err("transition count exceeds i64"))?,
+                i64::try_from(t[0][1])
+                    .map_err(|_| PyValueError::new_err("transition count exceeds i64"))?,
+            ],
+            vec![
+                i64::try_from(t[1][0])
+                    .map_err(|_| PyValueError::new_err("transition count exceeds i64"))?,
+                i64::try_from(t[1][1])
+                    .map_err(|_| PyValueError::new_err("transition count exceeds i64"))?,
+            ],
+        ];
+        PyArray2::from_vec2(py, &rows).map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+}
+
+impl PyReadonlyMapping for PyVarChristoffersenResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(VAR_CHRISTOFFERSEN_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("lr_uc", self.inner.lr_uc)?;
+        d.set_item("p_value_uc", self.inner.p_value_uc)?;
+        d.set_item("lr_ind", self.inner.lr_ind)?;
+        d.set_item("p_value_ind", self.inner.p_value_ind)?;
+        d.set_item("lr_cc", self.inner.lr_cc)?;
+        d.set_item("p_value_cc", self.inner.p_value_cc)?;
+        d.set_item("n_exceedances", self.inner.n_exceedances)?;
+        d.set_item("n_obs", self.inner.n_obs)?;
+        d.set_item("transitions", self.transitions_array(py)?)?;
+        Ok(d)
+    }
+}
+
+#[pymethods]
+impl PyVarChristoffersenResult {
+    #[getter]
+    fn lr_uc(&self) -> f64 {
+        self.inner.lr_uc
+    }
+
+    #[getter]
+    fn p_value_uc(&self) -> f64 {
+        self.inner.p_value_uc
+    }
+
+    #[getter]
+    fn lr_ind(&self) -> f64 {
+        self.inner.lr_ind
+    }
+
+    #[getter]
+    fn p_value_ind(&self) -> f64 {
+        self.inner.p_value_ind
+    }
+
+    #[getter]
+    fn lr_cc(&self) -> f64 {
+        self.inner.lr_cc
+    }
+
+    #[getter]
+    fn p_value_cc(&self) -> f64 {
+        self.inner.p_value_cc
+    }
+
+    #[getter]
+    fn n_exceedances(&self) -> usize {
+        self.inner.n_exceedances
+    }
+
+    #[getter]
+    fn n_obs(&self) -> usize {
+        self.inner.n_obs
+    }
+
+    #[getter]
+    fn transitions<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<i64>>> {
+        self.transitions_array(py)
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default.as_ref())
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "VarChristoffersenResult(lr_cc={:.4}, p_value_cc={:.4}, n_exceedances={}/{})",
+            self.inner.lr_cc, self.inner.p_value_cc, self.inner.n_exceedances, self.inner.n_obs
+        )
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 17. EsMcNeilFreyResult
+// ----------------------------------------------------------------------------
+
+const ES_MCNEIL_FREY_KEYS: &[&str] = &[
+    "statistic",
+    "p_value_t",
+    "p_value_boot",
+    "mean_exceedance_resid",
+    "n_exceedances",
+];
+
+/// Frozen McNeil-Frey (2000) Expected Shortfall exceedance-residual backtest result.
+#[pyclass(frozen, mapping, name = "EsMcNeilFreyResult", module = "statoxide.tsa")]
+pub(crate) struct PyEsMcNeilFreyResult {
+    inner: EsMcNeilFreyResult,
+}
+
+impl PyReadonlyMapping for PyEsMcNeilFreyResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(ES_MCNEIL_FREY_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("statistic", self.inner.statistic)?;
+        d.set_item("p_value_t", self.inner.p_value_t)?;
+        d.set_item("p_value_boot", self.inner.p_value_boot)?;
+        d.set_item("mean_exceedance_resid", self.inner.mean_exceedance_resid)?;
+        d.set_item("n_exceedances", self.inner.n_exceedances)?;
+        Ok(d)
+    }
+}
+
+#[pymethods]
+impl PyEsMcNeilFreyResult {
+    #[getter]
+    fn statistic(&self) -> f64 {
+        self.inner.statistic
+    }
+
+    #[getter]
+    fn p_value_t(&self) -> f64 {
+        self.inner.p_value_t
+    }
+
+    #[getter]
+    fn p_value_boot(&self) -> Option<f64> {
+        self.inner.p_value_boot
+    }
+
+    #[getter]
+    fn mean_exceedance_resid(&self) -> f64 {
+        self.inner.mean_exceedance_resid
+    }
+
+    #[getter]
+    fn n_exceedances(&self) -> usize {
+        self.inner.n_exceedances
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default.as_ref())
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "EsMcNeilFreyResult(statistic={:.4}, p_value_t={:.4}, n_exceedances={})",
+            self.inner.statistic, self.inner.p_value_t, self.inner.n_exceedances
+        )
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 18. EsAcerbiSzekelyResult
+// ----------------------------------------------------------------------------
+
+const ES_ACERBI_SZEKELY_KEYS: &[&str] = &[
+    "z1",
+    "p_value_z1",
+    "z2",
+    "p_value_z2",
+    "n_exceedances",
+    "n_obs",
+];
+
+/// Frozen Acerbi-Szekely (2014) Z1/Z2 Expected Shortfall backtest result.
+#[pyclass(
+    frozen,
+    mapping,
+    name = "EsAcerbiSzekelyResult",
+    module = "statoxide.tsa"
+)]
+pub(crate) struct PyEsAcerbiSzekelyResult {
+    inner: EsAcerbiSzekelyResult,
+}
+
+impl PyReadonlyMapping for PyEsAcerbiSzekelyResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(ES_ACERBI_SZEKELY_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("z1", self.inner.z1)?;
+        d.set_item("p_value_z1", self.inner.p_value_z1)?;
+        d.set_item("z2", self.inner.z2)?;
+        d.set_item("p_value_z2", self.inner.p_value_z2)?;
+        d.set_item("n_exceedances", self.inner.n_exceedances)?;
+        d.set_item("n_obs", self.inner.n_obs)?;
+        Ok(d)
+    }
+}
+
+#[pymethods]
+impl PyEsAcerbiSzekelyResult {
+    #[getter]
+    fn z1(&self) -> Option<f64> {
+        self.inner.z1
+    }
+
+    #[getter]
+    fn p_value_z1(&self) -> Option<f64> {
+        self.inner.p_value_z1
+    }
+
+    #[getter]
+    fn z2(&self) -> f64 {
+        self.inner.z2
+    }
+
+    #[getter]
+    fn p_value_z2(&self) -> Option<f64> {
+        self.inner.p_value_z2
+    }
+
+    #[getter]
+    fn n_exceedances(&self) -> usize {
+        self.inner.n_exceedances
+    }
+
+    #[getter]
+    fn n_obs(&self) -> usize {
+        self.inner.n_obs
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default.as_ref())
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "EsAcerbiSzekelyResult(z1={:?}, z2={:.4}, n_exceedances={}/{})",
+            self.inner.z1, self.inner.z2, self.inner.n_exceedances, self.inner.n_obs
+        )
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 19. DfmMqResult
+// ----------------------------------------------------------------------------
+
+const DFM_MQ_KEYS: &[&str] = &[
+    "loadings_monthly",
+    "loadings_quarterly",
+    "factor_ar",
+    "factor_cov",
+    "obs_noise_var",
+    "means",
+    "smoothed_factors",
+    "nowcasts",
+    "log_likelihood",
+    "aic",
+    "bic",
+    "iterations",
+    "converged",
+];
+
+/// Frozen Mixed-Frequency Monthly/Quarterly Dynamic Factor Model result (`fit_dfm_mq`).
+#[pyclass(frozen, mapping, name = "DfmMqResult", module = "statoxide.tsa")]
+pub(crate) struct PyDfmMqResult {
+    inner: DfmMqFit,
+}
+
+impl PyReadonlyMapping for PyDfmMqResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(DFM_MQ_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item(
+            "loadings_monthly",
+            mat_to_pyarray2(py, self.inner.loadings_monthly.as_ref())?,
+        )?;
+        d.set_item(
+            "loadings_quarterly",
+            mat_to_pyarray2(py, self.inner.loadings_quarterly.as_ref())?,
+        )?;
+        d.set_item("factor_ar", vec_mat_to_pyarray3(py, &self.inner.factor_ar)?)?;
+        d.set_item(
+            "factor_cov",
+            mat_to_pyarray2(py, self.inner.factor_cov.as_ref())?,
+        )?;
+        d.set_item(
+            "obs_noise_var",
+            vec_f64_to_pyarray1(py, self.inner.obs_noise_var.clone()),
+        )?;
+        d.set_item("means", vec_f64_to_pyarray1(py, self.inner.means.clone()))?;
+        d.set_item(
+            "smoothed_factors",
+            mat_to_pyarray2(py, self.inner.smoothed_factors.as_ref())?,
+        )?;
+        d.set_item(
+            "nowcasts",
+            mat_to_pyarray2(py, self.inner.nowcasts.as_ref())?,
+        )?;
+        d.set_item("log_likelihood", self.inner.log_likelihood)?;
+        d.set_item("aic", self.inner.aic)?;
+        d.set_item("bic", self.inner.bic)?;
+        d.set_item("iterations", self.inner.iterations)?;
+        d.set_item("converged", self.inner.converged)?;
+        Ok(d)
+    }
+}
+
+#[pymethods]
+impl PyDfmMqResult {
+    #[getter]
+    fn loadings_monthly<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.inner.loadings_monthly.as_ref())
+    }
+
+    #[getter]
+    fn loadings_quarterly<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.inner.loadings_quarterly.as_ref())
+    }
+
+    #[getter]
+    fn factor_ar<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray3<f64>>> {
+        vec_mat_to_pyarray3(py, &self.inner.factor_ar)
+    }
+
+    #[getter]
+    fn factor_cov<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.inner.factor_cov.as_ref())
+    }
+
+    #[getter]
+    fn obs_noise_var<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.obs_noise_var.clone())
+    }
+
+    #[getter]
+    fn means<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.means.clone())
+    }
+
+    #[getter]
+    fn smoothed_factors<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.inner.smoothed_factors.as_ref())
+    }
+
+    #[getter]
+    fn nowcasts<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.inner.nowcasts.as_ref())
+    }
+
+    #[getter]
+    fn log_likelihood(&self) -> f64 {
+        self.inner.log_likelihood
+    }
+
+    #[getter]
+    fn aic(&self) -> f64 {
+        self.inner.aic
+    }
+
+    #[getter]
+    fn bic(&self) -> f64 {
+        self.inner.bic
+    }
+
+    #[getter]
+    fn iterations(&self) -> usize {
+        self.inner.iterations
+    }
+
+    #[getter]
+    fn converged(&self) -> bool {
+        self.inner.converged
+    }
+
+    /// Forecast all monthly and quarterly series `steps` months ahead in original units.
+    fn forecast<'py>(
+        &self,
+        py: Python<'py>,
+        #[pyo3(from_py_with = extract_usize_no_bool_py)] steps: usize,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let inner = &self.inner;
+        let fc = py.detach(|| inner.forecast(steps)).map_err(so_err_to_py)?;
+        ss_forecast_to_dict(py, fc)
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default.as_ref())
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "DfmMqResult(n_monthly={}, n_quarterly={}, n_factors={}, converged={})",
+            self.inner.loadings_monthly.nrows(),
+            self.inner.loadings_quarterly.nrows(),
+            self.inner.smoothed_factors.ncols(),
+            self.inner.converged
+        )
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Wave B3 Top-level Python Functions
+// ----------------------------------------------------------------------------
+
+/// Fit Classical Croston (1972) intermittent demand model (`alpha=0.1` when omitted).
+#[pyfunction]
+#[pyo3(signature = (y, alpha = None))]
+fn fit_croston_classic(
+    py: Python<'_>,
+    y: &Bound<'_, PyAny>,
+    #[pyo3(from_py_with = extract_opt_f64_no_bool_py)] alpha: Option<f64>,
+) -> PyResult<PyIntermittentFitResult> {
+    let yh = Array1F64::extract(y)?;
+    let ys = yh.as_slice()?;
+    let inner = py
+        .detach(|| match alpha {
+            Some(a) => CrostonClassic::fit(ys, a),
+            None => CrostonClassic::fit_default(ys),
+        })
+        .map_err(so_err_to_py)?;
+    Ok(PyIntermittentFitResult { inner })
+}
+
+/// Fit Syntetos-Boylan Approximation (2005) bias-corrected Croston model (`alpha=0.1` when omitted).
+#[pyfunction]
+#[pyo3(signature = (y, alpha = None))]
+fn fit_croston_sba(
+    py: Python<'_>,
+    y: &Bound<'_, PyAny>,
+    #[pyo3(from_py_with = extract_opt_f64_no_bool_py)] alpha: Option<f64>,
+) -> PyResult<PyIntermittentFitResult> {
+    let yh = Array1F64::extract(y)?;
+    let ys = yh.as_slice()?;
+    let inner = py
+        .detach(|| match alpha {
+            Some(a) => CrostonSba::fit(ys, a),
+            None => CrostonSba::fit_default(ys),
+        })
+        .map_err(so_err_to_py)?;
+    Ok(PyIntermittentFitResult { inner })
+}
+
+/// Fit Teunter-Syntetos-Babai (2011) intermittent demand model (`alpha_d=0.2, alpha_p=0.2` when omitted).
+#[pyfunction]
+#[pyo3(signature = (y, alpha_d = None, alpha_p = None))]
+fn fit_tsb(
+    py: Python<'_>,
+    y: &Bound<'_, PyAny>,
+    #[pyo3(from_py_with = extract_opt_f64_no_bool_py)] alpha_d: Option<f64>,
+    #[pyo3(from_py_with = extract_opt_f64_no_bool_py)] alpha_p: Option<f64>,
+) -> PyResult<PyIntermittentFitResult> {
+    let yh = Array1F64::extract(y)?;
+    let ys = yh.as_slice()?;
+    let inner = py
+        .detach(|| match (alpha_d, alpha_p) {
+            (None, None) => Tsb::fit_default(ys),
+            (ad, ap) => Tsb::fit(ys, ad.unwrap_or(0.2), ap.unwrap_or(0.2)),
+        })
+        .map_err(so_err_to_py)?;
+    Ok(PyIntermittentFitResult { inner })
+}
+
+/// Fit ADIDA (Aggregate-Disaggregate Intermittent Demand Approach, Nikolopoulos et al. 2011).
+#[pyfunction]
+fn fit_adida(py: Python<'_>, y: &Bound<'_, PyAny>) -> PyResult<PyIntermittentFitResult> {
+    let yh = Array1F64::extract(y)?;
+    let ys = yh.as_slice()?;
+    let inner = py.detach(|| Adida::fit(ys)).map_err(so_err_to_py)?;
+    Ok(PyIntermittentFitResult { inner })
+}
+
+/// Fit IMAPA (Intermittent Multiple Aggregation Prediction Algorithm, Syntetos & Boylan 2021).
+#[pyfunction]
+fn fit_imapa(py: Python<'_>, y: &Bound<'_, PyAny>) -> PyResult<PyIntermittentFitResult> {
+    let yh = Array1F64::extract(y)?;
+    let ys = yh.as_slice()?;
+    let inner = py.detach(|| Imapa::fit(ys)).map_err(so_err_to_py)?;
+    Ok(PyIntermittentFitResult { inner })
+}
+
+/// Fit Complex Exponential Smoothing (`AutoCes`, Svetunkov, Kourentzes & Ord 2022).
+#[pyfunction]
+#[pyo3(signature = (y, period = 1, seasonality = None, max_iter = 200))]
+fn fit_auto_ces(
+    py: Python<'_>,
+    y: &Bound<'_, PyAny>,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] period: usize,
+    seasonality: Option<&str>,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] max_iter: usize,
+) -> PyResult<PyAutoCesResult> {
+    let yh = Array1F64::extract(y)?;
+    let ys = yh.as_slice()?;
+    let mut builder = AutoCesConfig::builder()
+        .with_period(period)
+        .with_max_iter(max_iter);
+    if let Some(s) = seasonality {
+        builder = builder.with_seasonality(parse_ces_seasonality(s)?);
+    }
+    let cfg = builder.build().map_err(so_err_to_py)?;
+    let inner = py.detach(|| AutoCes::fit(ys, &cfg)).map_err(so_err_to_py)?;
+    Ok(PyAutoCesResult { inner })
+}
+
+/// Fit TBATS multi-seasonal Box-Cox trigonometric ARMA state-space model (De Livera et al. 2011).
+#[pyfunction]
+#[pyo3(signature = (
+    y,
+    seasonal_periods = None,
+    use_box_cox = None,
+    use_trend = None,
+    use_damped_trend = None,
+    use_arma_errors = true,
+    bias_adjust = true,
+    max_harmonics = None,
+    max_iter = 250,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full TbatsConfig builder surface"
+)]
+fn fit_tbats(
+    py: Python<'_>,
+    y: &Bound<'_, PyAny>,
+    seasonal_periods: Option<&Bound<'_, PyAny>>,
+    #[pyo3(from_py_with = extract_opt_strict_bool_py)] use_box_cox: Option<bool>,
+    #[pyo3(from_py_with = extract_opt_strict_bool_py)] use_trend: Option<bool>,
+    #[pyo3(from_py_with = extract_opt_strict_bool_py)] use_damped_trend: Option<bool>,
+    #[pyo3(from_py_with = extract_strict_bool_py)] use_arma_errors: bool,
+    #[pyo3(from_py_with = extract_strict_bool_py)] bias_adjust: bool,
+    #[pyo3(from_py_with = extract_opt_usize_no_bool_py)] max_harmonics: Option<usize>,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] max_iter: usize,
+) -> PyResult<PyTbatsResult> {
+    let yh = Array1F64::extract(y)?;
+    let ys = yh.as_slice()?;
+    let mut builder = TbatsConfig::builder()
+        .with_arma_errors(use_arma_errors)
+        .with_bias_adjust(bias_adjust)
+        .with_max_iter(max_iter);
+    if let Some(sp) = seasonal_periods {
+        let periods = extract_usize_vec_no_bool(sp, "seasonal_periods")?;
+        builder = builder.with_seasonal_periods(periods);
+    }
+    if let Some(v) = use_box_cox {
+        builder = builder.with_box_cox(v);
+    }
+    if let Some(v) = use_trend {
+        builder = builder.with_trend(v);
+    }
+    if let Some(v) = use_damped_trend {
+        builder = builder.with_damped_trend(v);
+    }
+    if let Some(mh) = max_harmonics {
+        builder = builder.with_max_harmonics(mh);
+    }
+    let cfg = builder.build().map_err(so_err_to_py)?;
+    let inner = py.detach(|| Tbats::fit(ys, &cfg)).map_err(so_err_to_py)?;
+    Ok(PyTbatsResult { inner })
+}
+
+/// Seasonal naive baseline forecast `y_{T+h|T} = y_{T + ((h-1) mod period) - period}`.
+#[pyfunction]
+#[pyo3(signature = (y, period = 1, steps = 1, alpha = 0.05))]
+fn seasonal_naive_forecast<'py>(
+    py: Python<'py>,
+    y: &Bound<'py, PyAny>,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] period: usize,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] steps: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let yh = Array1F64::extract(y)?;
+    let ys = yh.as_slice()?;
+    let fc = py
+        .detach(|| so_tsa::seasonal_naive_forecast(ys, period, steps, alpha))
+        .map_err(so_err_to_py)?;
+    forecast_result_to_dict(py, fc)
+}
+
+/// Parallel Rayon batch panel forecaster across heterogeneous Tier-B model specifications.
+#[pyfunction]
+#[pyo3(signature = (series, models, horizon = 1, alpha = 0.05))]
+fn forecast_panel(
+    py: Python<'_>,
+    series: &Bound<'_, PyAny>,
+    models: &Bound<'_, PyAny>,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] horizon: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha: f64,
+) -> PyResult<PyForecastPanelResult> {
+    let panel = extract_panel_series_list(series)?;
+    if models.is_instance_of::<PyDict>() || models.is_instance_of::<PyString>() {
+        return Err(PyTypeError::new_err(
+            "`models` must be a non-empty sequence of model names or config dicts",
+        ));
+    }
+    let iter = models.try_iter().map_err(|_| {
+        PyTypeError::new_err("`models` must be a non-empty sequence of model names or config dicts")
+    })?;
+    let mut specs = Vec::new();
+    for item in iter {
+        specs.push(parse_batch_model_spec(&item?)?);
+    }
+    let cfg = ForecastRunnerConfig::builder()
+        .with_models(specs)
+        .with_horizon(horizon)
+        .with_alpha(alpha)
+        .build()
+        .map_err(so_err_to_py)?;
+    let runner = ForecastRunner::new(cfg).map_err(so_err_to_py)?;
+    let inner = py
+        .detach(|| runner.forecast_panel(&panel))
+        .map_err(so_err_to_py)?;
+    Ok(PyForecastPanelResult { inner })
+}
+
+/// Reconcile hierarchical or grouped base forecasts (`BottomUp`, `TopDown`, `MinTrace`, `ERM`).
+#[pyfunction]
+#[pyo3(signature = (
+    hierarchy,
+    base_forecasts,
+    method = "mint_shrink",
+    residuals = None,
+    actuals = None,
+    base_in_sample = None,
+    erm_lambda = 0.0,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full hierarchical forecast reconciliation API"
+)]
+fn reconcile_forecasts(
+    py: Python<'_>,
+    hierarchy: &Bound<'_, PyAny>,
+    base_forecasts: &Bound<'_, PyAny>,
+    method: &str,
+    residuals: Option<&Bound<'_, PyAny>>,
+    actuals: Option<&Bound<'_, PyAny>>,
+    base_in_sample: Option<&Bound<'_, PyAny>>,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] erm_lambda: f64,
+) -> PyResult<PyReconcileResult> {
+    let hmat = extract_hierarchy_matrix(hierarchy)?;
+    let bh = Array2F64::extract(base_forecasts)?;
+    let rh = match residuals {
+        Some(r) => Some(Array2F64::extract(r)?),
+        None => None,
+    };
+    let ah = match actuals {
+        Some(a) => Some(Array2F64::extract(a)?),
+        None => None,
+    };
+    let bih = match base_in_sample {
+        Some(b) => Some(Array2F64::extract(b)?),
+        None => None,
+    };
+    let bref = bh.as_mat_ref()?;
+    let rref = match &rh {
+        Some(h) => Some(h.as_mat_ref()?),
+        None => None,
+    };
+    let aref = match &ah {
+        Some(h) => Some(h.as_mat_ref()?),
+        None => None,
+    };
+    let biref = match &bih {
+        Some(h) => Some(h.as_mat_ref()?),
+        None => None,
+    };
+    let rm = parse_reconcile_method(method, erm_lambda)?;
+    let inner = py
+        .detach(|| so_tsa::reconcile_forecasts(&hmat, bref, rm, rref, aref, biref))
+        .map_err(so_err_to_py)?;
+    Ok(PyReconcileResult { inner })
+}
+
+/// Coherent probabilistic forecast reconciliation via `PERMBU` (Taieb, Taylor & Hyndman 2017).
+#[pyfunction]
+#[pyo3(signature = (hierarchy, marginal_samples, residuals, seed = None))]
+fn reconcile_permbu(
+    py: Python<'_>,
+    hierarchy: &Bound<'_, PyAny>,
+    marginal_samples: &Bound<'_, PyAny>,
+    residuals: &Bound<'_, PyAny>,
+    seed: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PyPermbuResult> {
+    let hmat = extract_hierarchy_matrix(hierarchy)?;
+    let sample_mats = extract_marginal_samples_3d(marginal_samples)?;
+    let rh = Array2F64::extract(residuals)?;
+    let rref = rh.as_mat_ref()?;
+    let seed_val = match seed {
+        Some(s) if !s.is_none() => Some(extract_u64_no_bool_py(s)?),
+        _ => None,
+    };
+    let inner = py
+        .detach(|| {
+            let refs: Vec<_> = sample_mats.iter().map(Mat::as_ref).collect();
+            so_tsa::reconcile_permbu(&hmat, &refs, rref, seed_val)
+        })
+        .map_err(so_err_to_py)?;
+    Ok(PyPermbuResult { inner })
+}
+
+/// Pruned Exact Linear Time (`PELT`) offline changepoint detection (Killick et al. 2012).
+#[pyfunction]
+#[pyo3(signature = (
+    data,
+    cost = "l2",
+    penalty = None,
+    min_size = 2,
+    var_floor = 1e-6,
+    gamma = None,
+    clip_exponent = false,
+    nystrom_threshold = 4096,
+    nystrom_rank = 256,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full PELT cost and penalty configuration"
+)]
+fn pelt_detect(
+    py: Python<'_>,
+    data: &Bound<'_, PyAny>,
+    cost: &str,
+    penalty: Option<&Bound<'_, PyAny>>,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] min_size: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] var_floor: f64,
+    #[pyo3(from_py_with = extract_opt_f64_no_bool_py)] gamma: Option<f64>,
+    #[pyo3(from_py_with = extract_strict_bool_py)] clip_exponent: bool,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] nystrom_threshold: usize,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] nystrom_rank: usize,
+) -> PyResult<PyChangepointResult> {
+    let dh = extract_design_2d(data)?;
+    let dref = dh.as_mat_ref()?;
+    let cpd_cost = parse_cpd_cost(
+        cost,
+        var_floor,
+        gamma,
+        clip_exponent,
+        nystrom_threshold,
+        nystrom_rank,
+    )?;
+    let cpd_pen = match penalty {
+        Some(p) => parse_cpd_penalty(p)?,
+        None => CpdPenalty::Bic,
+    };
+    let inner = py
+        .detach(|| so_tsa::pelt_detect(dref, cpd_cost, cpd_pen, min_size))
+        .map_err(so_err_to_py)?;
+    Ok(PyChangepointResult { inner })
+}
+
+/// Binary Segmentation offline changepoint detection.
+#[pyfunction]
+#[pyo3(signature = (
+    data,
+    cost = "l2",
+    penalty = None,
+    min_size = 2,
+    max_bkps = None,
+    var_floor = 1e-6,
+    gamma = None,
+    clip_exponent = false,
+    nystrom_threshold = 4096,
+    nystrom_rank = 256,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full Binary Segmentation cost, penalty, and cap configuration"
+)]
+fn binseg_detect(
+    py: Python<'_>,
+    data: &Bound<'_, PyAny>,
+    cost: &str,
+    penalty: Option<&Bound<'_, PyAny>>,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] min_size: usize,
+    #[pyo3(from_py_with = extract_opt_usize_no_bool_py)] max_bkps: Option<usize>,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] var_floor: f64,
+    #[pyo3(from_py_with = extract_opt_f64_no_bool_py)] gamma: Option<f64>,
+    #[pyo3(from_py_with = extract_strict_bool_py)] clip_exponent: bool,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] nystrom_threshold: usize,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] nystrom_rank: usize,
+) -> PyResult<PyChangepointResult> {
+    let dh = extract_design_2d(data)?;
+    let dref = dh.as_mat_ref()?;
+    let cpd_cost = parse_cpd_cost(
+        cost,
+        var_floor,
+        gamma,
+        clip_exponent,
+        nystrom_threshold,
+        nystrom_rank,
+    )?;
+    let cpd_pen = match penalty {
+        Some(p) => parse_cpd_penalty(p)?,
+        None => CpdPenalty::Bic,
+    };
+    let inner = py
+        .detach(|| so_tsa::binseg_detect(dref, cpd_cost, cpd_pen, min_size, max_bkps))
+        .map_err(so_err_to_py)?;
+    Ok(PyChangepointResult { inner })
+}
+
+/// Nonparametric RBF Kernel changepoint detection (exact Gram prefix sums or Nystrom RKHS).
+#[pyfunction]
+#[pyo3(signature = (
+    data,
+    gamma = None,
+    penalty = None,
+    min_size = 2,
+    nystrom_threshold = 4096,
+    nystrom_rank = 256,
+))]
+fn kernel_cpd_detect(
+    py: Python<'_>,
+    data: &Bound<'_, PyAny>,
+    #[pyo3(from_py_with = extract_opt_f64_no_bool_py)] gamma: Option<f64>,
+    penalty: Option<&Bound<'_, PyAny>>,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] min_size: usize,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] nystrom_threshold: usize,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] nystrom_rank: usize,
+) -> PyResult<PyChangepointResult> {
+    let dh = extract_design_2d(data)?;
+    let dref = dh.as_mat_ref()?;
+    let cpd_pen = match penalty {
+        Some(p) => parse_cpd_penalty(p)?,
+        None => CpdPenalty::Bic,
+    };
+    let inner = py
+        .detach(|| {
+            so_tsa::kernel_cpd_detect(
+                dref,
+                gamma,
+                cpd_pen,
+                min_size,
+                nystrom_threshold,
+                nystrom_rank,
+            )
+        })
+        .map_err(so_err_to_py)?;
+    Ok(PyChangepointResult { inner })
+}
+
+/// Exact log-space Bayesian Online Changepoint Detection (`BOCPD`, Adams & MacKay 2007).
+#[pyfunction]
+#[pyo3(signature = (
+    y,
+    model = "normal",
+    hazard = 0.01,
+    prune_tol = 1e-6,
+    cp_threshold = 0.5,
+    mu0 = 0.0,
+    kappa0 = 1.0,
+    alpha0 = 1.0,
+    beta0 = 1.0,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches BOCPD prior hyperparameters and online pruning controls"
+)]
+fn bocpd_detect(
+    py: Python<'_>,
+    y: &Bound<'_, PyAny>,
+    model: &str,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] hazard: f64,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] prune_tol: f64,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] cp_threshold: f64,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] mu0: f64,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] kappa0: f64,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha0: f64,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] beta0: f64,
+) -> PyResult<PyBocpdResult> {
+    let yh = Array1F64::extract(y)?;
+    let ys = yh.as_slice()?;
+    let bmodel = parse_bocpd_model(model, mu0, kappa0, alpha0, beta0)?;
+    let inner = py
+        .detach(|| so_tsa::bocpd_detect(ys, bmodel, hazard, prune_tol, cp_threshold))
+        .map_err(so_err_to_py)?;
+    Ok(PyBocpdResult { inner })
+}
+
+/// Fit Mixed Data Sampling (`MIDAS`) nonlinear least squares regression with HAC SEs.
+#[pyfunction]
+#[pyo3(signature = (
+    y,
+    x_hf,
+    z_lf = None,
+    weight = "exp_almon",
+    degree = 2,
+    include_intercept = true,
+    hac_lags = None,
+    max_iter = 250,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full MidasConfig surface"
+)]
+fn fit_midas(
+    py: Python<'_>,
+    y: &Bound<'_, PyAny>,
+    x_hf: &Bound<'_, PyAny>,
+    z_lf: Option<&Bound<'_, PyAny>>,
+    weight: &str,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] degree: usize,
+    #[pyo3(from_py_with = extract_strict_bool_py)] include_intercept: bool,
+    #[pyo3(from_py_with = extract_opt_usize_no_bool_py)] hac_lags: Option<usize>,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] max_iter: usize,
+) -> PyResult<PyMidasResult> {
+    let yh = Array1F64::extract(y)?;
+    let xh = extract_design_2d(x_hf)?;
+    let zh = match z_lf {
+        Some(z) => Some(extract_design_2d(z)?),
+        None => None,
+    };
+    let ys = yh.as_slice()?;
+    let xref = xh.as_mat_ref()?;
+    let zref = match &zh {
+        Some(h) => Some(h.as_mat_ref()?),
+        None => None,
+    };
+    let mut builder = MidasConfig::builder()
+        .with_weight(parse_midas_weight(weight, degree)?)
+        .with_intercept(include_intercept)
+        .with_max_iter(max_iter);
+    if let Some(hl) = hac_lags {
+        builder = builder.with_hac_lags(hl);
+    }
+    let cfg = builder.build().map_err(so_err_to_py)?;
+    let inner = py
+        .detach(|| MidasModel::fit(ys, xref, zref, &cfg))
+        .map_err(so_err_to_py)?;
+    Ok(PyMidasResult { inner })
+}
+
+/// Fit Pesaran, Shin & Smith (2001) ARDL-ECM with Cases I-V cointegration bounds test.
+#[pyfunction]
+#[pyo3(signature = (
+    y,
+    x,
+    max_p = 4,
+    max_q = 4,
+    p = None,
+    q = None,
+    case = "case_iii",
+    criterion = "bic",
+    mc_reps = 0,
+    seed = 42,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full ArdlConfig builder surface"
+)]
+fn fit_ardl(
+    py: Python<'_>,
+    y: &Bound<'_, PyAny>,
+    x: &Bound<'_, PyAny>,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] max_p: usize,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] max_q: usize,
+    #[pyo3(from_py_with = extract_opt_usize_no_bool_py)] p: Option<usize>,
+    q: Option<&Bound<'_, PyAny>>,
+    case: &str,
+    criterion: &str,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] mc_reps: usize,
+    #[pyo3(from_py_with = extract_u64_no_bool_py)] seed: u64,
+) -> PyResult<PyArdlResult> {
+    let yh = Array1F64::extract(y)?;
+    let xh = extract_design_2d(x)?;
+    let ys = yh.as_slice()?;
+    let xref = xh.as_mat_ref()?;
+    let mut builder = ArdlConfig::builder()
+        .with_max_p(max_p)
+        .with_max_q(max_q)
+        .with_case(parse_ardl_case(case)?)
+        .with_criterion(parse_auto_arima_criterion(criterion)?)
+        .with_mc_reps(mc_reps, seed);
+    if let Some(p_val) = p {
+        builder = builder.with_p(p_val);
+    }
+    if let Some(q_obj) = q {
+        let q_vec = extract_usize_vec_no_bool(q_obj, "q")?;
+        builder = builder.with_q(q_vec);
+    }
+    let cfg = builder.build().map_err(so_err_to_py)?;
+    let inner = py
+        .detach(|| ArdlModel::fit(ys, xref, &cfg))
+        .map_err(so_err_to_py)?;
+    Ok(PyArdlResult { inner })
+}
+
+/// Politis-White (2004) / Patton-Politis-White (2009) automatic optimal block-length selector.
+#[pyfunction]
+fn politis_white_block_length(
+    py: Python<'_>,
+    y: &Bound<'_, PyAny>,
+) -> PyResult<PyPolitisWhiteResult> {
+    let yh = Array1F64::extract(y)?;
+    let ys = yh.as_slice()?;
+    let inner = py
+        .detach(|| so_tsa::politis_white_block_length(ys))
+        .map_err(so_err_to_py)?;
+    Ok(PyPolitisWhiteResult { inner })
+}
+
+/// Diebold-Mariano (1995) predictive accuracy test with Harvey-Leybourne-Newbold (1997) correction.
+#[pyfunction]
+#[pyo3(signature = (
+    e1,
+    e2,
+    horizon = 1,
+    loss = "squared",
+    power = None,
+    hln_correction = true,
+    use_bartlett = false,
+    alternative = "two-sided",
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full Diebold-Mariano HLN predictive accuracy test options"
+)]
+fn diebold_mariano_test(
+    py: Python<'_>,
+    e1: &Bound<'_, PyAny>,
+    e2: &Bound<'_, PyAny>,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] horizon: usize,
+    loss: &str,
+    #[pyo3(from_py_with = extract_opt_f64_no_bool_py)] power: Option<f64>,
+    #[pyo3(from_py_with = extract_strict_bool_py)] hln_correction: bool,
+    #[pyo3(from_py_with = extract_strict_bool_py)] use_bartlett: bool,
+    alternative: &str,
+) -> PyResult<PyDieboldMarianoResult> {
+    let e1h = Array1F64::extract(e1)?;
+    let e2h = Array1F64::extract(e2)?;
+    let e1s = e1h.as_slice()?;
+    let e2s = e2h.as_slice()?;
+    let dm_loss = parse_dm_loss(loss, power)?;
+    let alt = parse_tsa_alternative(alternative)?;
+    let inner = py
+        .detach(|| {
+            so_tsa::diebold_mariano_test(
+                e1s,
+                e2s,
+                horizon,
+                dm_loss,
+                hln_correction,
+                use_bartlett,
+                alt,
+            )
+        })
+        .map_err(so_err_to_py)?;
+    Ok(PyDieboldMarianoResult { inner })
+}
+
+/// Clark & West (2007) MSPE-adjusted predictive accuracy test for nested models.
+#[pyfunction]
+#[pyo3(signature = (y, y_hat1, y_hat2, horizon = 1))]
+fn clark_west_test(
+    py: Python<'_>,
+    y: &Bound<'_, PyAny>,
+    y_hat1: &Bound<'_, PyAny>,
+    y_hat2: &Bound<'_, PyAny>,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] horizon: usize,
+) -> PyResult<PyClarkWestResult> {
+    let yh = Array1F64::extract(y)?;
+    let h1 = Array1F64::extract(y_hat1)?;
+    let h2 = Array1F64::extract(y_hat2)?;
+    let ys = yh.as_slice()?;
+    let y1s = h1.as_slice()?;
+    let y2s = h2.as_slice()?;
+    let inner = py
+        .detach(|| so_tsa::clark_west_test(ys, y1s, y2s, horizon))
+        .map_err(so_err_to_py)?;
+    Ok(PyClarkWestResult { inner })
+}
+
+/// Kupiec (1995) Proportion-of-Failures unconditional Value-at-Risk coverage test.
+#[pyfunction]
+#[pyo3(signature = (losses, var_forecasts, alpha_tail = 0.05))]
+fn var_kupiec_test(
+    py: Python<'_>,
+    losses: &Bound<'_, PyAny>,
+    var_forecasts: &Bound<'_, PyAny>,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha_tail: f64,
+) -> PyResult<PyVarKupiecResult> {
+    let lh = Array1F64::extract(losses)?;
+    let vh = Array1F64::extract(var_forecasts)?;
+    let ls = lh.as_slice()?;
+    let vs = vh.as_slice()?;
+    let inner = py
+        .detach(|| so_tsa::var_kupiec_test(ls, vs, alpha_tail))
+        .map_err(so_err_to_py)?;
+    Ok(PyVarKupiecResult { inner })
+}
+
+/// Christoffersen (1998) Markov independence and joint conditional VaR coverage test.
+#[pyfunction]
+#[pyo3(signature = (losses, var_forecasts, alpha_tail = 0.05))]
+fn var_christoffersen_test(
+    py: Python<'_>,
+    losses: &Bound<'_, PyAny>,
+    var_forecasts: &Bound<'_, PyAny>,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha_tail: f64,
+) -> PyResult<PyVarChristoffersenResult> {
+    let lh = Array1F64::extract(losses)?;
+    let vh = Array1F64::extract(var_forecasts)?;
+    let ls = lh.as_slice()?;
+    let vs = vh.as_slice()?;
+    let inner = py
+        .detach(|| so_tsa::var_christoffersen_test(ls, vs, alpha_tail))
+        .map_err(so_err_to_py)?;
+    Ok(PyVarChristoffersenResult { inner })
+}
+
+/// McNeil & Frey (2000) Expected Shortfall exceedance-residual test (Student-t + bootstrap).
+#[pyfunction]
+#[pyo3(signature = (losses, var_forecasts, es_forecasts, scales = None, n_boot = 0, seed = 42))]
+fn es_mcneil_frey_test(
+    py: Python<'_>,
+    losses: &Bound<'_, PyAny>,
+    var_forecasts: &Bound<'_, PyAny>,
+    es_forecasts: &Bound<'_, PyAny>,
+    scales: Option<&Bound<'_, PyAny>>,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] n_boot: usize,
+    #[pyo3(from_py_with = extract_u64_no_bool_py)] seed: u64,
+) -> PyResult<PyEsMcNeilFreyResult> {
+    let lh = Array1F64::extract(losses)?;
+    let vh = Array1F64::extract(var_forecasts)?;
+    let eh = Array1F64::extract(es_forecasts)?;
+    let sh = match scales {
+        Some(s) => Some(Array1F64::extract(s)?),
+        None => None,
+    };
+    let ls = lh.as_slice()?;
+    let vs = vh.as_slice()?;
+    let es = eh.as_slice()?;
+    let ss = match &sh {
+        Some(h) => Some(h.as_slice()?),
+        None => None,
+    };
+    let inner = py
+        .detach(|| so_tsa::es_mcneil_frey_test(ls, vs, es, ss, n_boot, seed))
+        .map_err(so_err_to_py)?;
+    Ok(PyEsMcNeilFreyResult { inner })
+}
+
+/// Acerbi & Szekely (2014) Z1/Z2 Expected Shortfall backtest with optional null simulation p-values.
+#[pyfunction]
+#[pyo3(signature = (losses, var_forecasts, es_forecasts, alpha_tail = 0.05, sim_losses = None))]
+fn es_acerbi_szekely_test(
+    py: Python<'_>,
+    losses: &Bound<'_, PyAny>,
+    var_forecasts: &Bound<'_, PyAny>,
+    es_forecasts: &Bound<'_, PyAny>,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha_tail: f64,
+    sim_losses: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PyEsAcerbiSzekelyResult> {
+    let lh = Array1F64::extract(losses)?;
+    let vh = Array1F64::extract(var_forecasts)?;
+    let eh = Array1F64::extract(es_forecasts)?;
+    let smh = match sim_losses {
+        Some(s) => Some(Array2F64::extract(s)?),
+        None => None,
+    };
+    let ls = lh.as_slice()?;
+    let vs = vh.as_slice()?;
+    let es = eh.as_slice()?;
+    let smref = match &smh {
+        Some(h) => Some(h.as_mat_ref()?),
+        None => None,
+    };
+    let inner = py
+        .detach(|| so_tsa::es_acerbi_szekely_test(ls, vs, es, alpha_tail, smref))
+        .map_err(so_err_to_py)?;
+    Ok(PyEsAcerbiSzekelyResult { inner })
+}
+
+/// Fit Mixed-Frequency Monthly/Quarterly Dynamic Factor Model (Mariano-Murasawa + Banbura-Modugno EM).
+#[pyfunction]
+#[pyo3(signature = (
+    y,
+    n_factors = 1,
+    factor_order = 1,
+    n_monthly = None,
+    n_quarterly = 0,
+    max_iter = 100,
+    tol = 1e-4,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full DfmMqConfig builder surface"
+)]
+fn fit_dfm_mq(
+    py: Python<'_>,
+    y: &Bound<'_, PyAny>,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] n_factors: usize,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] factor_order: usize,
+    #[pyo3(from_py_with = extract_opt_usize_no_bool_py)] n_monthly: Option<usize>,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] n_quarterly: usize,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] max_iter: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] tol: f64,
+) -> PyResult<PyDfmMqResult> {
+    let yh = Array2F64::extract(y)?;
+    let yref = yh.as_mat_ref()?;
+    let resolved_monthly = match n_monthly {
+        Some(m) => m,
+        None => yref.ncols().saturating_sub(n_quarterly),
+    };
+    let cfg = DfmMqConfig::builder()
+        .with_n_factors(n_factors)
+        .with_factor_order(factor_order)
+        .with_frequencies(resolved_monthly, n_quarterly)
+        .with_max_iter(max_iter)
+        .with_tol(tol)
+        .build()
+        .map_err(so_err_to_py)?;
+    let inner = py
+        .detach(|| DynamicFactorMq::fit(yref, &cfg))
+        .map_err(so_err_to_py)?;
+    Ok(PyDfmMqResult { inner })
+}
+
+// ============================================================================
 // Submodule registration
 // ============================================================================
 
@@ -4305,6 +8765,26 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_class::<PyArimaResult>()?;
     sub.add_class::<PyGarchResult>()?;
     sub.add_class::<PyVarResult>()?;
+    // Wave B3 rich frozen handles
+    sub.add_class::<PyIntermittentFitResult>()?;
+    sub.add_class::<PyAutoCesResult>()?;
+    sub.add_class::<PyTbatsResult>()?;
+    sub.add_class::<PyForecastPanelResult>()?;
+    sub.add_class::<PyHierarchyMatrix>()?;
+    sub.add_class::<PyReconcileResult>()?;
+    sub.add_class::<PyPermbuResult>()?;
+    sub.add_class::<PyChangepointResult>()?;
+    sub.add_class::<PyBocpdResult>()?;
+    sub.add_class::<PyMidasResult>()?;
+    sub.add_class::<PyArdlResult>()?;
+    sub.add_class::<PyPolitisWhiteResult>()?;
+    sub.add_class::<PyDieboldMarianoResult>()?;
+    sub.add_class::<PyClarkWestResult>()?;
+    sub.add_class::<PyVarKupiecResult>()?;
+    sub.add_class::<PyVarChristoffersenResult>()?;
+    sub.add_class::<PyEsMcNeilFreyResult>()?;
+    sub.add_class::<PyEsAcerbiSzekelyResult>()?;
+    sub.add_class::<PyDfmMqResult>()?;
     // Autocorrelation, diagnostics, unit roots & cointegration
     sub.add_function(wrap_pyfunction!(acf, &sub)?)?;
     sub.add_function(wrap_pyfunction!(pacf, &sub)?)?;
@@ -4376,6 +8856,35 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_function(wrap_pyfunction!(spa_test, &sub)?)?;
     sub.add_function(wrap_pyfunction!(model_confidence_set, &sub)?)?;
     sub.add_function(wrap_pyfunction!(cscv_overfitting_test, &sub)?)?;
+    // Wave B3: Intermittent, complex seasonal & batch panel forecasting
+    sub.add_function(wrap_pyfunction!(fit_croston_classic, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_croston_sba, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_tsb, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_adida, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_imapa, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_auto_ces, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_tbats, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(seasonal_naive_forecast, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(forecast_panel, &sub)?)?;
+    // Wave B3: Hierarchical/grouped reconciliation & PERMBU
+    sub.add_function(wrap_pyfunction!(reconcile_forecasts, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(reconcile_permbu, &sub)?)?;
+    // Wave B3: Offline & online changepoint detection
+    sub.add_function(wrap_pyfunction!(pelt_detect, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(binseg_detect, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(kernel_cpd_detect, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(bocpd_detect, &sub)?)?;
+    // Wave B3: Macroeconometrics, risk backtests & mixed-frequency DFM
+    sub.add_function(wrap_pyfunction!(fit_midas, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_ardl, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(politis_white_block_length, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(diebold_mariano_test, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(clark_west_test, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(var_kupiec_test, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(var_christoffersen_test, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(es_mcneil_frey_test, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(es_acerbi_szekely_test, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_dfm_mq, &sub)?)?;
 
     parent.add_submodule(&sub)?;
     py.import("sys")?

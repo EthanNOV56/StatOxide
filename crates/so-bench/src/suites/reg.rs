@@ -1,11 +1,13 @@
 use std::hint::black_box;
 
-use so_core::{MissingPolicy, SoRng, VcovKind, Weights};
+use so_core::{ConfigBuilder, MissingPolicy, SoRng, VcovKind, Weights};
 use so_linalg::{Mat, MatRef, mat_ref_col_major, mat_ref_row_major, mat_to_row_major};
 use so_optim::CoordinateDescentConfig;
 use so_reg::{
-    ElasticNetModel, GlmConfig, GlmFamily, GlmLink, GlmModel, LmmConfig, LmmModel, OlsModel,
-    QuantRegConfig, QuantRegModel, RidgeModel, VcovRequest, WlsModel,
+    BamConfig, BamModel, ElasticNetModel, GamModel, GamSmoothingMethod, GamSpec, GlmConfig,
+    GlmFamily, GlmLink, GlmModel, GlmmApprox, GlmmFamily, GlmmModel, GlmmRandomTerm, GlmmSpec,
+    LmmConfig, LmmModel, OlsModel, QuantRegConfig, QuantRegModel, RandomCovStructure, RidgeModel,
+    SmoothBasis, SmoothTerm, VcovRequest, WlsModel,
 };
 use so_special::expit;
 
@@ -702,9 +704,435 @@ fn bench_glm_weighted_row_major(cfg: &RunConfig) -> Result<Option<BenchCaseResul
     )
 }
 
+fn bench_gam_tp_reml_layout(
+    cfg: &RunConfig,
+    row_major: bool,
+) -> Result<Option<BenchCaseResult>, String> {
+    let n = if cfg.quick { 600 } else { 2_000 };
+    let mut rng = SoRng::seed(701);
+    let x_mat = Mat::from_fn(n, 2, |_, _| rng.next_f64() * 2.0 - 1.0);
+    let y: Vec<f64> = (0..n)
+        .map(|i| {
+            let x0 = x_mat[(i, 0)];
+            let x1 = x_mat[(i, 1)];
+            1.0 + (2.5 * x0).sin() + 0.8 * (x1 * x1 - 0.33) + 0.35 * rng.standard_normal()
+        })
+        .collect();
+    let terms = vec![
+        SmoothTerm::new("tp(x0)", SmoothBasis::thin_plate(12), vec![0]),
+        SmoothTerm::new("tp(x1)", SmoothBasis::thin_plate(12), vec![1]),
+    ];
+    let spec = GamSpec::builder()
+        .with_method(GamSmoothingMethod::Reml)
+        .build()
+        .map_err(|e| e.to_string())?;
+    let x_buf = if row_major {
+        mat_to_row_major(x_mat.as_ref())
+    } else {
+        mat_to_col_major(x_mat.as_ref())
+    };
+    let x_ref = if row_major {
+        mat_ref_row_major(&x_buf, n, 2).map_err(|e| e.to_string())?
+    } else {
+        mat_ref_col_major(&x_buf, n, 2).map_err(|e| e.to_string())?
+    };
+    let ref_fit = if row_major {
+        Some(
+            GamModel::fit_spec(
+                None,
+                Some(x_mat.as_ref()),
+                &terms,
+                &y,
+                GlmFamily::Gaussian,
+                None,
+                None,
+                &spec,
+            )
+            .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
+    let name = if row_major {
+        "gam_tp_reml_row_major"
+    } else {
+        "gam_tp_reml"
+    };
+    let (warmup, iters) = if cfg.quick { (1, 3) } else { (2, 7) };
+
+    run_case(cfg, CRATE_NAME, BENCH_NAME, name, warmup, iters, || {
+        let fit = GamModel::fit_spec(
+            None,
+            Some(black_box(x_ref)),
+            &terms,
+            black_box(&y),
+            GlmFamily::Gaussian,
+            None,
+            None,
+            &spec,
+        )
+        .map_err(|e| e.to_string())?;
+        if !fit.converged || !fit.edf_total.is_finite() {
+            return Err(format!("{name} failed to converge"));
+        }
+        if let Some(ref rf) = ref_fit {
+            let diff = fit
+                .fitted
+                .iter()
+                .zip(rf.fitted.iter())
+                .map(|(&a, &b)| (a - b).abs())
+                .fold(0.0_f64, f64::max);
+            if !diff.is_finite() || diff > 1e-10 {
+                return Err(format!("{name} layout parity failed: diff={diff:.3e}"));
+            }
+            return Ok(Some(diff));
+        }
+        Ok(Some(fit.deviance / (n as f64)))
+    })
+}
+
+fn bench_bam_discrete_n100k_layout(
+    cfg: &RunConfig,
+    row_major: bool,
+) -> Result<Option<BenchCaseResult>, String> {
+    let n = if cfg.quick { 10_000 } else { 100_000 };
+    let mut rng = SoRng::seed(702);
+    let x_mat = Mat::from_fn(n, 2, |_, _| rng.next_f64() * 2.0 - 1.0);
+    let y: Vec<f64> = (0..n)
+        .map(|i| {
+            let x0 = x_mat[(i, 0)];
+            let x1 = x_mat[(i, 1)];
+            0.5 + (2.0 * x0).sin() + 0.6 * (3.0 * x1).cos() + 0.5 * rng.standard_normal()
+        })
+        .collect();
+    let terms = vec![
+        SmoothTerm::new("ps(x0)", SmoothBasis::p_spline(12, 3, 2), vec![0]),
+        SmoothTerm::new("ps(x1)", SmoothBasis::p_spline(12, 3, 2), vec![1]),
+    ];
+    let bam_cfg = BamConfig::builder()
+        .with_method(GamSmoothingMethod::Reml)
+        .with_discrete(true)
+        .with_n_discrete_bins(500)
+        .build()
+        .map_err(|e| e.to_string())?;
+    let x_buf = if row_major {
+        mat_to_row_major(x_mat.as_ref())
+    } else {
+        mat_to_col_major(x_mat.as_ref())
+    };
+    let x_ref = if row_major {
+        mat_ref_row_major(&x_buf, n, 2).map_err(|e| e.to_string())?
+    } else {
+        mat_ref_col_major(&x_buf, n, 2).map_err(|e| e.to_string())?
+    };
+    let ref_fit = if row_major {
+        Some(
+            BamModel::fit_spec(
+                None,
+                Some(x_mat.as_ref()),
+                &terms,
+                &y,
+                GlmFamily::Gaussian,
+                None,
+                None,
+                &bam_cfg,
+            )
+            .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
+    let name = if row_major {
+        "bam_discrete_n100k_row_major"
+    } else {
+        "bam_discrete_n100k"
+    };
+    let (warmup, iters) = if cfg.quick { (1, 3) } else { (1, 5) };
+
+    run_case(cfg, CRATE_NAME, BENCH_NAME, name, warmup, iters, || {
+        let fit = BamModel::fit_spec(
+            None,
+            Some(black_box(x_ref)),
+            &terms,
+            black_box(&y),
+            GlmFamily::Gaussian,
+            None,
+            None,
+            &bam_cfg,
+        )
+        .map_err(|e| e.to_string())?;
+        if !fit.gam.converged || !fit.gam.edf_total.is_finite() {
+            return Err(format!("{name} failed"));
+        }
+        if let Some(ref rf) = ref_fit {
+            let diff = fit
+                .gam
+                .coefficients
+                .iter()
+                .zip(rf.gam.coefficients.iter())
+                .map(|(&a, &b)| (a - b).abs())
+                .fold(0.0_f64, f64::max);
+            if !diff.is_finite() || diff > 1e-10 {
+                return Err(format!("{name} layout parity failed: diff={diff:.3e}"));
+            }
+            return Ok(Some(diff));
+        }
+        Ok(Some(fit.gam.deviance / (n as f64)))
+    })
+}
+
+fn bench_glmm_laplace_analytic_grad_layout(
+    cfg: &RunConfig,
+    row_major: bool,
+) -> Result<Option<BenchCaseResult>, String> {
+    let (n_groups, per_g) = if cfg.quick { (40, 15) } else { (120, 25) };
+    let n = n_groups * per_g;
+    let mut rng = SoRng::seed(703);
+    let x_mat = Mat::from_fn(
+        n,
+        3,
+        |_, j| if j == 0 { 1.0 } else { rng.standard_normal() },
+    );
+    let z_mat = Mat::from_fn(n, 1, |_, _| 1.0);
+    let groups: Vec<usize> = (0..n).map(|i| i / per_g).collect();
+    let re: Vec<f64> = (0..n_groups).map(|_| 0.7 * rng.standard_normal()).collect();
+    let y: Vec<f64> = (0..n)
+        .map(|i| {
+            let eta = -0.2 + 0.6 * x_mat[(i, 1)] - 0.4 * x_mat[(i, 2)] + re[groups[i]];
+            if rng.next_f64() < expit(eta) {
+                1.0
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    let spec = GlmmSpec::builder()
+        .with_family(GlmmFamily::Binomial)
+        .with_approx(GlmmApprox::Laplace)
+        .build()
+        .map_err(|e| e.to_string())?;
+    let x_buf = if row_major {
+        mat_to_row_major(x_mat.as_ref())
+    } else {
+        mat_to_col_major(x_mat.as_ref())
+    };
+    let x_ref = if row_major {
+        mat_ref_row_major(&x_buf, n, 3).map_err(|e| e.to_string())?
+    } else {
+        mat_ref_col_major(&x_buf, n, 3).map_err(|e| e.to_string())?
+    };
+    let ref_fit = if row_major {
+        let term = GlmmRandomTerm {
+            z: z_mat.as_ref(),
+            groups: &groups,
+            cov_structure: RandomCovStructure::Unstructured,
+            time_coords: None,
+        };
+        Some(
+            GlmmModel::fit_spec(x_mat.as_ref(), &y, &[term], None, None, None, None, &spec)
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
+    let name = if row_major {
+        "glmm_laplace_analytic_grad_row_major"
+    } else {
+        "glmm_laplace_analytic_grad"
+    };
+    let (warmup, iters) = if cfg.quick { (1, 3) } else { (1, 5) };
+
+    run_case(cfg, CRATE_NAME, BENCH_NAME, name, warmup, iters, || {
+        let term = GlmmRandomTerm {
+            z: z_mat.as_ref(),
+            groups: &groups,
+            cov_structure: RandomCovStructure::Unstructured,
+            time_coords: None,
+        };
+        let fit = GlmmModel::fit_spec(
+            black_box(x_ref),
+            black_box(&y),
+            &[term],
+            None,
+            None,
+            None,
+            None,
+            &spec,
+        )
+        .map_err(|e| e.to_string())?;
+        if !fit.log_likelihood.is_finite() {
+            return Err(format!("{name} produced non-finite log-likelihood"));
+        }
+        if let Some(ref rf) = ref_fit {
+            let diff = fit
+                .beta
+                .iter()
+                .zip(rf.beta.iter())
+                .map(|(&a, &b)| (a - b).abs())
+                .fold(0.0_f64, f64::max);
+            if !diff.is_finite() || diff > 1e-8 {
+                return Err(format!("{name} layout parity failed: diff={diff:.3e}"));
+            }
+            return Ok(Some(diff));
+        }
+        Ok(Some(-fit.log_likelihood / (n as f64)))
+    })
+}
+
+fn bench_glmm_ar1_zinb2_layout(
+    cfg: &RunConfig,
+    row_major: bool,
+) -> Result<Option<BenchCaseResult>, String> {
+    let (n_groups, per_g) = if cfg.quick { (24, 12) } else { (60, 18) };
+    let n = n_groups * per_g;
+    let q = 3usize;
+    let mut rng = SoRng::seed(704);
+    let x_mat = Mat::from_fn(
+        n,
+        2,
+        |_, j| if j == 0 { 1.0 } else { rng.standard_normal() },
+    );
+    let z_mat = Mat::from_fn(n, q, |i, j| if i % q == j { 1.0 } else { 0.0 });
+    let zi_mat = Mat::from_fn(n, 1, |_, _| 1.0);
+    let groups: Vec<usize> = (0..n).map(|i| i / per_g).collect();
+    let mut b_ar = vec![vec![0.0_f64; q]; n_groups];
+    for b_g in &mut b_ar {
+        b_g[0] = 0.45 * rng.standard_normal();
+        for t in 1..q {
+            b_g[t] = 0.65 * b_g[t - 1] + 0.35 * rng.standard_normal();
+        }
+    }
+    let y: Vec<f64> = (0..n)
+        .map(|i| {
+            if rng.next_f64() < 0.2 {
+                0.0
+            } else {
+                let mu = (0.9 + 0.45 * x_mat[(i, 1)] + b_ar[groups[i]][i % q])
+                    .clamp(-2.0, 2.5)
+                    .exp();
+                sample_poisson(&mut rng, mu)
+            }
+        })
+        .collect();
+    let spec = GlmmSpec::builder()
+        .with_family(GlmmFamily::NegBin2)
+        .with_approx(GlmmApprox::Laplace)
+        .build()
+        .map_err(|e| e.to_string())?;
+    let x_buf = if row_major {
+        mat_to_row_major(x_mat.as_ref())
+    } else {
+        mat_to_col_major(x_mat.as_ref())
+    };
+    let x_ref = if row_major {
+        mat_ref_row_major(&x_buf, n, 2).map_err(|e| e.to_string())?
+    } else {
+        mat_ref_col_major(&x_buf, n, 2).map_err(|e| e.to_string())?
+    };
+    let ref_fit = if row_major {
+        let term = GlmmRandomTerm {
+            z: z_mat.as_ref(),
+            groups: &groups,
+            cov_structure: RandomCovStructure::Ar1,
+            time_coords: None,
+        };
+        Some(
+            GlmmModel::fit_spec(
+                x_mat.as_ref(),
+                &y,
+                &[term],
+                None,
+                None,
+                Some(zi_mat.as_ref()),
+                None,
+                &spec,
+            )
+            .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
+    let name = if row_major {
+        "glmm_ar1_zinb2_row_major"
+    } else {
+        "glmm_ar1_zinb2"
+    };
+    let (warmup, iters) = if cfg.quick { (1, 2) } else { (1, 4) };
+
+    run_case(cfg, CRATE_NAME, BENCH_NAME, name, warmup, iters, || {
+        let term = GlmmRandomTerm {
+            z: z_mat.as_ref(),
+            groups: &groups,
+            cov_structure: RandomCovStructure::Ar1,
+            time_coords: None,
+        };
+        let fit = GlmmModel::fit_spec(
+            black_box(x_ref),
+            black_box(&y),
+            &[term],
+            None,
+            None,
+            Some(zi_mat.as_ref()),
+            None,
+            &spec,
+        )
+        .map_err(|e| e.to_string())?;
+        if !fit.log_likelihood.is_finite() {
+            return Err(format!("{name} produced non-finite log-likelihood"));
+        }
+        if let Some(ref rf) = ref_fit {
+            let diff = fit
+                .beta
+                .iter()
+                .zip(rf.beta.iter())
+                .map(|(&a, &b)| (a - b).abs())
+                .fold(0.0_f64, f64::max);
+            if !diff.is_finite() || diff > 1e-8 {
+                return Err(format!("{name} layout parity failed: diff={diff:.3e}"));
+            }
+            return Ok(Some(diff));
+        }
+        Ok(Some(-fit.log_likelihood / (n as f64)))
+    })
+}
+
+fn bench_gam_tp_reml(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    bench_gam_tp_reml_layout(cfg, false)
+}
+
+fn bench_gam_tp_reml_row_major(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    bench_gam_tp_reml_layout(cfg, true)
+}
+
+fn bench_bam_discrete_n100k(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    bench_bam_discrete_n100k_layout(cfg, false)
+}
+
+fn bench_bam_discrete_n100k_row_major(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    bench_bam_discrete_n100k_layout(cfg, true)
+}
+
+fn bench_glmm_laplace_analytic_grad(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    bench_glmm_laplace_analytic_grad_layout(cfg, false)
+}
+
+fn bench_glmm_laplace_analytic_grad_row_major(
+    cfg: &RunConfig,
+) -> Result<Option<BenchCaseResult>, String> {
+    bench_glmm_laplace_analytic_grad_layout(cfg, true)
+}
+
+fn bench_glmm_ar1_zinb2(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    bench_glmm_ar1_zinb2_layout(cfg, false)
+}
+
+fn bench_glmm_ar1_zinb2_row_major(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    bench_glmm_ar1_zinb2_layout(cfg, true)
+}
+
 pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
     type CaseFn = fn(&RunConfig) -> Result<Option<BenchCaseResult>, String>;
-    let cases: [CaseFn; 12] = [
+    let cases: [CaseFn; 20] = [
         bench_ols_fit_hc3,
         bench_ols_fit_col_major,
         bench_ols_fit_row_major,
@@ -717,6 +1145,14 @@ pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
         bench_lmm_reml_random_intercept,
         bench_ridge_and_elastic_net,
         bench_quantreg_ipm_median,
+        bench_gam_tp_reml,
+        bench_gam_tp_reml_row_major,
+        bench_bam_discrete_n100k,
+        bench_bam_discrete_n100k_row_major,
+        bench_glmm_laplace_analytic_grad,
+        bench_glmm_laplace_analytic_grad_row_major,
+        bench_glmm_ar1_zinb2,
+        bench_glmm_ar1_zinb2_row_major,
     ];
     let mut results = Vec::with_capacity(cases.len());
     for func in cases {

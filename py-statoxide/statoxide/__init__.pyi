@@ -18,6 +18,7 @@ from . import post as post
 from . import reg as reg
 from . import special as special
 from . import stats as stats
+from . import survey as survey
 from . import survival as survival
 from . import tsa as tsa
 
@@ -82,6 +83,7 @@ __all__ = [
     "reg",
     "special",
     "stats",
+    "survey",
     "survival",
     "tsa",
     "version",

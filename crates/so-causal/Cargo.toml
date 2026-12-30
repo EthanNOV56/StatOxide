@@ -21,7 +21,9 @@ so-dist.workspace = true
 so-infer.workspace = true
 so-learners.workspace = true
 so-linalg.workspace = true
+so-optim.workspace = true
 so-reg.workspace = true
+so-special.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

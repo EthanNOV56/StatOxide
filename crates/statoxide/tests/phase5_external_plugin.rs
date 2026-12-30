@@ -1587,30 +1587,36 @@ fn external_poisson_plugin_compiles_kernel_only_and_composes_across_domains() {
 
     // Step 1: Compile standalone external plugin `rlib` linked EXCLUSIVELY against kernel crates
     // (`so_core`, `so_linalg`, `so_special`, `so_infer`) — ZERO domain crates in `--extern`!
-    let mut cmd_plugin = Command::new("rustc");
-    cmd_plugin
-        .arg("--edition")
-        .arg("2024")
-        .arg("--crate-type")
-        .arg("rlib")
-        .arg("--crate-name")
-        .arg("ext_poisson_plugin")
-        .arg("-D")
-        .arg("warnings");
+    // Pass args via a `@response` file (one literal UTF-8 arg per line) to avoid Windows' 32 KiB
+    // CreateProcess command-line length limit (`ERROR_FILENAME_EXCED_RANGE`, code 206).
+    let mut plugin_args: Vec<String> = vec![
+        "--edition".to_owned(),
+        "2024".to_owned(),
+        "--crate-type".to_owned(),
+        "rlib".to_owned(),
+        "--crate-name".to_owned(),
+        "ext_poisson_plugin".to_owned(),
+        "-D".to_owned(),
+        "warnings".to_owned(),
+    ];
     for dir in &search_dirs {
-        cmd_plugin
-            .arg("-L")
-            .arg(format!("dependency={}", dir.display()));
+        plugin_args.push("-L".to_owned());
+        plugin_args.push(format!("dependency={}", dir.display()));
     }
     for krate in ["so_core", "so_linalg", "so_special", "so_infer"] {
         let p = &rlibs[krate];
-        cmd_plugin
-            .arg("--extern")
-            .arg(format!("{krate}={}", p.display()));
+        plugin_args.push("--extern".to_owned());
+        plugin_args.push(format!("{krate}={}", p.display()));
     }
-    cmd_plugin.arg(&plugin_src).arg("-o").arg(&plugin_rlib);
+    plugin_args.push(plugin_src.display().to_string());
+    plugin_args.push("-o".to_owned());
+    plugin_args.push(plugin_rlib.display().to_string());
 
-    let plugin_out = cmd_plugin
+    let plugin_args_path = work_dir.join("rustc_plugin_args.txt");
+    fs::write(&plugin_args_path, plugin_args.join("\n")).expect("write rustc_plugin_args.txt");
+
+    let plugin_out = Command::new("rustc")
+        .arg(format!("@{}", plugin_args_path.display()))
         .output()
         .expect("spawn rustc for ext_poisson_plugin");
     assert!(
@@ -1621,35 +1627,38 @@ fn external_poisson_plugin_compiles_kernel_only_and_composes_across_domains() {
     assert!(plugin_rlib.is_file());
 
     // Step 2: Compile consumer test binary linking `ext_poisson_plugin` + domain crates + `serde_json`.
-    let mut cmd_consumer = Command::new("rustc");
-    cmd_consumer
-        .arg("--edition")
-        .arg("2024")
-        .arg("--test")
-        .arg("--crate-name")
-        .arg("phase5_plugin_consumer")
-        .arg("-D")
-        .arg("warnings");
+    let mut consumer_args: Vec<String> = vec![
+        "--edition".to_owned(),
+        "2024".to_owned(),
+        "--test".to_owned(),
+        "--crate-name".to_owned(),
+        "phase5_plugin_consumer".to_owned(),
+        "-D".to_owned(),
+        "warnings".to_owned(),
+    ];
     for dir in &search_dirs {
-        cmd_consumer
-            .arg("-L")
-            .arg(format!("dependency={}", dir.display()));
+        consumer_args.push("-L".to_owned());
+        consumer_args.push(format!("dependency={}", dir.display()));
     }
-    cmd_consumer
-        .arg("-L")
-        .arg(format!("dependency={}", work_dir.display()));
-    cmd_consumer
-        .arg("--extern")
-        .arg(format!("ext_poisson_plugin={}", plugin_rlib.display()));
+    consumer_args.push("-L".to_owned());
+    consumer_args.push(format!("dependency={}", work_dir.display()));
+    consumer_args.push("--extern".to_owned());
+    consumer_args.push(format!("ext_poisson_plugin={}", plugin_rlib.display()));
     for krate in needed {
         let p = &rlibs[krate];
-        cmd_consumer
-            .arg("--extern")
-            .arg(format!("{krate}={}", p.display()));
+        consumer_args.push("--extern".to_owned());
+        consumer_args.push(format!("{krate}={}", p.display()));
     }
-    cmd_consumer.arg(&consumer_src).arg("-o").arg(&consumer_bin);
+    consumer_args.push(consumer_src.display().to_string());
+    consumer_args.push("-o".to_owned());
+    consumer_args.push(consumer_bin.display().to_string());
 
-    let consumer_out = cmd_consumer
+    let consumer_args_path = work_dir.join("rustc_consumer_args.txt");
+    fs::write(&consumer_args_path, consumer_args.join("\n"))
+        .expect("write rustc_consumer_args.txt");
+
+    let consumer_out = Command::new("rustc")
+        .arg(format!("@{}", consumer_args_path.display()))
         .output()
         .expect("spawn rustc for consumer_suite");
     assert!(

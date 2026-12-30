@@ -17,6 +17,7 @@ pub(crate) mod panel;
 pub(crate) mod reg;
 pub(crate) mod special;
 pub(crate) mod stats;
+pub(crate) mod survey;
 pub(crate) mod survival;
 pub(crate) mod tsa;
 
@@ -133,5 +134,11 @@ pub(crate) const SUITES: &[SuiteEntry] = &[
         crate_name: "so-bayes",
         tier: "domain",
         run_fn: bayes::run,
+    },
+    SuiteEntry {
+        short_name: "survey",
+        crate_name: "so-survey",
+        tier: "domain",
+        run_fn: survey::run,
     },
 ];

@@ -39,8 +39,12 @@ pub mod transform;
 
 pub use agreement::{KappaResult, KappaWeights, cohens_kappa, fleiss_kappa};
 pub use conformal::{
-    ApsResult, ConformalIntervals, adaptive_prediction_sets, cqr_intervals,
-    jackknife_plus_intervals, split_conformal_regression,
+    AciMethod, AciResult, ApsResult, ConformalIntervals, CpsResult, EnsembleAggregation,
+    MondrianApsResult, MondrianIntervals, RcpsBound, RcpsResult, aci_conformal,
+    adaptive_prediction_sets, conformal_predictive_system, cqr_intervals, cv_plus_intervals,
+    enbpi_intervals, jackknife_plus_after_bootstrap, jackknife_plus_intervals, mondrian_aps,
+    mondrian_conformal_regression, raps_prediction_sets, rcps_threshold,
+    split_conformal_regression, weighted_conformal_regression,
 };
 pub use correlation::{
     KendallVariant, Ols1dResult, corr_matrix, cov_matrix, covariance, distance_correlation,

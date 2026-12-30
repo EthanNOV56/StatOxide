@@ -34,6 +34,7 @@ EXPECTED_SUBMODULES = (
     "survival",
     "multivar",
     "bayes",
+    "survey",
 )
 
 EXPECTED_PY_SUBMODULES = ("bayes_dsl",)

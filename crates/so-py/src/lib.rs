@@ -4,7 +4,7 @@
 //! ingestion (`arrow_bridge`), zero-copy NumPy <-> `LinearSpan` marshaling (`numpy_bridge`),
 //! GIL release around native Rust compute, and submodule registrations for
 //! `special`, `dist`, `linalg`, `formula`, `optim`, `infer`, `post`, `stats`, `reg`, `panel`,
-//! `tsa`, `learners`, `causal`, `survival`, `multivar`, and `bayes`.
+//! `tsa`, `learners`, `causal`, `survival`, `multivar`, `bayes`, and `survey`.
 
 #![deny(unsafe_code)]
 #![cfg_attr(
@@ -38,6 +38,7 @@ mod reg;
 mod result_common;
 mod special;
 mod stats;
+mod survey;
 mod survival;
 mod tsa;
 
@@ -434,5 +435,6 @@ fn _core(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     survival::register(py, m)?;
     multivar::register(py, m)?;
     bayes::register(py, m)?;
+    survey::register(py, m)?;
     Ok(())
 }

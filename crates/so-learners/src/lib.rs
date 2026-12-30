@@ -25,6 +25,7 @@ pub(crate) mod arbor;
 pub mod forest;
 pub mod gbdt;
 pub mod grf;
+pub mod isotonic;
 pub mod linear_learners;
 pub mod shap;
 pub mod survival_gbdt;
@@ -42,6 +43,10 @@ pub use gbdt::{
 };
 pub use grf::{
     GrfCausalForest, GrfConfig, GrfIvForest, GrfPrediction, GrfQuantileForest, GrfRegressionForest,
+};
+pub use isotonic::{
+    IsotonicCalibrator, IsotonicConfig, IsotonicConfigBuilder, IsotonicDirection,
+    IsotonicOutOfBounds, IsotonicRegression,
 };
 pub use linear_learners::{
     ElasticNetLearner, FittedElasticNet, FittedPenalizedLogit, FittedRidge,

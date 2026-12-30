@@ -25,6 +25,7 @@
 pub mod betareg;
 pub mod diagnostics;
 pub mod discrete;
+pub mod gam;
 pub mod gee;
 pub mod glm;
 pub mod linear;
@@ -50,6 +51,13 @@ pub use discrete::{
     OrderedFit, OrderedLink, OrderedModel, ProbitModel, TobitFit, TobitModel, ZeroInflatedFit,
     ZeroInflatedKind, ZeroInflatedModel,
 };
+pub use gam::{
+    BamConfig, BamConfigBuilder, BamFit, BamModel, FittedCyclicCubic, FittedPSpline,
+    FittedSmoothBlock, FittedSmoothKind, FittedTensorMarginal, FittedTensorProduct,
+    FittedThinPlate, GamConfig, GamConfigBuilder, GamFit, GamFormulaSmooth, GamModel,
+    GamSmoothingMethod, GamSpec, GamSpecBuilder, GamTermPrediction, ParsedGamFormula, SmoothBasis,
+    SmoothTerm, SmoothTestRow, fit_smooth_block, parse_gam_formula,
+};
 pub use gee::{GeeConfig, GeeFit, GeeModel, WorkingCorrelation};
 pub use glm::{
     GlmConfig, GlmFamily, GlmFit, GlmLink, GlmModel, MarginalEffectKind, MarginalEffectsResult,
@@ -60,10 +68,14 @@ pub use linear::{
     RecursiveLs, RecursiveLsResult, RestrictedLsFit, RestrictedLsModel, RollingOls,
     RollingOlsConfig, RollingOlsResult, WlsModel, check_design_cr0_estimability,
 };
-pub use mixed::{GlmmConfig, GlmmFamily, GlmmFit, GlmmModel, LmmConfig, LmmFit, LmmModel};
+pub use mixed::{
+    DEFAULT_REPCA_TOL, GlmmApprox, GlmmConfig, GlmmConfigBuilder, GlmmFamily, GlmmFit, GlmmModel,
+    GlmmRandomTerm, GlmmSpec, GlmmSpecBuilder, LmmConfig, LmmConfigBuilder, LmmFit, LmmModel,
+    LmmSpec, LmmSpecBuilder, RandomCovStructure, RePcaReport, compute_re_pca,
+};
 pub use nonparametric::{
-    GamConfig, GamFit, GamModel, KernelReg, KernelRegFit, KernelRegKind, LowessResult,
-    SmoothKernel, SmoothingSpline, SmoothingSplineFit, lowess,
+    KernelReg, KernelRegFit, KernelRegKind, LowessResult, SmoothKernel, SmoothingSpline,
+    SmoothingSplineFit, lowess,
 };
 pub use penalized::{
     DebiasedLasso, DebiasedLassoConfig, DebiasedLassoFit, ElasticNetCvFit, ElasticNetModel,

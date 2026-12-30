@@ -1,25 +1,39 @@
+use std::f64::consts::PI;
 use std::hint::black_box;
 
 use so_autodiff::GraphBuilder;
 use so_bayes::{
     AdviConfig, AdviMode, BayesFamily, BayesFormulaConfig, BayesFormulaModel, BayesLinearConfig,
-    BhCalibrationConfig, ClosureLogDensity, CompiledBayesModel, LaplaceConfig, LooPitConfig,
-    MassMatrixKind, MclmcConfig, ModelBuilder, NutsConfig, PathfinderConfig, ReferenceMoments,
-    SbcConfig, SparseLaplaceConfig, WalnutsConfig, bayesian_linear_regression,
+    BhCalibrationConfig, ClosureLogDensity, CompiledBayesModel, ExactGp, ExactGpConfig, GpKernel,
+    HsgpConfig, HsgpKernel, HsgpModel, HsgpPriorSpec, LaplaceConfig, LooPitConfig, MarkovKernel1d,
+    MassMatrixKind, MclmcConfig, ModelBuilder, NutsConfig, PathfinderConfig, QuasiseparableGp1d,
+    QuasiseparableGp1dConfig, ReferenceMoments, SbcConfig, SparseGp, SparseGpConfig,
+    SparseGpMethod, SparseLaplaceConfig, WalnutsConfig, bayesian_linear_regression,
     ess_adjusted_bh_test, ess_adjusted_bh_test_from_draws, eval_marginal_laplace, fit_advi,
-    fit_laplace, fit_marginal_laplace, fit_pathfinder, hierarchical_normal_model, loo_pit,
-    loo_pit_continuous, loo_pit_discrete, loo_pit_discrete_cdf, r_hat, sample_mclmc, sample_nuts,
-    sample_walnuts, sbc_check, sbc_from_draws, sbc_from_ranks,
+    fit_laplace, fit_marginal_laplace, fit_pathfinder, hierarchical_normal_model,
+    hsgp_rq_spectral_density_quad, hsgp_spectral_density, loo_pit, loo_pit_continuous,
+    loo_pit_discrete, loo_pit_discrete_cdf, r_hat, sample_mclmc, sample_nuts, sample_walnuts,
+    sbc_check, sbc_from_draws, sbc_from_ranks,
 };
 use so_core::{OwnedColumn, SoRng, Table};
 use so_dist::{ContinuousDist, Normal};
-use so_linalg::Mat;
+use so_linalg::{Mat, MatRef, mat_ref_col_major, mat_ref_row_major, mat_to_row_major};
 use so_special::expit;
 
 use crate::harness::{BenchCaseResult, RunConfig, run_case};
 
 const CRATE_NAME: &str = "so-bayes";
 const BENCH_NAME: &str = "bayes_hot";
+
+fn mat_to_col_major(m: MatRef<'_, f64>) -> Vec<f64> {
+    let mut out = Vec::with_capacity(m.nrows() * m.ncols());
+    for j in 0..m.ncols() {
+        for i in 0..m.nrows() {
+            out.push(m[(i, j)]);
+        }
+    }
+    out
+}
 
 fn build_logistic_model(
     n: usize,
@@ -758,9 +772,527 @@ fn bench_calibration_suite(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, S
     )
 }
 
+fn make_gp_exact_data(n: usize, d: usize, seed: u64) -> (Mat<f64>, Vec<f64>, Vec<f64>) {
+    let mut rng = SoRng::seed(seed);
+    let x = Mat::from_fn(n, d, |_, _| 2.0 * rng.standard_normal());
+    let f_true: Vec<f64> = (0..n)
+        .map(|i| (0.9 * x[(i, 0)]).sin() + 0.5 * (0.7 * x[(i, 1)]).cos())
+        .collect();
+    let y: Vec<f64> = f_true
+        .iter()
+        .map(|&f| f + 0.2 * rng.standard_normal())
+        .collect();
+    (x, y, f_true)
+}
+
+fn bench_gp_exact_matern52_n500(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let (n, d, max_iter) = if cfg.quick {
+        (180, 2, 15)
+    } else {
+        (500, 2, 25)
+    };
+    let (x_mat, y, f_true) = make_gp_exact_data(n, d, 2101);
+    let x_col_buf = mat_to_col_major(x_mat.as_ref());
+    let x_col = mat_ref_col_major(&x_col_buf, n, d).map_err(|e| e.to_string())?;
+    let gp_cfg = ExactGpConfig {
+        kernel: GpKernel::matern52(1.0).scale(1.0),
+        noise_variance: 0.1,
+        max_iter,
+        ..ExactGpConfig::default()
+    };
+    let (warmup, iters) = if cfg.quick { (1, 3) } else { (1, 5) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "gp_exact_matern52_n500",
+        warmup,
+        iters,
+        || {
+            let fit = ExactGp::fit(black_box(x_col), black_box(&y), &gp_cfg)
+                .map_err(|e| e.to_string())?;
+            let pred = fit.predict(black_box(x_col)).map_err(|e| e.to_string())?;
+            let rmse = (pred
+                .mean
+                .iter()
+                .zip(f_true.iter())
+                .map(|(&p, &t)| (p - t) * (p - t))
+                .sum::<f64>()
+                / (n as f64))
+                .sqrt();
+            if !fit.log_marginal_likelihood.is_finite() || !rmse.is_finite() || rmse > 0.35 {
+                return Err(format!(
+                    "gp_exact_matern52_n500 failed: lml={}, rmse={rmse:.3e}",
+                    fit.log_marginal_likelihood
+                ));
+            }
+            Ok(Some(rmse))
+        },
+    )
+}
+
+fn bench_gp_exact_matern52_n500_row_major(
+    cfg: &RunConfig,
+) -> Result<Option<BenchCaseResult>, String> {
+    let (n, d, max_iter) = if cfg.quick {
+        (180, 2, 15)
+    } else {
+        (500, 2, 25)
+    };
+    let (x_mat, y, _) = make_gp_exact_data(n, d, 2101);
+    let x_row_buf = mat_to_row_major(x_mat.as_ref());
+    let x_row = mat_ref_row_major(&x_row_buf, n, d).map_err(|e| e.to_string())?;
+    let gp_cfg = ExactGpConfig {
+        kernel: GpKernel::matern52(1.0).scale(1.0),
+        noise_variance: 0.1,
+        max_iter,
+        ..ExactGpConfig::default()
+    };
+    let ref_fit = ExactGp::fit(x_mat.as_ref(), &y, &gp_cfg).map_err(|e| e.to_string())?;
+    let (warmup, iters) = if cfg.quick { (1, 3) } else { (1, 5) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "gp_exact_matern52_n500_row_major",
+        warmup,
+        iters,
+        || {
+            let fit = ExactGp::fit(black_box(x_row), black_box(&y), &gp_cfg)
+                .map_err(|e| e.to_string())?;
+            let diff = (fit.log_marginal_likelihood - ref_fit.log_marginal_likelihood).abs();
+            if !diff.is_finite() || diff > 1e-10 {
+                return Err(format!(
+                    "gp_exact_matern52_n500_row_major layout parity failed: diff={diff:.3e}"
+                ));
+            }
+            Ok(Some(diff))
+        },
+    )
+}
+
+fn make_gp_quasiseparable_data(n: usize, seed: u64) -> (Mat<f64>, Vec<f64>, Vec<f64>) {
+    let mut rng = SoRng::seed(seed);
+    let mut t = Vec::with_capacity(n);
+    let mut acc = 0.0_f64;
+    let step = 100.0 / (n as f64);
+    for _ in 0..n {
+        acc += step * (0.5 + rng.next_f64());
+        t.push(acc);
+    }
+    let f_true: Vec<f64> = t
+        .iter()
+        .map(|&ti| (0.25 * ti).sin() + 0.5 * (0.1 * ti).cos())
+        .collect();
+    let y: Vec<f64> = f_true
+        .iter()
+        .map(|&f| f + 0.25 * rng.standard_normal())
+        .collect();
+    let x = Mat::from_fn(n, 1, |i, _| t[i]);
+    (x, y, f_true)
+}
+
+fn bench_gp_quasiseparable_matern52_n50k(
+    cfg: &RunConfig,
+) -> Result<Option<BenchCaseResult>, String> {
+    let n = if cfg.quick { 10_000 } else { 50_000 };
+    let (x_mat, y, f_true) = make_gp_quasiseparable_data(n, 2202);
+    let x_col_buf = mat_to_col_major(x_mat.as_ref());
+    let x_col = mat_ref_col_major(&x_col_buf, n, 1).map_err(|e| e.to_string())?;
+    let q_cfg = QuasiseparableGp1dConfig {
+        kernel: MarkovKernel1d::matern52(1.0, 2.0),
+        noise_variance: 0.0625,
+        optimize_hyperparams: false,
+        optimize_noise: false,
+        ..QuasiseparableGp1dConfig::default()
+    };
+    let (warmup, iters) = if cfg.quick { (1, 3) } else { (1, 5) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "gp_quasiseparable_matern52_n50k",
+        warmup,
+        iters,
+        || {
+            let fit = QuasiseparableGp1d::fit_mat(black_box(x_col), black_box(&y), &q_cfg)
+                .map_err(|e| e.to_string())?;
+            let pred = fit
+                .predict_mat(black_box(x_col))
+                .map_err(|e| e.to_string())?;
+            let rmse = (pred
+                .mean
+                .iter()
+                .zip(f_true.iter())
+                .map(|(&p, &t)| (p - t) * (p - t))
+                .sum::<f64>()
+                / (n as f64))
+                .sqrt();
+            if !fit.log_marginal_likelihood.is_finite() || !rmse.is_finite() || rmse > 0.25 {
+                return Err(format!(
+                    "gp_quasiseparable_matern52_n50k failed: lml={}, rmse={rmse:.3e}",
+                    fit.log_marginal_likelihood
+                ));
+            }
+            Ok(Some(rmse))
+        },
+    )
+}
+
+fn bench_gp_quasiseparable_matern52_n50k_row_major(
+    cfg: &RunConfig,
+) -> Result<Option<BenchCaseResult>, String> {
+    let n = if cfg.quick { 10_000 } else { 50_000 };
+    let (x_mat, y, _) = make_gp_quasiseparable_data(n, 2202);
+    let x_row_buf = mat_to_row_major(x_mat.as_ref());
+    let x_row = mat_ref_row_major(&x_row_buf, n, 1).map_err(|e| e.to_string())?;
+    let q_cfg = QuasiseparableGp1dConfig {
+        kernel: MarkovKernel1d::matern52(1.0, 2.0),
+        noise_variance: 0.0625,
+        optimize_hyperparams: false,
+        optimize_noise: false,
+        ..QuasiseparableGp1dConfig::default()
+    };
+    let ref_fit =
+        QuasiseparableGp1d::fit_mat(x_mat.as_ref(), &y, &q_cfg).map_err(|e| e.to_string())?;
+    let (warmup, iters) = if cfg.quick { (1, 3) } else { (1, 5) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "gp_quasiseparable_matern52_n50k_row_major",
+        warmup,
+        iters,
+        || {
+            let fit = QuasiseparableGp1d::fit_mat(black_box(x_row), black_box(&y), &q_cfg)
+                .map_err(|e| e.to_string())?;
+            let diff = (fit.log_marginal_likelihood - ref_fit.log_marginal_likelihood).abs();
+            if !diff.is_finite() || diff > 1e-10 {
+                return Err(format!(
+                    "gp_quasiseparable_matern52_n50k_row_major layout parity failed: diff={diff:.3e}"
+                ));
+            }
+            Ok(Some(diff))
+        },
+    )
+}
+
+fn bench_gp_sparse_vfe_n10k_m100(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let (n, m, max_iter) = if cfg.quick {
+        (2_500, 50, 12)
+    } else {
+        (10_000, 100, 20)
+    };
+    let d = 2usize;
+    let (x_mat, y, f_true) = make_gp_exact_data(n, d, 2303);
+    let x_col_buf = mat_to_col_major(x_mat.as_ref());
+    let x_col = mat_ref_col_major(&x_col_buf, n, d).map_err(|e| e.to_string())?;
+    let sp_cfg = SparseGpConfig {
+        kernel: GpKernel::matern52(1.0).scale(1.0),
+        method: SparseGpMethod::Vfe,
+        n_inducing: m,
+        noise_variance: 0.1,
+        max_iter,
+        seed: 42,
+        ..SparseGpConfig::default()
+    };
+    let (warmup, iters) = if cfg.quick { (1, 3) } else { (1, 5) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "gp_sparse_vfe_n10k_m100",
+        warmup,
+        iters,
+        || {
+            let fit = SparseGp::fit(black_box(x_col), black_box(&y), &sp_cfg)
+                .map_err(|e| e.to_string())?;
+            let pred = fit.predict(black_box(x_col)).map_err(|e| e.to_string())?;
+            let rmse = (pred
+                .mean
+                .iter()
+                .zip(f_true.iter())
+                .map(|(&p, &t)| (p - t) * (p - t))
+                .sum::<f64>()
+                / (n as f64))
+                .sqrt();
+            if !fit.objective.is_finite() || !rmse.is_finite() || rmse > 0.35 {
+                return Err(format!(
+                    "gp_sparse_vfe_n10k_m100 failed: elbo={}, rmse={rmse:.3e}",
+                    fit.objective
+                ));
+            }
+            Ok(Some(rmse))
+        },
+    )
+}
+
+fn bench_gp_sparse_vfe_n10k_m100_row_major(
+    cfg: &RunConfig,
+) -> Result<Option<BenchCaseResult>, String> {
+    let (n, m, max_iter) = if cfg.quick {
+        (2_500, 50, 12)
+    } else {
+        (10_000, 100, 20)
+    };
+    let d = 2usize;
+    let (x_mat, y, _) = make_gp_exact_data(n, d, 2303);
+    let x_row_buf = mat_to_row_major(x_mat.as_ref());
+    let x_row = mat_ref_row_major(&x_row_buf, n, d).map_err(|e| e.to_string())?;
+    let sp_cfg = SparseGpConfig {
+        kernel: GpKernel::matern52(1.0).scale(1.0),
+        method: SparseGpMethod::Vfe,
+        n_inducing: m,
+        noise_variance: 0.1,
+        max_iter,
+        seed: 42,
+        ..SparseGpConfig::default()
+    };
+    let ref_fit = SparseGp::fit(x_mat.as_ref(), &y, &sp_cfg).map_err(|e| e.to_string())?;
+    let (warmup, iters) = if cfg.quick { (1, 3) } else { (1, 5) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "gp_sparse_vfe_n10k_m100_row_major",
+        warmup,
+        iters,
+        || {
+            let fit = SparseGp::fit(black_box(x_row), black_box(&y), &sp_cfg)
+                .map_err(|e| e.to_string())?;
+            let diff = (fit.objective - ref_fit.objective).abs();
+            if !diff.is_finite() || diff > 1e-10 {
+                return Err(format!(
+                    "gp_sparse_vfe_n10k_m100_row_major layout parity failed: diff={diff:.3e}"
+                ));
+            }
+            Ok(Some(diff))
+        },
+    )
+}
+
+fn make_hsgp_1d_data(n: usize, seed: u64) -> (Mat<f64>, Vec<f64>, Vec<f64>) {
+    let mut rng = SoRng::seed(seed);
+    let x = Mat::from_fn(n, 1, |i, _| {
+        -PI + 2.0 * PI * (i as f64) / ((n - 1).max(1) as f64)
+    });
+    let f_true: Vec<f64> = (0..n).map(|i| (1.2 * x[(i, 0)]).sin()).collect();
+    let y: Vec<f64> = f_true
+        .iter()
+        .map(|&f| f + 0.25 * rng.standard_normal())
+        .collect();
+    (x, y, f_true)
+}
+
+fn build_and_sample_hsgp_nuts(
+    x: MatRef<'_, f64>,
+    y: &[f64],
+    n_basis: usize,
+    nuts_cfg: &NutsConfig,
+) -> Result<(f64, Vec<f64>), String> {
+    let mut mb = ModelBuilder::new();
+    let gp_var = mb.half_normal("gp_var", 2.0).map_err(|e| e.to_string())?;
+    let gp_ls = mb.gamma("gp_ls", 3.0, 2.0).map_err(|e| e.to_string())?;
+    let sigma = mb.half_normal("sigma", 1.0).map_err(|e| e.to_string())?;
+    let spec = HsgpPriorSpec::isotropic(HsgpKernel::Matern52, n_basis, gp_var, gp_ls);
+    let hsgp = mb.add_hsgp("gp", x, &spec).map_err(|e| e.to_string())?;
+    mb.observe_hsgp_normal("y", &hsgp, None, sigma, y)
+        .map_err(|e| e.to_string())?;
+    for (j, &bj) in hsgp.beta.iter().enumerate() {
+        mb.deterministic(format!("beta[{j}]"), bj);
+    }
+    let model = mb.compile().map_err(|e| e.to_string())?;
+    let idata = sample_nuts(black_box(&model), nuts_cfg).map_err(|e| e.to_string())?;
+    let sig_flat = idata.param_flat("sigma").map_err(|e| e.to_string())?;
+    let sig_mean = sig_flat.iter().sum::<f64>() / (sig_flat.len() as f64);
+    let m = hsgp.basis.n_basis_total();
+    let mut beta_mean = Vec::with_capacity(m);
+    for j in 0..m {
+        let draws = idata
+            .param_flat(&format!("beta[{j}]"))
+            .map_err(|e| e.to_string())?;
+        beta_mean.push(draws.iter().sum::<f64>() / (draws.len() as f64));
+    }
+    let phi = hsgp.basis.phi();
+    let n = x.nrows();
+    let mut f_hat = vec![0.0_f64; n];
+    for i in 0..n {
+        let mut s = 0.0_f64;
+        for j in 0..m {
+            s += phi[(i, j)] * beta_mean[j];
+        }
+        f_hat[i] = s;
+    }
+    Ok((sig_mean, f_hat))
+}
+
+fn bench_hsgp_nuts_1d_n1k(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let (n, n_basis, n_chains, n_warmup, n_draws) = if cfg.quick {
+        (300, 14, 2, 100, 100)
+    } else {
+        (1_000, 20, 2, 150, 150)
+    };
+    let (x_mat, y, f_true) = make_hsgp_1d_data(n, 2404);
+    let x_col_buf = mat_to_col_major(x_mat.as_ref());
+    let x_col = mat_ref_col_major(&x_col_buf, n, 1).map_err(|e| e.to_string())?;
+    let nuts_cfg = NutsConfig {
+        n_chains,
+        n_warmup,
+        n_draws,
+        target_accept: 0.88,
+        max_treedepth: 7,
+        compute_log_lik: false,
+        seed: 42,
+        ..NutsConfig::default()
+    };
+    let (warmup, iters) = if cfg.quick { (1, 2) } else { (1, 3) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "hsgp_nuts_1d_n1k",
+        warmup,
+        iters,
+        || {
+            let (sig_mean, f_hat) =
+                build_and_sample_hsgp_nuts(black_box(x_col), black_box(&y), n_basis, &nuts_cfg)?;
+            let rmse = (f_hat
+                .iter()
+                .zip(f_true.iter())
+                .map(|(&p, &t)| (p - t) * (p - t))
+                .sum::<f64>()
+                / (n as f64))
+                .sqrt();
+            if !sig_mean.is_finite() || !rmse.is_finite() || rmse > 0.25 {
+                return Err(format!(
+                    "hsgp_nuts_1d_n1k failed: sigma={sig_mean:.3}, rmse={rmse:.3e}"
+                ));
+            }
+            Ok(Some(rmse))
+        },
+    )
+}
+
+fn bench_hsgp_nuts_1d_n1k_row_major(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let (n, n_basis, n_chains, n_warmup, n_draws) = if cfg.quick {
+        (300, 14, 2, 100, 100)
+    } else {
+        (1_000, 20, 2, 150, 150)
+    };
+    let (x_mat, y, _) = make_hsgp_1d_data(n, 2404);
+    let x_row_buf = mat_to_row_major(x_mat.as_ref());
+    let x_row = mat_ref_row_major(&x_row_buf, n, 1).map_err(|e| e.to_string())?;
+    let nuts_cfg = NutsConfig {
+        n_chains,
+        n_warmup,
+        n_draws,
+        target_accept: 0.88,
+        max_treedepth: 7,
+        compute_log_lik: false,
+        seed: 42,
+        ..NutsConfig::default()
+    };
+    let (ref_sig, _) = build_and_sample_hsgp_nuts(x_mat.as_ref(), &y, n_basis, &nuts_cfg)?;
+    let (warmup, iters) = if cfg.quick { (1, 2) } else { (1, 3) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "hsgp_nuts_1d_n1k_row_major",
+        warmup,
+        iters,
+        || {
+            let (sig_mean, _) =
+                build_and_sample_hsgp_nuts(black_box(x_row), black_box(&y), n_basis, &nuts_cfg)?;
+            let diff = (sig_mean - ref_sig).abs();
+            if !diff.is_finite() || diff > 1e-10 {
+                return Err(format!(
+                    "hsgp_nuts_1d_n1k_row_major layout parity failed: diff={diff:.3e}"
+                ));
+            }
+            Ok(Some(diff))
+        },
+    )
+}
+
+fn bench_hsgp_standalone_spectral_n500(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let (n, n_basis, max_iter) = if cfg.quick {
+        (200, 16, 15)
+    } else {
+        (500, 24, 25)
+    };
+    let (x_mat, y, f_true) = make_hsgp_1d_data(n, 2505);
+    let h_cfg = HsgpConfig {
+        kernel: HsgpKernel::RationalQuadratic,
+        n_basis: vec![n_basis],
+        variance: 1.0,
+        length_scales: vec![1.0],
+        alpha: 2.0,
+        noise_variance: 0.1,
+        max_iter,
+        ..HsgpConfig::default()
+    };
+    let (warmup, iters) = if cfg.quick { (1, 3) } else { (1, 5) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "hsgp_standalone_spectral_n500",
+        warmup,
+        iters,
+        || {
+            let s_bessel = hsgp_spectral_density(
+                HsgpKernel::RationalQuadratic,
+                black_box(&[1.25]),
+                1.5,
+                &[0.9],
+                Some(2.0),
+            )
+            .map_err(|e| e.to_string())?;
+            let s_quad = hsgp_rq_spectral_density_quad(black_box(&[1.25]), 1.5, &[0.9], 2.0)
+                .map_err(|e| e.to_string())?;
+            let spec_rel = (s_quad - s_bessel).abs() / s_bessel.abs().max(1e-300);
+
+            let fit = HsgpModel::fit(black_box(x_mat.as_ref()), black_box(&y), &h_cfg)
+                .map_err(|e| e.to_string())?;
+            let pred = fit
+                .predict(black_box(x_mat.as_ref()))
+                .map_err(|e| e.to_string())?;
+            let rmse = (pred
+                .mean
+                .iter()
+                .zip(f_true.iter())
+                .map(|(&p, &t)| (p - t) * (p - t))
+                .sum::<f64>()
+                / (n as f64))
+                .sqrt();
+            if !fit.log_marginal_likelihood.is_finite()
+                || !spec_rel.is_finite()
+                || spec_rel > 1e-12
+                || !rmse.is_finite()
+                || rmse > 0.25
+            {
+                return Err(format!(
+                    "hsgp_standalone_spectral_n500 failed: spec_rel={spec_rel:.3e}, rmse={rmse:.3e}"
+                ));
+            }
+            Ok(Some(rmse))
+        },
+    )
+}
+
 pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
     type CaseFn = fn(&RunConfig) -> Result<Option<BenchCaseResult>, String>;
-    let cases: [CaseFn; 12] = [
+    let cases: [CaseFn; 21] = [
         bench_nuts_linear_regression,
         bench_nuts_eight_schools_ncp,
         bench_nuts_logreg_fisher_diag,
@@ -773,6 +1305,15 @@ pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
         bench_sparse_marginal_laplace_ar1,
         bench_bayes_formula_model,
         bench_calibration_suite,
+        bench_gp_exact_matern52_n500,
+        bench_gp_exact_matern52_n500_row_major,
+        bench_gp_quasiseparable_matern52_n50k,
+        bench_gp_quasiseparable_matern52_n50k_row_major,
+        bench_gp_sparse_vfe_n10k_m100,
+        bench_gp_sparse_vfe_n10k_m100_row_major,
+        bench_hsgp_nuts_1d_n1k,
+        bench_hsgp_nuts_1d_n1k_row_major,
+        bench_hsgp_standalone_spectral_n500,
     ];
     let mut results = Vec::with_capacity(cases.len());
     for func in cases {

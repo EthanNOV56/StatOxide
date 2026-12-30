@@ -14,26 +14,33 @@ use numpy::{PyArray1, PyArray2, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyIterator, PyList};
-use so_core::{HacKernel, MissingPolicy, ModelColumn, Table, VcovKind, WeightKind};
+use so_core::{
+    ConfigBuilder, FitDiagnostics, HacKernel, MissingPolicy, ModelColumn, SummaryTable, Table,
+    TabularFit, VcovKind, WeightKind,
+};
 use so_formula::Formula;
 use so_linalg::{Mat, MatRef, col_to_vec};
 use so_optim::{CoordinateDescentConfig, GramSufficientStats, IpmConfig, OptimConfig};
 use so_reg::{
-    BetaLink, BetaRegConfig, BetaRegModel, BinaryChoiceFit, ClusterSpec, DebiasedLasso,
-    DebiasedLassoConfig, DiscreteConfig, ElasticNetModel, GamConfig, GamModel, GeeConfig, GeeModel,
-    GlmConfig, GlmFamily, GlmFit, GlmLink, GlmModel, GlmmConfig, GlmmFamily, GlmmModel, GlsModel,
-    GlsarModel, HeckmanTwoStep, HurdleKind, HurdleModel, KernelReg, KernelRegKind, LinearFit,
-    LinearPrediction, LmFTestResult, LmmConfig, LmmModel, LogitModel, MarginalEffectsResult,
-    MmEstimator, MultinomialLogit, NegBinModel, OlsModel, OrderedLink, OrderedModel,
-    PenalizedLogitConfig, PenalizedLogitModel, ProbitModel, QuantRegConfig, QuantRegFit,
-    QuantRegModel, QuantRegSeMethod, RecursiveLs, RestrictedLsModel, RidgeCvCriterion, RidgeModel,
-    RlmConfig, RlmCovType, RlmFit, RlmModel, RobustNorm, RollingOls, RollingOlsConfig,
-    ScaleEstimator, ScaleMethod, SmoothKernel, SmoothingSpline, TobitModel, VcovRequest,
-    WildBootstrapConfig, WildBootstrapWeight, WlsModel, WorkingCorrelation, ZeroInflatedFit,
-    ZeroInflatedKind, ZeroInflatedModel,
+    BamConfig, BamFit, BamModel, BetaLink, BetaRegConfig, BetaRegModel, BinaryChoiceFit,
+    ClusterSpec, DebiasedLasso, DebiasedLassoConfig, DiscreteConfig, ElasticNetModel, GamConfig,
+    GamFit, GamModel, GamSmoothingMethod, GamSpec, GamTermPrediction, GeeConfig, GeeModel,
+    GlmConfig, GlmFamily, GlmFit, GlmLink, GlmModel, GlmmApprox, GlmmConfig, GlmmFamily, GlmmFit,
+    GlmmModel, GlmmRandomTerm, GlmmSpec, GlsModel, GlsarModel, HeckmanTwoStep, HurdleKind,
+    HurdleModel, KernelReg, KernelRegKind, LinearFit, LinearPrediction, LmFTestResult, LmmConfig,
+    LmmFit, LmmModel, LmmSpec, LogitModel, MarginalEffectsResult, MmEstimator, MultinomialLogit,
+    NegBinModel, OlsModel, OrderedLink, OrderedModel, PenalizedLogitConfig, PenalizedLogitModel,
+    ProbitModel, QuantRegConfig, QuantRegFit, QuantRegModel, QuantRegSeMethod, RandomCovStructure,
+    RePcaReport, RecursiveLs, RestrictedLsModel, RidgeCvCriterion, RidgeModel, RlmConfig,
+    RlmCovType, RlmFit, RlmModel, RobustNorm, RollingOls, RollingOlsConfig, ScaleEstimator,
+    ScaleMethod, SmoothBasis, SmoothKernel, SmoothTerm, SmoothTestRow, SmoothingSpline, TobitModel,
+    VcovRequest, WildBootstrapConfig, WildBootstrapWeight, WlsModel, WorkingCorrelation,
+    ZeroInflatedFit, ZeroInflatedKind, ZeroInflatedModel,
+    parse_gam_formula as core_parse_gam_formula,
 };
 
 use crate::arrow_bridge::extract_table;
+use crate::infer::{PyEstimateVec, PySample};
 use crate::numpy_bridge::{
     Array1F64, Array2F64, extract_bool_vec, extract_cluster_ways, extract_design_2d,
     extract_usize_vec, is_tabular_object, mat_to_pyarray2, vec_bool_to_pyarray1,
@@ -41,7 +48,8 @@ use crate::numpy_bridge::{
 };
 use crate::result_common::{
     ParsedVcovOverride, PyReadonlyMapping, PyRichFit, PySummaryTable, compute_confint_matrix,
-    extract_opt_u64_no_bool, extract_opt_usize_no_bool, mapping_contains, mapping_get,
+    dict_to_pandas, dict_to_polars, extract_opt_f64_no_bool_py, extract_opt_u64_no_bool,
+    extract_opt_usize_no_bool, extract_opt_usize_no_bool_py, mapping_contains, mapping_get,
     mapping_getitem, mapping_items, mapping_iter, mapping_keys, mapping_len, mapping_values,
     predictor_only_encoding, weight_kind_label,
 };
@@ -257,12 +265,454 @@ fn parse_scale_estimator(name: &str) -> PyResult<ScaleEstimator> {
 
 fn parse_glmm_family(name: &str) -> PyResult<GlmmFamily> {
     match name.to_ascii_lowercase().as_str() {
+        "gaussian" | "normal" => Ok(GlmmFamily::Gaussian),
         "binomial" | "bernoulli" => Ok(GlmmFamily::Binomial),
         "poisson" => Ok(GlmmFamily::Poisson),
+        "negbin2" | "nbinom2" | "negative_binomial" | "negbin" => Ok(GlmmFamily::NegBin2),
+        "negbin1" | "nbinom1" => Ok(GlmmFamily::NegBin1),
+        "gamma" => Ok(GlmmFamily::Gamma),
+        "beta" => Ok(GlmmFamily::Beta),
         other => Err(PyValueError::new_err(format!(
-            "invalid GLMM family `{other}` (expected 'binomial' or 'poisson')"
+            "invalid GLMM family `{other}` (expected 'gaussian', 'binomial', 'poisson', 'negbin2', 'negbin1', 'gamma', or 'beta')"
         ))),
     }
+}
+
+fn glmm_family_str(family: GlmmFamily) -> &'static str {
+    match family {
+        GlmmFamily::Gaussian => "gaussian",
+        GlmmFamily::Binomial => "binomial",
+        GlmmFamily::Poisson => "poisson",
+        GlmmFamily::NegBin2 => "negbin2",
+        GlmmFamily::NegBin1 => "negbin1",
+        GlmmFamily::Gamma => "gamma",
+        GlmmFamily::Beta => "beta",
+    }
+}
+
+fn parse_gam_smoothing_method(name: &str) -> PyResult<GamSmoothingMethod> {
+    match name.to_ascii_lowercase().as_str() {
+        "reml" => Ok(GamSmoothingMethod::Reml),
+        "ml" => Ok(GamSmoothingMethod::Ml),
+        "gcv" => Ok(GamSmoothingMethod::Gcv),
+        "ubre" | "cp" => Ok(GamSmoothingMethod::Ubre),
+        "fixed" => Ok(GamSmoothingMethod::Fixed),
+        other => Err(PyValueError::new_err(format!(
+            "invalid GAM smoothing method `{other}` (expected 'reml', 'ml', 'gcv', 'ubre', or 'fixed')"
+        ))),
+    }
+}
+
+fn gam_smoothing_method_str(method: GamSmoothingMethod) -> &'static str {
+    match method {
+        GamSmoothingMethod::Gcv => "gcv",
+        GamSmoothingMethod::Ubre => "ubre",
+        GamSmoothingMethod::Reml => "reml",
+        GamSmoothingMethod::Ml => "ml",
+        GamSmoothingMethod::Fixed => "fixed",
+    }
+}
+
+fn parse_random_cov_structure(
+    name: &str,
+    rank: Option<usize>,
+    heterogeneous: bool,
+) -> PyResult<RandomCovStructure> {
+    match name.to_ascii_lowercase().as_str() {
+        "unstructured" | "us" => Ok(RandomCovStructure::Unstructured),
+        "diagonal" | "diag" => Ok(RandomCovStructure::Diagonal),
+        "compound_symmetry" | "compound-symmetry" | "cs" => {
+            Ok(RandomCovStructure::CompoundSymmetry { heterogeneous })
+        }
+        "cs_het" | "compound_symmetry_het" | "compound-symmetry-het" => {
+            Ok(RandomCovStructure::CompoundSymmetry {
+                heterogeneous: true,
+            })
+        }
+        "ar1" | "ar(1)" => Ok(RandomCovStructure::Ar1),
+        "ou" | "ornstein_uhlenbeck" | "ornstein-uhlenbeck" => {
+            Ok(RandomCovStructure::OrnsteinUhlenbeck)
+        }
+        "toeplitz" | "toep" => Ok(RandomCovStructure::Toeplitz),
+        "reduced_rank" | "reduced-rank" | "rr" | "factor" => {
+            let r = rank.ok_or_else(|| {
+                PyValueError::new_err("cov_structure='reduced_rank' requires `rank` (>= 1)")
+            })?;
+            Ok(RandomCovStructure::ReducedRank { rank: r })
+        }
+        other => Err(PyValueError::new_err(format!(
+            "invalid cov_structure `{other}` (expected 'unstructured', 'diagonal', 'compound_symmetry', 'ar1', 'ou', 'toeplitz', or 'reduced_rank')"
+        ))),
+    }
+}
+
+fn random_cov_structure_str(cov: RandomCovStructure) -> &'static str {
+    match cov {
+        RandomCovStructure::Unstructured => "unstructured",
+        RandomCovStructure::Diagonal => "diagonal",
+        RandomCovStructure::CompoundSymmetry {
+            heterogeneous: false,
+        } => "compound_symmetry",
+        RandomCovStructure::CompoundSymmetry {
+            heterogeneous: true,
+        } => "compound_symmetry_het",
+        RandomCovStructure::Ar1 => "ar1",
+        RandomCovStructure::OrnsteinUhlenbeck => "ornstein_uhlenbeck",
+        RandomCovStructure::Toeplitz => "toeplitz",
+        RandomCovStructure::ReducedRank { .. } => "reduced_rank",
+    }
+}
+
+fn parse_glmm_approx(approx: Option<&str>, n_agq: usize) -> PyResult<GlmmApprox> {
+    match approx.map(str::to_ascii_lowercase).as_deref() {
+        Some("laplace") => Ok(GlmmApprox::Laplace),
+        Some("aghq" | "agq") => Ok(GlmmApprox::Aghq { n_agq }),
+        Some(other) => Err(PyValueError::new_err(format!(
+            "invalid GLMM approx `{other}` (expected 'laplace' or 'aghq')"
+        ))),
+        None => {
+            if n_agq <= 1 {
+                Ok(GlmmApprox::Laplace)
+            } else {
+                Ok(GlmmApprox::Aghq { n_agq })
+            }
+        }
+    }
+}
+
+fn glmm_approx_str(approx: GlmmApprox) -> &'static str {
+    match approx {
+        GlmmApprox::Laplace => "laplace",
+        GlmmApprox::Aghq { .. } => "aghq",
+    }
+}
+
+fn repca_to_pydict<'py>(py: Python<'py>, rep: RePcaReport) -> PyResult<Bound<'py, PyDict>> {
+    let out = PyDict::new(py);
+    out.set_item(
+        "singular_values",
+        vec_f64_to_pyarray1(py, rep.singular_values),
+    )?;
+    out.set_item("sdev", vec_f64_to_pyarray1(py, rep.sdev))?;
+    out.set_item("prop_variance", vec_f64_to_pyarray1(py, rep.prop_variance))?;
+    out.set_item("cum_variance", vec_f64_to_pyarray1(py, rep.cum_variance))?;
+    out.set_item("effective_rank", rep.effective_rank)?;
+    out.set_item("is_singular", rep.is_singular)?;
+    out.set_item("tol", rep.tol)?;
+    Ok(out)
+}
+
+fn smooth_tests_to_pylist<'py>(
+    py: Python<'py>,
+    rows: &[SmoothTestRow],
+) -> PyResult<Bound<'py, PyList>> {
+    let list = PyList::empty(py);
+    for row in rows {
+        let d = PyDict::new(py);
+        d.set_item("term_label", &row.term_label)?;
+        d.set_item("edf", row.edf)?;
+        d.set_item("ref_df", row.ref_df)?;
+        d.set_item("stat", row.stat)?;
+        d.set_item("p_value", row.p_value)?;
+        d.set_item("is_f_test", row.is_f_test)?;
+        list.append(d)?;
+    }
+    Ok(list)
+}
+
+fn term_preds_to_pylist<'py>(
+    py: Python<'py>,
+    preds: Vec<GamTermPrediction>,
+) -> PyResult<Bound<'py, PyList>> {
+    let list = PyList::empty(py);
+    for tp in preds {
+        let d = PyDict::new(py);
+        d.set_item("term_label", tp.term_label)?;
+        d.set_item("fit", vec_f64_to_pyarray1(py, tp.fit))?;
+        d.set_item("std_errors", vec_f64_to_pyarray1(py, tp.std_errors))?;
+        list.append(d)?;
+    }
+    Ok(list)
+}
+
+fn smooth_basis_to_pydict<'py>(
+    py: Python<'py>,
+    basis: &SmoothBasis,
+) -> PyResult<Bound<'py, PyDict>> {
+    let out = PyDict::new(py);
+    match basis {
+        SmoothBasis::PSpline {
+            n_basis,
+            degree,
+            pen_order,
+        } => {
+            out.set_item("basis", "ps")?;
+            out.set_item("n_basis", *n_basis)?;
+            out.set_item("degree", *degree)?;
+            out.set_item("pen_order", *pen_order)?;
+        }
+        SmoothBasis::ThinPlate { k, m, max_knots } => {
+            out.set_item("basis", "tp")?;
+            out.set_item("k", *k)?;
+            out.set_item("m", *m)?;
+            out.set_item("max_knots", *max_knots)?;
+        }
+        SmoothBasis::CyclicCubic { k } => {
+            out.set_item("basis", "cc")?;
+            out.set_item("k", *k)?;
+        }
+        SmoothBasis::TensorProduct {
+            marginals,
+            interaction_only,
+        } => {
+            out.set_item("basis", if *interaction_only { "ti" } else { "te" })?;
+            out.set_item("interaction_only", *interaction_only)?;
+            let mlist = PyList::empty(py);
+            for marg in marginals {
+                mlist.append(smooth_basis_to_pydict(py, marg)?)?;
+            }
+            out.set_item("marginals", mlist)?;
+        }
+        SmoothBasis::Adaptive { k, penalty_basis_k } => {
+            out.set_item("basis", "ad")?;
+            out.set_item("k", *k)?;
+            out.set_item("penalty_basis_k", *penalty_basis_k)?;
+        }
+    }
+    Ok(out)
+}
+
+fn parse_smooth_basis_dict(dict: &Bound<'_, PyDict>, n_cols_hint: usize) -> PyResult<SmoothBasis> {
+    let kind_str: String = match dict.get_item("basis")? {
+        Some(v) => v.extract::<String>()?,
+        None => "ps".to_owned(),
+    };
+    match kind_str.to_ascii_lowercase().as_str() {
+        "ps" | "p_spline" | "pspline" | "s" => {
+            let n_basis: usize = match dict.get_item("n_basis")? {
+                Some(v) => v.extract()?,
+                None => match dict.get_item("k")? {
+                    Some(v) => v.extract()?,
+                    None => 10,
+                },
+            };
+            let degree: usize = match dict.get_item("degree")? {
+                Some(v) => v.extract()?,
+                None => 3,
+            };
+            let pen_order: usize = match dict.get_item("pen_order")? {
+                Some(v) => v.extract()?,
+                None => match dict.get_item("m")? {
+                    Some(v) => v.extract()?,
+                    None => 2,
+                },
+            };
+            Ok(SmoothBasis::PSpline {
+                n_basis,
+                degree,
+                pen_order,
+            })
+        }
+        "tp" | "thin_plate" | "tprs" => {
+            let default_k = if n_cols_hint >= 2 { 30 } else { 10 };
+            let k: usize = match dict.get_item("k")? {
+                Some(v) => v.extract()?,
+                None => default_k,
+            };
+            let m: Option<usize> = match dict.get_item("m")? {
+                Some(v) if !v.is_none() => Some(v.extract()?),
+                _ => None,
+            };
+            let max_knots: usize = match dict.get_item("max_knots")? {
+                Some(v) => v.extract()?,
+                None => 2000,
+            };
+            Ok(SmoothBasis::ThinPlate { k, m, max_knots })
+        }
+        "cc" | "cyclic_cubic" | "cyclic" => {
+            let k: usize = match dict.get_item("k")? {
+                Some(v) => v.extract()?,
+                None => 10,
+            };
+            Ok(SmoothBasis::CyclicCubic { k })
+        }
+        "te" | "tensor_product" | "ti" | "tensor_interaction" => {
+            let default_inter = matches!(
+                kind_str.to_ascii_lowercase().as_str(),
+                "ti" | "tensor_interaction"
+            );
+            let interaction_only: bool = match dict.get_item("interaction_only")? {
+                Some(v) => v.extract()?,
+                None => default_inter,
+            };
+            let marginals: Vec<SmoothBasis> = match dict.get_item("marginals")? {
+                Some(m_obj) if !m_obj.is_none() => {
+                    let mut out = Vec::new();
+                    for item in m_obj.try_iter()? {
+                        let elem = item?;
+                        let sub_dict = elem.cast::<PyDict>().map_err(|_| {
+                            PyTypeError::new_err("tensor product marginals must be dicts")
+                        })?;
+                        out.push(parse_smooth_basis_dict(sub_dict, 1)?);
+                    }
+                    out
+                }
+                _ => {
+                    let k: usize = match dict.get_item("k")? {
+                        Some(v) => v.extract()?,
+                        None => 6,
+                    };
+                    let m_count = n_cols_hint.max(2);
+                    (0..m_count).map(|_| SmoothBasis::thin_plate(k)).collect()
+                }
+            };
+            Ok(SmoothBasis::TensorProduct {
+                marginals,
+                interaction_only,
+            })
+        }
+        "ad" | "adaptive" => {
+            let k: usize = match dict.get_item("k")? {
+                Some(v) => v.extract()?,
+                None => 15,
+            };
+            let penalty_basis_k: usize = match dict.get_item("penalty_basis_k")? {
+                Some(v) => v.extract()?,
+                None => match dict.get_item("m")? {
+                    Some(v) => v.extract()?,
+                    None => 5,
+                },
+            };
+            Ok(SmoothBasis::Adaptive { k, penalty_basis_k })
+        }
+        other => Err(PyValueError::new_err(format!(
+            "invalid smooth basis `{other}` (expected 'ps', 'tp', 'cc', 'te', 'ti', or 'ad')"
+        ))),
+    }
+}
+
+fn parse_smooth_terms(obj: &Bound<'_, PyAny>) -> PyResult<Vec<SmoothTerm>> {
+    let iter = obj.try_iter().map_err(|_| {
+        PyTypeError::new_err("`smooth_terms` must be a sequence of smooth term dicts")
+    })?;
+    let mut terms = Vec::new();
+    for (idx, item) in iter.enumerate() {
+        let elem = item?;
+        let dict = elem
+            .cast::<PyDict>()
+            .map_err(|_| PyTypeError::new_err("each entry in `smooth_terms` must be a dict"))?;
+        let cols: Vec<usize> = match dict.get_item("cols")? {
+            Some(c_obj) => {
+                if let Ok(single) = c_obj.extract::<usize>() {
+                    vec![single]
+                } else {
+                    extract_usize_vec(&c_obj)?
+                }
+            }
+            None => match dict.get_item("col_indices")? {
+                Some(c_obj) => extract_usize_vec(&c_obj)?,
+                None => vec![idx],
+            },
+        };
+        let basis = parse_smooth_basis_dict(dict, cols.len())?;
+        let label: String = match dict.get_item("label")? {
+            Some(v) if !v.is_none() => v.extract()?,
+            _ => format!("s(x{})", cols.first().copied().unwrap_or(idx)),
+        };
+        let mut term = SmoothTerm::new(label, basis, cols);
+        if let Some(sp) = dict.get_item("scale_penalty")? {
+            term.scale_penalty = sp.extract::<bool>()?;
+        }
+        terms.push(term);
+    }
+    Ok(terms)
+}
+
+fn extract_smooth_mat_f64(obj: &Bound<'_, PyAny>, n_obs: Option<usize>) -> PyResult<Mat<f64>> {
+    if let Ok(arr2) = Array2F64::extract(obj) {
+        return Ok(arr2.as_mat_ref()?.to_owned_mat());
+    }
+    if let Ok(arr1) = Array1F64::extract(obj) {
+        let s = arr1.as_slice()?;
+        return Ok(Mat::from_fn(s.len(), 1, |i, _| s[i]));
+    }
+    let cols = extract_smooth_matrix(obj, n_obs, None)?;
+    let s = cols.len();
+    let n = cols.first().map_or(0, Vec::len);
+    for (j, c) in cols.iter().enumerate() {
+        if c.len() != n {
+            return Err(PyValueError::new_err(format!(
+                "smooth covariate column {j} length {} does not match {n}",
+                c.len()
+            )));
+        }
+    }
+    Ok(Mat::from_fn(n, s, |i, j| cols[j][i]))
+}
+
+fn tabular_fit_tidy<'py, T: TabularFit>(
+    fit: &T,
+    py: Python<'py>,
+    conf_int: bool,
+    level: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let rows = fit.coefficient_rows();
+    let n = rows.len();
+    let mut terms = Vec::with_capacity(n);
+    let mut est = Vec::with_capacity(n);
+    let mut se = Vec::with_capacity(n);
+    let mut stat = Vec::with_capacity(n);
+    let mut pval = Vec::with_capacity(n);
+    for r in &rows {
+        terms.push(r.name.clone());
+        est.push(r.estimate);
+        se.push(r.std_error);
+        stat.push(r.statistic);
+        pval.push(r.p_value);
+    }
+    let out = PyDict::new(py);
+    out.set_item("term", terms)?;
+    out.set_item("estimate", vec_f64_to_pyarray1(py, est.clone()))?;
+    out.set_item("std_error", vec_f64_to_pyarray1(py, se.clone()))?;
+    out.set_item("statistic", vec_f64_to_pyarray1(py, stat))?;
+    out.set_item("p_value", vec_f64_to_pyarray1(py, pval))?;
+    if conf_int {
+        let d = fit.fit_diagnostics();
+        let df_t = if d.df_resid.is_finite() && d.df_resid > 0.0 {
+            Some(d.df_resid)
+        } else {
+            None
+        };
+        let ci = compute_confint_matrix(&est, &se, df_t, level).map_err(so_err_to_py)?;
+        let lo: Vec<f64> = (0..n).map(|j| ci[(j, 0)]).collect();
+        let hi: Vec<f64> = (0..n).map(|j| ci[(j, 1)]).collect();
+        out.set_item("conf_low", vec_f64_to_pyarray1(py, lo))?;
+        out.set_item("conf_high", vec_f64_to_pyarray1(py, hi))?;
+    }
+    Ok(out)
+}
+
+fn tabular_fit_glance<'py, T: TabularFit>(
+    fit: &T,
+    py: Python<'py>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = fit.fit_diagnostics();
+    let out = PyDict::new(py);
+    out.set_item("n_obs", d.n_obs)?;
+    out.set_item("df_model", d.df_model)?;
+    out.set_item("df_resid", d.df_resid)?;
+    out.set_item("log_likelihood", d.log_likelihood)?;
+    out.set_item("aic", d.aic)?;
+    out.set_item("bic", d.bic)?;
+    out.set_item("r_squared", d.r_squared)?;
+    out.set_item("adj_r_squared", d.adj_r_squared)?;
+    out.set_item("converged", d.converged)?;
+    out.set_item("iterations", d.iterations)?;
+    out.set_item("weight_kind", weight_kind_label(d.weight_kind))?;
+    out.set_item("n_raw", d.n_raw)?;
+    out.set_item("n_active", d.n_active)?;
+    out.set_item("n_eff", d.n_eff)?;
+    Ok(out)
 }
 
 fn parse_ridge_criterion(name: &str) -> PyResult<RidgeCvCriterion> {
@@ -4152,21 +4602,479 @@ fn fit_quantreg<'py>(
 }
 
 // ============================================================================
-// 6. Mixed-effects models (LMM & GLMM)
+// 6. Mixed-effects models (LMM & GLMM — Frozen Rich Handles + Read-Only Mapping)
 // ============================================================================
 
-/// Fit Linear Mixed-Effects Model (LMM) via Bates-Machler-Bolker-Walker profiled REML or ML.
+const LMM_RESULT_KEYS: &[&str] = &[
+    "beta",
+    "vcov_beta",
+    "std_errors",
+    "t_values",
+    "p_values",
+    "conf_int",
+    "random_cov",
+    "lambda_rel",
+    "cov_structure",
+    "sigma2",
+    "theta",
+    "blups",
+    "group_ids",
+    "fitted_fixed",
+    "fitted_conditional",
+    "log_likelihood",
+    "deviance",
+    "reml",
+    "aic",
+    "bic",
+    "icc",
+    "r2_marginal",
+    "r2_conditional",
+    "n_obs",
+    "n_groups",
+    "converged",
+    "col_names",
+    "summary",
+];
+
+/// Frozen rich result handle for Linear Mixed-Effects Models (`fit_lmm`).
+#[pyclass(frozen, mapping, name = "LmmResult", module = "statoxide.reg")]
+pub(crate) struct PyLmmResult {
+    inner: LmmFit,
+}
+
+impl PyRichFit for PyLmmResult {
+    fn summary_table(&self) -> SummaryTable {
+        self.inner.summary()
+    }
+
+    fn fit_diagnostics(&self) -> FitDiagnostics {
+        self.inner.fit_diagnostics()
+    }
+
+    fn term_names(&self) -> &[String] {
+        &self.inner.col_names
+    }
+
+    fn coefficients_slice(&self) -> &[f64] {
+        &self.inner.beta
+    }
+
+    fn std_errors_slice(&self) -> &[f64] {
+        &self.inner.std_errors
+    }
+
+    fn statistics_slice(&self) -> &[f64] {
+        &self.inner.t_values
+    }
+
+    fn p_values_slice(&self) -> &[f64] {
+        &self.inner.p_values
+    }
+
+    fn inference_df(&self) -> Option<f64> {
+        Some(
+            self.inner
+                .n_obs
+                .saturating_sub(self.inner.beta.len())
+                .max(1) as f64,
+        )
+    }
+}
+
+impl PyReadonlyMapping for PyLmmResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(LMM_RESULT_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("beta", vec_f64_to_pyarray1(py, self.inner.beta.clone()))?;
+        out.set_item(
+            "vcov_beta",
+            mat_to_pyarray2(py, self.inner.vcov_beta.as_ref())?,
+        )?;
+        out.set_item(
+            "std_errors",
+            vec_f64_to_pyarray1(py, self.inner.std_errors.clone()),
+        )?;
+        out.set_item(
+            "t_values",
+            vec_f64_to_pyarray1(py, self.inner.t_values.clone()),
+        )?;
+        out.set_item(
+            "p_values",
+            vec_f64_to_pyarray1(py, self.inner.p_values.clone()),
+        )?;
+        out.set_item("conf_int", conf_ints_to_pylist(py, &self.inner.conf_int)?)?;
+        out.set_item(
+            "random_cov",
+            mat_to_pyarray2(py, self.inner.random_cov.as_ref())?,
+        )?;
+        out.set_item(
+            "lambda_rel",
+            mat_to_pyarray2(py, self.inner.lambda_rel.as_ref())?,
+        )?;
+        out.set_item(
+            "cov_structure",
+            random_cov_structure_str(self.inner.cov_structure),
+        )?;
+        out.set_item("sigma2", self.inner.sigma2)?;
+        out.set_item("theta", vec_f64_to_pyarray1(py, self.inner.theta.clone()))?;
+        out.set_item("blups", mat_to_pyarray2(py, self.inner.blups.as_ref())?)?;
+        out.set_item(
+            "group_ids",
+            vec_usize_to_pyarray1(py, self.inner.group_ids.clone())?,
+        )?;
+        out.set_item(
+            "fitted_fixed",
+            vec_f64_to_pyarray1(py, self.inner.fitted_fixed.clone()),
+        )?;
+        out.set_item(
+            "fitted_conditional",
+            vec_f64_to_pyarray1(py, self.inner.fitted_conditional.clone()),
+        )?;
+        out.set_item("log_likelihood", self.inner.log_likelihood)?;
+        out.set_item("deviance", self.inner.deviance)?;
+        out.set_item("reml", self.inner.reml)?;
+        out.set_item("aic", self.inner.aic)?;
+        out.set_item("bic", self.inner.bic)?;
+        out.set_item("icc", self.inner.icc)?;
+        out.set_item("r2_marginal", self.inner.r2_marginal)?;
+        out.set_item("r2_conditional", self.inner.r2_conditional)?;
+        out.set_item("n_obs", self.inner.n_obs)?;
+        out.set_item("n_groups", self.inner.n_groups)?;
+        out.set_item("converged", self.inner.converged)?;
+        out.set_item("col_names", self.inner.col_names.clone())?;
+        out.set_item("summary", self.inner.summary().to_markdown())?;
+        Ok(out)
+    }
+}
+
+#[pymethods]
+impl PyLmmResult {
+    #[getter]
+    fn beta<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.beta.clone())
+    }
+
+    #[getter]
+    fn vcov_beta<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.inner.vcov_beta.as_ref())
+    }
+
+    #[getter]
+    fn std_errors<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.std_errors.clone())
+    }
+
+    #[getter]
+    fn t_values<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.t_values.clone())
+    }
+
+    #[getter]
+    fn p_values<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.p_values.clone())
+    }
+
+    #[getter]
+    fn conf_int<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        conf_ints_to_pylist(py, &self.inner.conf_int)
+    }
+
+    #[getter]
+    fn random_cov<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.inner.random_cov.as_ref())
+    }
+
+    #[getter]
+    fn lambda_rel<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.inner.lambda_rel.as_ref())
+    }
+
+    #[getter]
+    fn cov_structure(&self) -> &'static str {
+        random_cov_structure_str(self.inner.cov_structure)
+    }
+
+    #[getter]
+    fn sigma2(&self) -> f64 {
+        self.inner.sigma2
+    }
+
+    #[getter]
+    fn theta<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.theta.clone())
+    }
+
+    #[getter]
+    fn blups<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.inner.blups.as_ref())
+    }
+
+    #[getter]
+    fn group_ids<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<i64>>> {
+        vec_usize_to_pyarray1(py, self.inner.group_ids.clone())
+    }
+
+    #[getter]
+    fn fitted_fixed<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.fitted_fixed.clone())
+    }
+
+    #[getter]
+    fn fitted_conditional<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.fitted_conditional.clone())
+    }
+
+    #[getter]
+    fn log_likelihood(&self) -> f64 {
+        self.inner.log_likelihood
+    }
+
+    #[getter]
+    fn deviance(&self) -> f64 {
+        self.inner.deviance
+    }
+
+    #[getter]
+    fn reml(&self) -> bool {
+        self.inner.reml
+    }
+
+    #[getter]
+    fn aic(&self) -> f64 {
+        self.inner.aic
+    }
+
+    #[getter]
+    fn bic(&self) -> f64 {
+        self.inner.bic
+    }
+
+    #[getter]
+    fn icc(&self) -> f64 {
+        self.inner.icc
+    }
+
+    #[getter]
+    fn r2_marginal(&self) -> f64 {
+        self.inner.r2_marginal
+    }
+
+    #[getter]
+    fn r2_conditional(&self) -> f64 {
+        self.inner.r2_conditional
+    }
+
+    #[getter]
+    fn n_obs(&self) -> usize {
+        self.inner.n_obs
+    }
+
+    #[getter]
+    fn n_groups(&self) -> usize {
+        self.inner.n_groups
+    }
+
+    #[getter]
+    fn converged(&self) -> bool {
+        self.inner.converged
+    }
+
+    #[getter]
+    fn col_names(&self) -> Vec<String> {
+        self.inner.col_names.clone()
+    }
+
+    /// Random-effects PCA (`rePCA`) boundary-singularity diagnostics.
+    #[pyo3(signature = (*, tol = None))]
+    fn re_pca<'py>(
+        &self,
+        py: Python<'py>,
+        #[pyo3(from_py_with = extract_opt_f64_no_bool_py)] tol: Option<f64>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let rep = match tol {
+            Some(t) => self.inner.re_pca_with_tol(t),
+            None => self.inner.re_pca(),
+        }
+        .map_err(so_err_to_py)?;
+        repca_to_pydict(py, rep)
+    }
+
+    /// Predict marginal fixed-effect response `X_new @ beta` (alias for `predict_fixed`).
+    fn predict<'py>(
+        &self,
+        py: Python<'py>,
+        x_new: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        self.predict_fixed(py, x_new)
+    }
+
+    /// Predict marginal fixed-effect response `X_new @ beta`.
+    fn predict_fixed<'py>(
+        &self,
+        py: Python<'py>,
+        x_new: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let xh = Array2F64::extract(x_new)?;
+        let xref = xh.as_mat_ref()?;
+        let inner = &self.inner;
+        let pred = py
+            .detach(|| inner.predict_fixed(xref))
+            .map_err(so_err_to_py)?;
+        Ok(vec_f64_to_pyarray1(py, pred))
+    }
+
+    /// Predict conditional response `X_new @ beta + Z_new @ b_g` (unseen groups fall back to 0).
+    fn predict_conditional<'py>(
+        &self,
+        py: Python<'py>,
+        x_new: &Bound<'py, PyAny>,
+        z_new: &Bound<'py, PyAny>,
+        groups_new: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let xh = Array2F64::extract(x_new)?;
+        let zh = extract_design_2d(z_new)?;
+        let gr = extract_usize_vec(groups_new)?;
+        let xref = xh.as_mat_ref()?;
+        let zref = zh.as_mat_ref()?;
+        let inner = &self.inner;
+        let pred = py
+            .detach(|| inner.predict_conditional(xref, zref, &gr))
+            .map_err(so_err_to_py)?;
+        Ok(vec_f64_to_pyarray1(py, pred))
+    }
+
+    /// Export fixed-effect estimates as an AutoInfer 2.0 `EstimateVec` aligned to `sample`.
+    fn to_estimate_vec(&self, sample: &PySample) -> PyResult<PyEstimateVec> {
+        let root = sample.root_sample()?;
+        let ev = self.inner.to_estimate_vec(root).map_err(so_err_to_py)?;
+        Ok(PyEstimateVec::from_inner(ev))
+    }
+
+    fn summary(&self) -> PySummaryTable {
+        self.build_summary()
+    }
+
+    #[pyo3(signature = (*, conf_int = true, level = 0.95))]
+    fn tidy<'py>(
+        &self,
+        py: Python<'py>,
+        conf_int: bool,
+        level: f64,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        self.build_tidy(py, conf_int, level)
+    }
+
+    fn glance<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.build_glance(py)
+    }
+
+    fn to_polars<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.build_to_polars(py)
+    }
+
+    fn to_pandas<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.build_to_pandas(py)
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default.as_ref())
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "LmmResult(n_obs={}, n_groups={}, cov_structure='{}', reml={}, converged={})",
+            self.inner.n_obs,
+            self.inner.n_groups,
+            random_cov_structure_str(self.inner.cov_structure),
+            self.inner.reml,
+            self.inner.converged
+        )
+    }
+}
+
+/// Fit Linear Mixed-Effects Model (LMM) via Bates-Machler-Bolker-Walker profiled REML or ML
+/// with optional structured random-effects covariances (`unstructured`, `diagonal`,
+/// `compound_symmetry`, `ar1`, `ou`, `toeplitz`, `reduced_rank`).
 #[pyfunction]
-#[pyo3(signature = (x, y, z, groups, reml = true, col_names = None))]
-fn fit_lmm<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    y: &Bound<'py, PyAny>,
-    z: &Bound<'py, PyAny>,
-    groups: &Bound<'py, PyAny>,
+#[pyo3(signature = (
+    x,
+    y,
+    z,
+    groups,
+    reml = true,
+    col_names = None,
+    *,
+    cov_structure = "unstructured",
+    rank = None,
+    heterogeneous = false,
+    time_coords = None,
+    alpha = 0.05,
+    max_iter = 300,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "preserves 0.8.1 fit_lmm positional contract while exposing structured LMM options"
+)]
+fn fit_lmm(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
+    z: &Bound<'_, PyAny>,
+    groups: &Bound<'_, PyAny>,
     reml: bool,
     col_names: Option<Vec<String>>,
-) -> PyResult<Bound<'py, PyDict>> {
+    cov_structure: &str,
+    #[pyo3(from_py_with = extract_opt_usize_no_bool_py)] rank: Option<usize>,
+    heterogeneous: bool,
+    time_coords: Option<&Bound<'_, PyAny>>,
+    alpha: f64,
+    max_iter: usize,
+) -> PyResult<PyLmmResult> {
     let xh = Array2F64::extract(x)?;
     let yh = Array1F64::extract(y)?;
     let zh = extract_design_2d(z)?;
@@ -4174,93 +5082,775 @@ fn fit_lmm<'py>(
     let xref = xh.as_mat_ref()?;
     let ys = yh.as_slice()?;
     let zref = zh.as_mat_ref()?;
-    let cfg = LmmConfig {
-        reml,
-        optim: OptimConfig::default(),
-        alpha: 0.05,
+    let cov = parse_random_cov_structure(cov_structure, rank, heterogeneous)?;
+    let tc_vec = match time_coords {
+        Some(obj) => Some(Array1F64::extract(obj)?.as_slice()?.to_vec()),
+        None => None,
     };
-    let fit = py
-        .detach(|| LmmModel::fit(xref, ys, zref, &gr, &cfg, col_names.as_deref()))
-        .map_err(so_err_to_py)?;
-    let summary_md = fit.summary().to_markdown();
-    let out = PyDict::new(py);
-    out.set_item("beta", vec_f64_to_pyarray1(py, fit.beta))?;
-    out.set_item("vcov_beta", mat_to_pyarray2(py, fit.vcov_beta.as_ref())?)?;
-    out.set_item("std_errors", vec_f64_to_pyarray1(py, fit.std_errors))?;
-    out.set_item("t_values", vec_f64_to_pyarray1(py, fit.t_values))?;
-    out.set_item("p_values", vec_f64_to_pyarray1(py, fit.p_values))?;
-    out.set_item("conf_int", conf_ints_to_pylist(py, &fit.conf_int)?)?;
-    out.set_item("random_cov", mat_to_pyarray2(py, fit.random_cov.as_ref())?)?;
-    out.set_item("sigma2", fit.sigma2)?;
-    out.set_item("theta", vec_f64_to_pyarray1(py, fit.theta))?;
-    out.set_item("blups", mat_to_pyarray2(py, fit.blups.as_ref())?)?;
-    out.set_item("group_ids", vec_usize_to_pyarray1(py, fit.group_ids)?)?;
-    out.set_item("fitted_fixed", vec_f64_to_pyarray1(py, fit.fitted_fixed))?;
-    out.set_item(
-        "fitted_conditional",
-        vec_f64_to_pyarray1(py, fit.fitted_conditional),
-    )?;
-    out.set_item("log_likelihood", fit.log_likelihood)?;
-    out.set_item("deviance", fit.deviance)?;
-    out.set_item("reml", fit.reml)?;
-    out.set_item("aic", fit.aic)?;
-    out.set_item("bic", fit.bic)?;
-    out.set_item("icc", fit.icc)?;
-    out.set_item("r2_marginal", fit.r2_marginal)?;
-    out.set_item("r2_conditional", fit.r2_conditional)?;
-    out.set_item("n_obs", fit.n_obs)?;
-    out.set_item("n_groups", fit.n_groups)?;
-    out.set_item("converged", fit.converged)?;
-    out.set_item("col_names", fit.col_names)?;
-    out.set_item("summary", summary_md)?;
-    Ok(out)
+    let optim = OptimConfig {
+        max_iter,
+        ..OptimConfig::default()
+    };
+
+    let fit = if cov == RandomCovStructure::Unstructured && tc_vec.is_none() {
+        let cfg = LmmConfig::builder()
+            .with_reml(reml)
+            .with_optim(optim)
+            .with_alpha(alpha)
+            .build()
+            .map_err(so_err_to_py)?;
+        py.detach(|| LmmModel::fit(xref, ys, zref, &gr, &cfg, col_names.as_deref()))
+            .map_err(so_err_to_py)?
+    } else {
+        let mut sb = LmmSpec::builder()
+            .with_reml(reml)
+            .with_optim(optim)
+            .with_alpha(alpha)
+            .with_cov_structure(cov);
+        if let Some(tc) = tc_vec {
+            sb = sb.with_time_coords(tc);
+        }
+        let spec = sb.build().map_err(so_err_to_py)?;
+        py.detach(|| LmmModel::fit_structured(xref, ys, zref, &gr, &spec, col_names.as_deref()))
+            .map_err(so_err_to_py)?
+    };
+    Ok(PyLmmResult { inner: fit })
 }
 
-/// Fit random-intercept Generalized Linear Mixed Model (GLMM) via Laplace or adaptive Gauss-Hermite quadrature.
+const GLMM_RESULT_KEYS: &[&str] = &[
+    "family",
+    "link",
+    "approx",
+    "n_agq",
+    "cov_structure",
+    "beta",
+    "tau",
+    "tau2",
+    "blups",
+    "blups_mat",
+    "group_ids",
+    "vcov",
+    "random_cov",
+    "random_cov_factor",
+    "term_random_covs",
+    "theta",
+    "std_errors",
+    "z_values",
+    "p_values",
+    "conf_int",
+    "zi_beta",
+    "disp_beta",
+    "fitted_fixed",
+    "fitted_conditional",
+    "log_likelihood",
+    "aic",
+    "bic",
+    "n_obs",
+    "n_groups",
+    "converged",
+    "iterations",
+    "col_names",
+    "summary",
+];
+
+/// Frozen rich result handle for Generalized Linear Mixed Models (`fit_glmm`).
+#[pyclass(frozen, mapping, name = "GlmmResult", module = "statoxide.reg")]
+pub(crate) struct PyGlmmResult {
+    inner: GlmmFit,
+}
+
+impl PyRichFit for PyGlmmResult {
+    fn summary_table(&self) -> SummaryTable {
+        self.inner.summary()
+    }
+
+    fn fit_diagnostics(&self) -> FitDiagnostics {
+        self.inner.fit_diagnostics()
+    }
+
+    fn term_names(&self) -> &[String] {
+        &self.inner.col_names
+    }
+
+    fn coefficients_slice(&self) -> &[f64] {
+        &self.inner.beta
+    }
+
+    fn std_errors_slice(&self) -> &[f64] {
+        &self.inner.std_errors
+    }
+
+    fn statistics_slice(&self) -> &[f64] {
+        &self.inner.z_values
+    }
+
+    fn p_values_slice(&self) -> &[f64] {
+        &self.inner.p_values
+    }
+
+    fn inference_df(&self) -> Option<f64> {
+        None
+    }
+}
+
+impl PyReadonlyMapping for PyGlmmResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(GLMM_RESULT_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("family", glmm_family_str(self.inner.family))?;
+        out.set_item("link", format!("{:?}", self.inner.link))?;
+        out.set_item("approx", glmm_approx_str(self.inner.approx))?;
+        out.set_item("n_agq", self.inner.n_agq)?;
+        out.set_item(
+            "cov_structure",
+            random_cov_structure_str(self.inner.cov_structure),
+        )?;
+        out.set_item("beta", vec_f64_to_pyarray1(py, self.inner.beta.clone()))?;
+        out.set_item("tau", self.inner.tau)?;
+        out.set_item("tau2", self.inner.tau2)?;
+        out.set_item("blups", vec_f64_to_pyarray1(py, self.inner.blups.clone()))?;
+        out.set_item(
+            "blups_mat",
+            mat_to_pyarray2(py, self.inner.blups_mat.as_ref())?,
+        )?;
+        out.set_item(
+            "group_ids",
+            vec_usize_to_pyarray1(py, self.inner.group_ids.clone())?,
+        )?;
+        out.set_item("vcov", mat_to_pyarray2(py, self.inner.vcov.as_ref())?)?;
+        out.set_item(
+            "random_cov",
+            mat_to_pyarray2(py, self.inner.random_cov.as_ref())?,
+        )?;
+        out.set_item(
+            "random_cov_factor",
+            mat_to_pyarray2(py, self.inner.random_cov_factor.as_ref())?,
+        )?;
+        let term_covs = PyList::empty(py);
+        for cov in &self.inner.term_random_covs {
+            term_covs.append(vec_f64_to_pyarray1(py, cov.clone()))?;
+        }
+        out.set_item("term_random_covs", term_covs)?;
+        out.set_item("theta", vec_f64_to_pyarray1(py, self.inner.theta.clone()))?;
+        out.set_item(
+            "std_errors",
+            vec_f64_to_pyarray1(py, self.inner.std_errors.clone()),
+        )?;
+        out.set_item(
+            "z_values",
+            vec_f64_to_pyarray1(py, self.inner.z_values.clone()),
+        )?;
+        out.set_item(
+            "p_values",
+            vec_f64_to_pyarray1(py, self.inner.p_values.clone()),
+        )?;
+        out.set_item("conf_int", conf_ints_to_pylist(py, &self.inner.conf_int)?)?;
+        match &self.inner.zi_beta {
+            Some(v) => out.set_item("zi_beta", vec_f64_to_pyarray1(py, v.clone()))?,
+            None => out.set_item("zi_beta", py.None())?,
+        }
+        match &self.inner.disp_beta {
+            Some(v) => out.set_item("disp_beta", vec_f64_to_pyarray1(py, v.clone()))?,
+            None => out.set_item("disp_beta", py.None())?,
+        }
+        out.set_item(
+            "fitted_fixed",
+            vec_f64_to_pyarray1(py, self.inner.fitted_fixed.clone()),
+        )?;
+        out.set_item(
+            "fitted_conditional",
+            vec_f64_to_pyarray1(py, self.inner.fitted_conditional.clone()),
+        )?;
+        out.set_item("log_likelihood", self.inner.log_likelihood)?;
+        out.set_item("aic", self.inner.aic)?;
+        out.set_item("bic", self.inner.bic)?;
+        out.set_item("n_obs", self.inner.n_obs)?;
+        out.set_item("n_groups", self.inner.n_groups)?;
+        out.set_item("converged", self.inner.converged)?;
+        out.set_item("iterations", self.inner.iterations)?;
+        out.set_item("col_names", self.inner.col_names.clone())?;
+        out.set_item("summary", self.inner.summary().to_markdown())?;
+        Ok(out)
+    }
+}
+
+#[pymethods]
+impl PyGlmmResult {
+    #[getter]
+    fn family(&self) -> &'static str {
+        glmm_family_str(self.inner.family)
+    }
+
+    #[getter]
+    fn link(&self) -> String {
+        format!("{:?}", self.inner.link)
+    }
+
+    #[getter]
+    fn approx(&self) -> &'static str {
+        glmm_approx_str(self.inner.approx)
+    }
+
+    #[getter]
+    fn n_agq(&self) -> usize {
+        self.inner.n_agq
+    }
+
+    #[getter]
+    fn cov_structure(&self) -> &'static str {
+        random_cov_structure_str(self.inner.cov_structure)
+    }
+
+    #[getter]
+    fn beta<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.beta.clone())
+    }
+
+    #[getter]
+    fn tau(&self) -> f64 {
+        self.inner.tau
+    }
+
+    #[getter]
+    fn tau2(&self) -> f64 {
+        self.inner.tau2
+    }
+
+    #[getter]
+    fn blups<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.blups.clone())
+    }
+
+    #[getter]
+    fn blups_mat<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.inner.blups_mat.as_ref())
+    }
+
+    #[getter]
+    fn group_ids<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<i64>>> {
+        vec_usize_to_pyarray1(py, self.inner.group_ids.clone())
+    }
+
+    #[getter]
+    fn vcov<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.inner.vcov.as_ref())
+    }
+
+    #[getter]
+    fn random_cov<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.inner.random_cov.as_ref())
+    }
+
+    #[getter]
+    fn random_cov_factor<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.inner.random_cov_factor.as_ref())
+    }
+
+    #[getter]
+    fn term_random_covs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let out = PyList::empty(py);
+        for cov in &self.inner.term_random_covs {
+            out.append(vec_f64_to_pyarray1(py, cov.clone()))?;
+        }
+        Ok(out)
+    }
+
+    #[getter]
+    fn theta<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.theta.clone())
+    }
+
+    #[getter]
+    fn std_errors<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.std_errors.clone())
+    }
+
+    #[getter]
+    fn z_values<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.z_values.clone())
+    }
+
+    #[getter]
+    fn p_values<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.p_values.clone())
+    }
+
+    #[getter]
+    fn conf_int<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        conf_ints_to_pylist(py, &self.inner.conf_int)
+    }
+
+    #[getter]
+    fn zi_beta<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyArray1<f64>>> {
+        self.inner
+            .zi_beta
+            .as_ref()
+            .map(|v| vec_f64_to_pyarray1(py, v.clone()))
+    }
+
+    #[getter]
+    fn disp_beta<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyArray1<f64>>> {
+        self.inner
+            .disp_beta
+            .as_ref()
+            .map(|v| vec_f64_to_pyarray1(py, v.clone()))
+    }
+
+    #[getter]
+    fn fitted_fixed<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.fitted_fixed.clone())
+    }
+
+    #[getter]
+    fn fitted_conditional<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.fitted_conditional.clone())
+    }
+
+    #[getter]
+    fn log_likelihood(&self) -> f64 {
+        self.inner.log_likelihood
+    }
+
+    #[getter]
+    fn aic(&self) -> f64 {
+        self.inner.aic
+    }
+
+    #[getter]
+    fn bic(&self) -> f64 {
+        self.inner.bic
+    }
+
+    #[getter]
+    fn n_obs(&self) -> usize {
+        self.inner.n_obs
+    }
+
+    #[getter]
+    fn n_groups(&self) -> usize {
+        self.inner.n_groups
+    }
+
+    #[getter]
+    fn converged(&self) -> bool {
+        self.inner.converged
+    }
+
+    #[getter]
+    fn iterations(&self) -> usize {
+        self.inner.iterations
+    }
+
+    #[getter]
+    fn col_names(&self) -> Vec<String> {
+        self.inner.col_names.clone()
+    }
+
+    /// Random-effects PCA (`rePCA`) boundary-singularity diagnostics.
+    #[pyo3(signature = (*, tol = None))]
+    fn re_pca<'py>(
+        &self,
+        py: Python<'py>,
+        #[pyo3(from_py_with = extract_opt_f64_no_bool_py)] tol: Option<f64>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let rep = match tol {
+            Some(t) => self.inner.re_pca_with_tol(t),
+            None => self.inner.re_pca(),
+        }
+        .map_err(so_err_to_py)?;
+        repca_to_pydict(py, rep)
+    }
+
+    /// Predict marginal fixed-effect response (alias for `predict_fixed`).
+    #[pyo3(signature = (x_new, *, offset = None, response_scale = true))]
+    fn predict<'py>(
+        &self,
+        py: Python<'py>,
+        x_new: &Bound<'py, PyAny>,
+        offset: Option<&Bound<'py, PyAny>>,
+        response_scale: bool,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        self.predict_fixed(py, x_new, offset, response_scale)
+    }
+
+    /// Predict marginal fixed-effect response or linear predictor.
+    #[pyo3(signature = (x_new, *, offset = None, response_scale = true))]
+    fn predict_fixed<'py>(
+        &self,
+        py: Python<'py>,
+        x_new: &Bound<'py, PyAny>,
+        offset: Option<&Bound<'py, PyAny>>,
+        response_scale: bool,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let xh = Array2F64::extract(x_new)?;
+        let xref = xh.as_mat_ref()?;
+        let off = match offset {
+            Some(o) => Some(Array1F64::extract(o)?.as_slice()?.to_vec()),
+            None => None,
+        };
+        let inner = &self.inner;
+        let pred = py
+            .detach(|| inner.predict_fixed(xref, off.as_deref(), response_scale))
+            .map_err(so_err_to_py)?;
+        Ok(vec_f64_to_pyarray1(py, pred))
+    }
+
+    /// Predict conditional response (incorporating group BLUPs and optional zero-inflation).
+    #[pyo3(signature = (x_new, z_new, groups_new, *, offset = None, zi_x_new = None, response_scale = true))]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors GlmmFit::predict_conditional with optional offset and zero-inflation covariates"
+    )]
+    fn predict_conditional<'py>(
+        &self,
+        py: Python<'py>,
+        x_new: &Bound<'py, PyAny>,
+        z_new: &Bound<'py, PyAny>,
+        groups_new: &Bound<'py, PyAny>,
+        offset: Option<&Bound<'py, PyAny>>,
+        zi_x_new: Option<&Bound<'py, PyAny>>,
+        response_scale: bool,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let xh = Array2F64::extract(x_new)?;
+        let zh = extract_design_2d(z_new)?;
+        let gr = extract_usize_vec(groups_new)?;
+        let off = match offset {
+            Some(o) => Some(Array1F64::extract(o)?.as_slice()?.to_vec()),
+            None => None,
+        };
+        let zih = match zi_x_new {
+            Some(z) => Some(Array2F64::extract(z)?),
+            None => None,
+        };
+        let xref = xh.as_mat_ref()?;
+        let zref = zh.as_mat_ref()?;
+        let ziref = match &zih {
+            Some(h) => Some(h.as_mat_ref()?),
+            None => None,
+        };
+        let inner = &self.inner;
+        let pred = py
+            .detach(|| {
+                inner.predict_conditional(xref, zref, &gr, off.as_deref(), ziref, response_scale)
+            })
+            .map_err(so_err_to_py)?;
+        Ok(vec_f64_to_pyarray1(py, pred))
+    }
+
+    /// Export fixed-effect estimates as an AutoInfer 2.0 `EstimateVec` aligned to `sample`.
+    fn to_estimate_vec(&self, sample: &PySample) -> PyResult<PyEstimateVec> {
+        let root = sample.root_sample()?;
+        let ev = self.inner.to_estimate_vec(root).map_err(so_err_to_py)?;
+        Ok(PyEstimateVec::from_inner(ev))
+    }
+
+    fn summary(&self) -> PySummaryTable {
+        self.build_summary()
+    }
+
+    #[pyo3(signature = (*, conf_int = true, level = 0.95))]
+    fn tidy<'py>(
+        &self,
+        py: Python<'py>,
+        conf_int: bool,
+        level: f64,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        self.build_tidy(py, conf_int, level)
+    }
+
+    fn glance<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.build_glance(py)
+    }
+
+    fn to_polars<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.build_to_polars(py)
+    }
+
+    fn to_pandas<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.build_to_pandas(py)
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default.as_ref())
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "GlmmResult(family='{}', approx='{}', n_obs={}, n_groups={}, converged={})",
+            glmm_family_str(self.inner.family),
+            glmm_approx_str(self.inner.approx),
+            self.inner.n_obs,
+            self.inner.n_groups,
+            self.inner.converged
+        )
+    }
+}
+
+struct OwnedRandomTerm {
+    z: Mat<f64>,
+    groups: Vec<usize>,
+    cov_structure: RandomCovStructure,
+    time_coords: Option<Vec<f64>>,
+}
+
+/// Fit Generalized Linear Mixed Model (GLMM) with exact analytic gradients, all 7 families
+/// (`gaussian`, `binomial`, `poisson`, `negbin2`, `negbin1`, `gamma`, `beta`), all 7 structured
+/// covariances, crossed/nested `random_terms`, Laplace/AGHQ, and optional `zi_x` / `disp_x`.
 #[pyfunction]
-#[pyo3(signature = (x, y, groups, family = "binomial", n_agq = 1, col_names = None))]
-fn fit_glmm<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    y: &Bound<'py, PyAny>,
-    groups: &Bound<'py, PyAny>,
+#[pyo3(signature = (
+    x,
+    y,
+    groups = None,
+    family = "binomial",
+    n_agq = 1,
+    col_names = None,
+    *,
+    z = None,
+    cov_structure = "unstructured",
+    rank = None,
+    heterogeneous = false,
+    time_coords = None,
+    random_terms = None,
+    trials = None,
+    offset = None,
+    zi_x = None,
+    disp_x = None,
+    approx = None,
+    alpha = 0.05,
+    max_iter = 200,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "preserves 0.8.1 fit_glmm positional contract while exposing full glmmTMB-grade options"
+)]
+fn fit_glmm(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
+    groups: Option<&Bound<'_, PyAny>>,
     family: &str,
     n_agq: usize,
     col_names: Option<Vec<String>>,
-) -> PyResult<Bound<'py, PyDict>> {
+    z: Option<&Bound<'_, PyAny>>,
+    cov_structure: &str,
+    #[pyo3(from_py_with = extract_opt_usize_no_bool_py)] rank: Option<usize>,
+    heterogeneous: bool,
+    time_coords: Option<&Bound<'_, PyAny>>,
+    random_terms: Option<&Bound<'_, PyAny>>,
+    trials: Option<&Bound<'_, PyAny>>,
+    offset: Option<&Bound<'_, PyAny>>,
+    zi_x: Option<&Bound<'_, PyAny>>,
+    disp_x: Option<&Bound<'_, PyAny>>,
+    approx: Option<&str>,
+    alpha: f64,
+    max_iter: usize,
+) -> PyResult<PyGlmmResult> {
     let xh = Array2F64::extract(x)?;
     let yh = Array1F64::extract(y)?;
-    let gr = extract_usize_vec(groups)?;
     let xref = xh.as_mat_ref()?;
     let ys = yh.as_slice()?;
+    let n = ys.len();
     let fam = parse_glmm_family(family)?;
-    let cfg = GlmmConfig::default();
+    let cov = parse_random_cov_structure(cov_structure, rank, heterogeneous)?;
+    let approx_val = parse_glmm_approx(approx, n_agq)?;
+    let optim = OptimConfig {
+        max_iter,
+        ..OptimConfig::default()
+    };
+
+    let use_legacy = z.is_none()
+        && random_terms.is_none()
+        && trials.is_none()
+        && offset.is_none()
+        && zi_x.is_none()
+        && disp_x.is_none()
+        && time_coords.is_none()
+        && cov == RandomCovStructure::Unstructured
+        && approx.is_none();
+
+    if use_legacy {
+        let g_obj = groups
+            .ok_or_else(|| PyValueError::new_err("fit_glmm requires `groups` or `random_terms`"))?;
+        let gr = extract_usize_vec(g_obj)?;
+        let cfg = GlmmConfig::builder()
+            .with_optim(optim)
+            .with_alpha(alpha)
+            .build()
+            .map_err(so_err_to_py)?;
+        let fit = py
+            .detach(|| GlmmModel::fit(xref, ys, &gr, fam, n_agq, &cfg, col_names.as_deref()))
+            .map_err(so_err_to_py)?;
+        return Ok(PyGlmmResult { inner: fit });
+    }
+
+    let mut owned_terms: Vec<OwnedRandomTerm> = Vec::new();
+    if let Some(rt_obj) = random_terms {
+        let iter = rt_obj.try_iter().map_err(|_| {
+            PyTypeError::new_err("`random_terms` must be a sequence of random-term dicts")
+        })?;
+        for item in iter {
+            let elem = item?;
+            let d = elem
+                .cast::<PyDict>()
+                .map_err(|_| PyTypeError::new_err("each entry in `random_terms` must be a dict"))?;
+            let g_obj = d
+                .get_item("groups")?
+                .ok_or_else(|| PyValueError::new_err("random_terms entry requires 'groups' key"))?;
+            let gr = extract_usize_vec(&g_obj)?;
+            let z_mat = match d.get_item("z")? {
+                Some(z_obj) if !z_obj.is_none() => {
+                    extract_design_2d(&z_obj)?.as_mat_ref()?.to_owned_mat()
+                }
+                _ => Mat::from_fn(n, 1, |_, _| 1.0),
+            };
+            let cs_name: String = match d.get_item("cov_structure")? {
+                Some(v) if !v.is_none() => v.extract()?,
+                _ => "unstructured".to_owned(),
+            };
+            let r_opt: Option<usize> = match d.get_item("rank")? {
+                Some(v) if !v.is_none() => Some(v.extract()?),
+                _ => None,
+            };
+            let het: bool = match d.get_item("heterogeneous")? {
+                Some(v) if !v.is_none() => v.extract()?,
+                _ => false,
+            };
+            let tc_opt: Option<Vec<f64>> = match d.get_item("time_coords")? {
+                Some(v) if !v.is_none() => Some(Array1F64::extract(&v)?.as_slice()?.to_vec()),
+                _ => None,
+            };
+            owned_terms.push(OwnedRandomTerm {
+                z: z_mat,
+                groups: gr,
+                cov_structure: parse_random_cov_structure(&cs_name, r_opt, het)?,
+                time_coords: tc_opt,
+            });
+        }
+    } else {
+        let g_obj = groups
+            .ok_or_else(|| PyValueError::new_err("fit_glmm requires `groups` or `random_terms`"))?;
+        let gr = extract_usize_vec(g_obj)?;
+        let z_mat = match z {
+            Some(z_obj) => extract_design_2d(z_obj)?.as_mat_ref()?.to_owned_mat(),
+            None => Mat::from_fn(n, 1, |_, _| 1.0),
+        };
+        let tc_opt = match time_coords {
+            Some(obj) => Some(Array1F64::extract(obj)?.as_slice()?.to_vec()),
+            None => None,
+        };
+        owned_terms.push(OwnedRandomTerm {
+            z: z_mat,
+            groups: gr,
+            cov_structure: cov,
+            time_coords: tc_opt,
+        });
+    }
+
+    let trials_vec = match trials {
+        Some(o) => Some(Array1F64::extract(o)?.as_slice()?.to_vec()),
+        None => None,
+    };
+    let offset_vec = match offset {
+        Some(o) => Some(Array1F64::extract(o)?.as_slice()?.to_vec()),
+        None => None,
+    };
+    let zi_mat = match zi_x {
+        Some(o) => Some(Array2F64::extract(o)?),
+        None => None,
+    };
+    let disp_mat = match disp_x {
+        Some(o) => Some(Array2F64::extract(o)?),
+        None => None,
+    };
+    let zi_ref = match &zi_mat {
+        Some(h) => Some(h.as_mat_ref()?),
+        None => None,
+    };
+    let disp_ref = match &disp_mat {
+        Some(h) => Some(h.as_mat_ref()?),
+        None => None,
+    };
+
+    let mut sb = GlmmSpec::builder()
+        .with_family(fam)
+        .with_approx(approx_val)
+        .with_optim(optim)
+        .with_alpha(alpha);
+    if let Some(cn) = col_names {
+        sb = sb.with_col_names(cn);
+    }
+    let spec = sb.build().map_err(so_err_to_py)?;
+
     let fit = py
-        .detach(|| GlmmModel::fit(xref, ys, &gr, fam, n_agq, &cfg, col_names.as_deref()))
+        .detach(|| {
+            let borrowed_terms: Vec<GlmmRandomTerm<'_>> = owned_terms
+                .iter()
+                .map(|t| GlmmRandomTerm {
+                    z: t.z.as_ref(),
+                    groups: &t.groups,
+                    cov_structure: t.cov_structure,
+                    time_coords: t.time_coords.as_deref(),
+                })
+                .collect();
+            GlmmModel::fit_spec(
+                xref,
+                ys,
+                &borrowed_terms,
+                trials_vec.as_deref(),
+                offset_vec.as_deref(),
+                zi_ref,
+                disp_ref,
+                &spec,
+            )
+        })
         .map_err(so_err_to_py)?;
-    let summary_md = fit.summary().to_markdown();
-    let out = PyDict::new(py);
-    out.set_item("n_agq", fit.n_agq)?;
-    out.set_item("beta", vec_f64_to_pyarray1(py, fit.beta))?;
-    out.set_item("tau", fit.tau)?;
-    out.set_item("tau2", fit.tau2)?;
-    out.set_item("blups", vec_f64_to_pyarray1(py, fit.blups))?;
-    out.set_item("group_ids", vec_usize_to_pyarray1(py, fit.group_ids)?)?;
-    out.set_item("vcov", mat_to_pyarray2(py, fit.vcov.as_ref())?)?;
-    out.set_item("std_errors", vec_f64_to_pyarray1(py, fit.std_errors))?;
-    out.set_item("z_values", vec_f64_to_pyarray1(py, fit.z_values))?;
-    out.set_item("p_values", vec_f64_to_pyarray1(py, fit.p_values))?;
-    out.set_item("conf_int", conf_ints_to_pylist(py, &fit.conf_int)?)?;
-    out.set_item("log_likelihood", fit.log_likelihood)?;
-    out.set_item("aic", fit.aic)?;
-    out.set_item("bic", fit.bic)?;
-    out.set_item("n_obs", fit.n_obs)?;
-    out.set_item("n_groups", fit.n_groups)?;
-    out.set_item("converged", fit.converged)?;
-    out.set_item("iterations", fit.iterations)?;
-    out.set_item("col_names", fit.col_names)?;
-    out.set_item("summary", summary_md)?;
-    Ok(out)
+
+    Ok(PyGlmmResult { inner: fit })
 }
 
 // ============================================================================
@@ -4508,53 +6098,884 @@ fn fit_smoothing_spline<'py>(
     Ok(out)
 }
 
-/// Fit an Eilers-Marx P-spline Generalized Additive Model (GAM) via PIRLS with GCV smoothing selection.
+const GAM_RESULT_KEYS: &[&str] = &[
+    "family",
+    "link",
+    "method",
+    "intercept",
+    "smooth_coefs",
+    "lambdas",
+    "edf_total",
+    "edf_per_smooth",
+    "edf1_per_smooth",
+    "fitted",
+    "eta",
+    "residuals",
+    "deviance",
+    "gcv",
+    "ubre",
+    "scale",
+    "reml_score",
+    "ml_score",
+    "n_obs",
+    "n_param",
+    "coefficients",
+    "param_names",
+    "std_errors",
+    "vcov_beta",
+    "vcov_freq",
+    "smooth_tests",
+    "converged",
+    "iterations",
+    "predicted",
+];
+
+fn gam_fit_to_dict<'py>(
+    py: Python<'py>,
+    fit: &GamFit,
+    predicted: Option<&[f64]>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let coefs_list = PyList::empty(py);
+    for c in &fit.smooth_coefs {
+        coefs_list.append(PyArray1::from_slice(py, c))?;
+    }
+    let out = PyDict::new(py);
+    out.set_item("family", format!("{:?}", fit.family))?;
+    out.set_item("link", format!("{:?}", fit.link))?;
+    out.set_item("method", gam_smoothing_method_str(fit.method))?;
+    out.set_item("intercept", fit.intercept)?;
+    out.set_item("smooth_coefs", coefs_list)?;
+    out.set_item("lambdas", vec_f64_to_pyarray1(py, fit.lambdas.clone()))?;
+    out.set_item("edf_total", fit.edf_total)?;
+    out.set_item(
+        "edf_per_smooth",
+        vec_f64_to_pyarray1(py, fit.edf_per_smooth.clone()),
+    )?;
+    out.set_item(
+        "edf1_per_smooth",
+        vec_f64_to_pyarray1(py, fit.edf1_per_smooth.clone()),
+    )?;
+    out.set_item("fitted", vec_f64_to_pyarray1(py, fit.fitted.clone()))?;
+    out.set_item("eta", vec_f64_to_pyarray1(py, fit.eta.clone()))?;
+    out.set_item("residuals", vec_f64_to_pyarray1(py, fit.residuals.clone()))?;
+    out.set_item("deviance", fit.deviance)?;
+    out.set_item("gcv", fit.gcv)?;
+    out.set_item("ubre", fit.ubre)?;
+    out.set_item("scale", fit.scale)?;
+    out.set_item("reml_score", fit.reml_score)?;
+    out.set_item("ml_score", fit.ml_score)?;
+    out.set_item("n_obs", fit.n_obs)?;
+    out.set_item("n_param", fit.n_param)?;
+    out.set_item(
+        "coefficients",
+        vec_f64_to_pyarray1(py, fit.coefficients.clone()),
+    )?;
+    out.set_item("param_names", fit.param_names.clone())?;
+    out.set_item(
+        "std_errors",
+        vec_f64_to_pyarray1(py, fit.std_errors.clone()),
+    )?;
+    out.set_item("vcov_beta", mat_to_pyarray2(py, fit.vcov_beta.as_ref())?)?;
+    out.set_item("vcov_freq", mat_to_pyarray2(py, fit.vcov_freq.as_ref())?)?;
+    out.set_item(
+        "smooth_tests",
+        smooth_tests_to_pylist(py, &fit.smooth_tests)?,
+    )?;
+    out.set_item("converged", fit.converged)?;
+    out.set_item("iterations", fit.iterations)?;
+    match predicted {
+        Some(p) => out.set_item("predicted", PyArray1::from_slice(py, p))?,
+        None => out.set_item("predicted", py.None())?,
+    }
+    Ok(out)
+}
+
+/// Frozen rich result handle for Generalized Additive Models (`fit_gam`).
+#[pyclass(frozen, mapping, name = "GamResult", module = "statoxide.reg")]
+pub(crate) struct PyGamResult {
+    inner: GamFit,
+    predicted: Option<Vec<f64>>,
+}
+
+impl PyReadonlyMapping for PyGamResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(GAM_RESULT_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        gam_fit_to_dict(py, &self.inner, self.predicted.as_deref())
+    }
+}
+
+#[pymethods]
+impl PyGamResult {
+    #[getter]
+    fn family(&self) -> String {
+        format!("{:?}", self.inner.family)
+    }
+
+    #[getter]
+    fn link(&self) -> String {
+        format!("{:?}", self.inner.link)
+    }
+
+    #[getter]
+    fn method(&self) -> &'static str {
+        gam_smoothing_method_str(self.inner.method)
+    }
+
+    #[getter]
+    fn intercept(&self) -> f64 {
+        self.inner.intercept
+    }
+
+    #[getter]
+    fn smooth_coefs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let out = PyList::empty(py);
+        for c in &self.inner.smooth_coefs {
+            out.append(PyArray1::from_slice(py, c))?;
+        }
+        Ok(out)
+    }
+
+    #[getter]
+    fn lambdas<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.lambdas.clone())
+    }
+
+    #[getter]
+    fn edf_total(&self) -> f64 {
+        self.inner.edf_total
+    }
+
+    #[getter]
+    fn edf_per_smooth<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.edf_per_smooth.clone())
+    }
+
+    #[getter]
+    fn edf1_per_smooth<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.edf1_per_smooth.clone())
+    }
+
+    #[getter]
+    fn fitted<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.fitted.clone())
+    }
+
+    #[getter]
+    fn eta<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.eta.clone())
+    }
+
+    #[getter]
+    fn residuals<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.residuals.clone())
+    }
+
+    #[getter]
+    fn deviance(&self) -> f64 {
+        self.inner.deviance
+    }
+
+    #[getter]
+    fn gcv(&self) -> f64 {
+        self.inner.gcv
+    }
+
+    #[getter]
+    fn ubre(&self) -> f64 {
+        self.inner.ubre
+    }
+
+    #[getter]
+    fn scale(&self) -> f64 {
+        self.inner.scale
+    }
+
+    #[getter]
+    fn reml_score(&self) -> Option<f64> {
+        self.inner.reml_score
+    }
+
+    #[getter]
+    fn ml_score(&self) -> Option<f64> {
+        self.inner.ml_score
+    }
+
+    #[getter]
+    fn n_obs(&self) -> usize {
+        self.inner.n_obs
+    }
+
+    #[getter]
+    fn n_param(&self) -> usize {
+        self.inner.n_param
+    }
+
+    #[getter]
+    fn coefficients<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.coefficients.clone())
+    }
+
+    #[getter]
+    fn param_names(&self) -> Vec<String> {
+        self.inner.param_names.clone()
+    }
+
+    #[getter]
+    fn std_errors<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.std_errors.clone())
+    }
+
+    #[getter]
+    fn vcov_beta<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.inner.vcov_beta.as_ref())
+    }
+
+    #[getter]
+    fn vcov_freq<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.inner.vcov_freq.as_ref())
+    }
+
+    #[getter]
+    fn smooth_tests<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        smooth_tests_to_pylist(py, &self.inner.smooth_tests)
+    }
+
+    #[getter]
+    fn converged(&self) -> bool {
+        self.inner.converged
+    }
+
+    #[getter]
+    fn iterations(&self) -> usize {
+        self.inner.iterations
+    }
+
+    #[getter]
+    fn predicted<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyArray1<f64>>> {
+        self.predicted.as_ref().map(|p| PyArray1::from_slice(py, p))
+    }
+
+    /// Predict response (`response_scale=True`) or linear predictor (`response_scale=False`).
+    #[pyo3(signature = (x_smooth = None, *, x_param = None, offset = None, response_scale = true))]
+    fn predict<'py>(
+        &self,
+        py: Python<'py>,
+        x_smooth: Option<&Bound<'py, PyAny>>,
+        x_param: Option<&Bound<'py, PyAny>>,
+        offset: Option<&Bound<'py, PyAny>>,
+        response_scale: bool,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let xp_holder = match x_param {
+            Some(xp) => Some(extract_design_2d(xp)?),
+            None => None,
+        };
+        let off_vec = match offset {
+            Some(o) => Some(Array1F64::extract(o)?.as_slice()?.to_vec()),
+            None => None,
+        };
+        let inner = &self.inner;
+        if xp_holder.is_none()
+            && off_vec.is_none()
+            && response_scale
+            && !inner.bases.is_empty()
+            && inner.n_param_external == 0
+            && let Some(xs_obj) = x_smooth
+        {
+            let vecs = extract_smooth_matrix(xs_obj, None, Some(inner.bases.len()))?;
+            let pred = py
+                .detach(|| {
+                    let refs: Vec<&[f64]> = vecs.iter().map(Vec::as_slice).collect();
+                    inner.predict(&refs)
+                })
+                .map_err(so_err_to_py)?;
+            return Ok(vec_f64_to_pyarray1(py, pred));
+        }
+        let xs_mat = match x_smooth {
+            Some(xs) => Some(extract_smooth_mat_f64(xs, None)?),
+            None => None,
+        };
+        let xp_ref = match &xp_holder {
+            Some(h) => Some(h.as_mat_ref()?),
+            None => None,
+        };
+        let xs_ref = xs_mat.as_ref().map(Mat::as_ref);
+        let pred = py
+            .detach(|| inner.predict_spec(xp_ref, xs_ref, off_vec.as_deref(), response_scale))
+            .map_err(so_err_to_py)?;
+        Ok(vec_f64_to_pyarray1(py, pred))
+    }
+
+    /// Evaluate per-smooth additive contributions and pointwise Bayesian standard errors.
+    fn predict_terms<'py>(
+        &self,
+        py: Python<'py>,
+        x_smooth: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let xs_mat = extract_smooth_mat_f64(x_smooth, None)?;
+        let inner = &self.inner;
+        let preds = py
+            .detach(|| inner.predict_terms(xs_mat.as_ref()))
+            .map_err(so_err_to_py)?;
+        term_preds_to_pylist(py, preds)
+    }
+
+    /// Export GAM parameters as an AutoInfer 2.0 `EstimateVec` aligned to `sample`.
+    fn to_estimate_vec(&self, sample: &PySample) -> PyResult<PyEstimateVec> {
+        let root = sample.root_sample()?;
+        let ev = self.inner.to_estimate_vec(root).map_err(so_err_to_py)?;
+        Ok(PyEstimateVec::from_inner(ev))
+    }
+
+    fn summary(&self) -> PySummaryTable {
+        PySummaryTable::new(self.inner.summary())
+    }
+
+    #[pyo3(signature = (*, conf_int = true, level = 0.95))]
+    fn tidy<'py>(
+        &self,
+        py: Python<'py>,
+        conf_int: bool,
+        level: f64,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        tabular_fit_tidy(&self.inner, py, conf_int, level)
+    }
+
+    fn glance<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        tabular_fit_glance(&self.inner, py)
+    }
+
+    fn to_polars<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let cols = self.tidy(py, true, 0.95)?;
+        dict_to_polars(py, &cols)
+    }
+
+    fn to_pandas<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let cols = self.tidy(py, true, 0.95)?;
+        dict_to_pandas(py, &cols)
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default.as_ref())
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "GamResult(family={:?}, method='{}', edf_total={:.2}, converged={})",
+            self.inner.family,
+            gam_smoothing_method_str(self.inner.method),
+            self.inner.edf_total,
+            self.inner.converged
+        )
+    }
+}
+
+const BAM_RESULT_KEYS: &[&str] = &[
+    "family",
+    "link",
+    "method",
+    "intercept",
+    "smooth_coefs",
+    "lambdas",
+    "edf_total",
+    "edf_per_smooth",
+    "edf1_per_smooth",
+    "fitted",
+    "eta",
+    "residuals",
+    "deviance",
+    "gcv",
+    "ubre",
+    "scale",
+    "reml_score",
+    "ml_score",
+    "n_obs",
+    "n_param",
+    "coefficients",
+    "param_names",
+    "std_errors",
+    "vcov_beta",
+    "vcov_freq",
+    "smooth_tests",
+    "converged",
+    "iterations",
+    "predicted",
+    "discrete",
+    "chunk_size",
+    "n_discrete_bins",
+    "qr_r",
+];
+
+/// Frozen rich result handle for Big Additive Models (`fit_bam`).
+#[pyclass(frozen, mapping, name = "BamResult", module = "statoxide.reg")]
+pub(crate) struct PyBamResult {
+    inner: BamFit,
+}
+
+impl PyReadonlyMapping for PyBamResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(BAM_RESULT_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = gam_fit_to_dict(py, &self.inner.gam, None)?;
+        out.set_item("discrete", self.inner.discrete)?;
+        out.set_item("chunk_size", self.inner.chunk_size)?;
+        out.set_item("n_discrete_bins", self.inner.n_discrete_bins)?;
+        out.set_item("qr_r", mat_to_pyarray2(py, self.inner.qr_r.as_ref())?)?;
+        Ok(out)
+    }
+}
+
+#[pymethods]
+impl PyBamResult {
+    #[getter]
+    fn family(&self) -> String {
+        format!("{:?}", self.inner.gam.family)
+    }
+
+    #[getter]
+    fn link(&self) -> String {
+        format!("{:?}", self.inner.gam.link)
+    }
+
+    #[getter]
+    fn method(&self) -> &'static str {
+        gam_smoothing_method_str(self.inner.gam.method)
+    }
+
+    #[getter]
+    fn intercept(&self) -> f64 {
+        self.inner.gam.intercept
+    }
+
+    #[getter]
+    fn smooth_coefs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let out = PyList::empty(py);
+        for c in &self.inner.gam.smooth_coefs {
+            out.append(PyArray1::from_slice(py, c))?;
+        }
+        Ok(out)
+    }
+
+    #[getter]
+    fn lambdas<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.gam.lambdas.clone())
+    }
+
+    #[getter]
+    fn edf_total(&self) -> f64 {
+        self.inner.gam.edf_total
+    }
+
+    #[getter]
+    fn edf_per_smooth<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.gam.edf_per_smooth.clone())
+    }
+
+    #[getter]
+    fn edf1_per_smooth<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.gam.edf1_per_smooth.clone())
+    }
+
+    #[getter]
+    fn fitted<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.gam.fitted.clone())
+    }
+
+    #[getter]
+    fn eta<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.gam.eta.clone())
+    }
+
+    #[getter]
+    fn residuals<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.gam.residuals.clone())
+    }
+
+    #[getter]
+    fn deviance(&self) -> f64 {
+        self.inner.gam.deviance
+    }
+
+    #[getter]
+    fn gcv(&self) -> f64 {
+        self.inner.gam.gcv
+    }
+
+    #[getter]
+    fn ubre(&self) -> f64 {
+        self.inner.gam.ubre
+    }
+
+    #[getter]
+    fn scale(&self) -> f64 {
+        self.inner.gam.scale
+    }
+
+    #[getter]
+    fn reml_score(&self) -> Option<f64> {
+        self.inner.gam.reml_score
+    }
+
+    #[getter]
+    fn ml_score(&self) -> Option<f64> {
+        self.inner.gam.ml_score
+    }
+
+    #[getter]
+    fn n_obs(&self) -> usize {
+        self.inner.gam.n_obs
+    }
+
+    #[getter]
+    fn n_param(&self) -> usize {
+        self.inner.gam.n_param
+    }
+
+    #[getter]
+    fn coefficients<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.gam.coefficients.clone())
+    }
+
+    #[getter]
+    fn param_names(&self) -> Vec<String> {
+        self.inner.gam.param_names.clone()
+    }
+
+    #[getter]
+    fn std_errors<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.gam.std_errors.clone())
+    }
+
+    #[getter]
+    fn vcov_beta<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.inner.gam.vcov_beta.as_ref())
+    }
+
+    #[getter]
+    fn vcov_freq<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.inner.gam.vcov_freq.as_ref())
+    }
+
+    #[getter]
+    fn smooth_tests<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        smooth_tests_to_pylist(py, self.inner.smooth_tests())
+    }
+
+    #[getter]
+    fn converged(&self) -> bool {
+        self.inner.gam.converged
+    }
+
+    #[getter]
+    fn iterations(&self) -> usize {
+        self.inner.gam.iterations
+    }
+
+    #[getter]
+    fn discrete(&self) -> bool {
+        self.inner.discrete
+    }
+
+    #[getter]
+    fn chunk_size(&self) -> usize {
+        self.inner.chunk_size
+    }
+
+    #[getter]
+    fn n_discrete_bins(&self) -> usize {
+        self.inner.n_discrete_bins
+    }
+
+    #[getter]
+    fn qr_r<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.inner.qr_r.as_ref())
+    }
+
+    /// Predict response (`response_scale=True`) or linear predictor (`response_scale=False`).
+    #[pyo3(signature = (x_smooth = None, *, x_param = None, offset = None, response_scale = true))]
+    fn predict<'py>(
+        &self,
+        py: Python<'py>,
+        x_smooth: Option<&Bound<'py, PyAny>>,
+        x_param: Option<&Bound<'py, PyAny>>,
+        offset: Option<&Bound<'py, PyAny>>,
+        response_scale: bool,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let xp_holder = match x_param {
+            Some(xp) => Some(extract_design_2d(xp)?),
+            None => None,
+        };
+        let xs_mat = match x_smooth {
+            Some(xs) => Some(extract_smooth_mat_f64(xs, None)?),
+            None => None,
+        };
+        let off_vec = match offset {
+            Some(o) => Some(Array1F64::extract(o)?.as_slice()?.to_vec()),
+            None => None,
+        };
+        let xp_ref = match &xp_holder {
+            Some(h) => Some(h.as_mat_ref()?),
+            None => None,
+        };
+        let xs_ref = xs_mat.as_ref().map(Mat::as_ref);
+        let inner = &self.inner;
+        let pred = py
+            .detach(|| inner.predict_spec(xp_ref, xs_ref, off_vec.as_deref(), response_scale))
+            .map_err(so_err_to_py)?;
+        Ok(vec_f64_to_pyarray1(py, pred))
+    }
+
+    /// Evaluate per-smooth additive contributions and pointwise Bayesian standard errors.
+    fn predict_terms<'py>(
+        &self,
+        py: Python<'py>,
+        x_smooth: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let xs_mat = extract_smooth_mat_f64(x_smooth, None)?;
+        let inner = &self.inner;
+        let preds = py
+            .detach(|| inner.predict_terms(xs_mat.as_ref()))
+            .map_err(so_err_to_py)?;
+        term_preds_to_pylist(py, preds)
+    }
+
+    /// Export BAM parameters as an AutoInfer 2.0 `EstimateVec` aligned to `sample`.
+    fn to_estimate_vec(&self, sample: &PySample) -> PyResult<PyEstimateVec> {
+        let root = sample.root_sample()?;
+        let ev = self.inner.to_estimate_vec(root).map_err(so_err_to_py)?;
+        Ok(PyEstimateVec::from_inner(ev))
+    }
+
+    fn summary(&self) -> PySummaryTable {
+        PySummaryTable::new(self.inner.summary())
+    }
+
+    #[pyo3(signature = (*, conf_int = true, level = 0.95))]
+    fn tidy<'py>(
+        &self,
+        py: Python<'py>,
+        conf_int: bool,
+        level: f64,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        tabular_fit_tidy(&self.inner, py, conf_int, level)
+    }
+
+    fn glance<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        tabular_fit_glance(&self.inner, py)
+    }
+
+    fn to_polars<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let cols = self.tidy(py, true, 0.95)?;
+        dict_to_polars(py, &cols)
+    }
+
+    fn to_pandas<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let cols = self.tidy(py, true, 0.95)?;
+        dict_to_pandas(py, &cols)
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default.as_ref())
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "BamResult(family={:?}, method='{}', discrete={}, edf_total={:.2}, converged={})",
+            self.inner.gam.family,
+            gam_smoothing_method_str(self.inner.gam.method),
+            self.inner.discrete,
+            self.inner.gam.edf_total,
+            self.inner.gam.converged
+        )
+    }
+}
+
+/// Fit an `mgcv`-grade Generalized Additive Model (GAM) supporting P-spline (`ps`), Thin-Plate
+/// (`tp`), Cyclic Cubic (`cc`), Tensor Product (`te`), Tensor Interaction (`ti`), and Adaptive
+/// (`ad`) smooths with outer REML/ML/GCV/UBRE smoothness selection.
 #[pyfunction]
-#[pyo3(signature = (x_smooths, y, family = "gaussian", link = None, n_basis = 10, degree = 3, lambdas = None, max_iter = 100, tol = 1e-8, x_new = None, link_power = None))]
+#[pyo3(signature = (
+    x_smooths,
+    y,
+    family = "gaussian",
+    link = None,
+    n_basis = 10,
+    degree = 3,
+    lambdas = None,
+    max_iter = 100,
+    tol = 1e-8,
+    x_new = None,
+    link_power = None,
+    *,
+    smooth_terms = None,
+    x_param = None,
+    method = None,
+    weights = None,
+    offset = None,
+    include_intercept = true,
+    alpha = 0.05,
+    param_names = None,
+    nb_alpha = 1.0,
+    tweedie_power = 1.5,
+))]
 #[allow(
     clippy::too_many_arguments,
-    reason = "matches GAM P-spline basis/family/smoothing/prediction configuration surface"
+    reason = "preserves 0.8.1 fit_gam positional contract while exposing full mgcv GamSpec options"
 )]
-fn fit_gam<'py>(
-    py: Python<'py>,
-    x_smooths: &Bound<'py, PyAny>,
-    y: &Bound<'py, PyAny>,
+fn fit_gam(
+    py: Python<'_>,
+    x_smooths: Option<&Bound<'_, PyAny>>,
+    y: &Bound<'_, PyAny>,
     family: &str,
     link: Option<&str>,
     n_basis: usize,
     degree: usize,
-    lambdas: Option<&Bound<'py, PyAny>>,
+    lambdas: Option<&Bound<'_, PyAny>>,
     max_iter: usize,
     tol: f64,
-    x_new: Option<&Bound<'py, PyAny>>,
+    x_new: Option<&Bound<'_, PyAny>>,
     link_power: Option<f64>,
-) -> PyResult<Bound<'py, PyDict>> {
+    smooth_terms: Option<&Bound<'_, PyAny>>,
+    x_param: Option<&Bound<'_, PyAny>>,
+    method: Option<&str>,
+    weights: Option<&Bound<'_, PyAny>>,
+    offset: Option<&Bound<'_, PyAny>>,
+    include_intercept: bool,
+    alpha: f64,
+    param_names: Option<Vec<String>>,
+    nb_alpha: f64,
+    tweedie_power: f64,
+) -> PyResult<PyGamResult> {
     let yh = Array1F64::extract(y)?;
     let ys = yh.as_slice()?;
     let n_obs = ys.len();
-    let smooth_vecs = extract_smooth_matrix(x_smooths, Some(n_obs), None)?;
-    let x_new_vecs = match x_new {
-        Some(xn) => Some(extract_smooth_matrix(xn, None, Some(smooth_vecs.len()))?),
-        None => None,
-    };
-    let fam = parse_glm_family(family, 1.0, 1.5)?;
+    let fam = parse_glm_family(family, nb_alpha, tweedie_power)?;
     let parsed_link = resolve_glm_link(link, link_power)?;
     let lams = match lambdas {
         Some(l) => Some(Array1F64::extract(l)?.as_slice()?.to_vec()),
         None => None,
     };
-    let cfg = GamConfig {
-        n_basis,
-        degree,
-        link: parsed_link,
-        lambdas: lams,
-        max_iter,
-        tol,
-    };
 
-    let (fit, pred) = py
-        .detach(
-            || -> so_core::SoResult<(so_reg::GamFit, Option<Vec<f64>>)> {
+    let use_legacy = smooth_terms.is_none()
+        && x_param.is_none()
+        && method.is_none()
+        && weights.is_none()
+        && offset.is_none()
+        && include_intercept
+        && param_names.is_none()
+        && (alpha - 0.05).abs() <= f64::EPSILON;
+
+    if use_legacy {
+        let xs_obj = x_smooths
+            .ok_or_else(|| PyValueError::new_err("fit_gam requires `x_smooths` or `x_param`"))?;
+        let smooth_vecs = extract_smooth_matrix(xs_obj, Some(n_obs), None)?;
+        let x_new_vecs = match x_new {
+            Some(xn) => Some(extract_smooth_matrix(xn, None, Some(smooth_vecs.len()))?),
+            None => None,
+        };
+        let mut cb = GamConfig::builder()
+            .with_n_basis(n_basis)
+            .with_degree(degree)
+            .with_max_iter(max_iter)
+            .with_tol(tol);
+        if let Some(l) = parsed_link {
+            cb = cb.with_link(l);
+        }
+        if let Some(ls) = lams {
+            cb = cb.with_lambdas(ls);
+        }
+        let cfg = cb.build().map_err(so_err_to_py)?;
+
+        let (fit, pred) = py
+            .detach(|| -> so_core::SoResult<(GamFit, Option<Vec<f64>>)> {
                 let refs: Vec<&[f64]> = smooth_vecs.iter().map(Vec::as_slice).collect();
                 let f = GamModel::fit(&refs, ys, fam, &cfg)?;
                 let p = match &x_new_vecs {
@@ -4565,33 +6986,269 @@ fn fit_gam<'py>(
                     None => None,
                 };
                 Ok((f, p))
-            },
-        )
+            })
+            .map_err(so_err_to_py)?;
+
+        return Ok(PyGamResult {
+            inner: fit,
+            predicted: pred,
+        });
+    }
+
+    let xp_holder = match x_param {
+        Some(xp) => Some(extract_design_2d(xp)?),
+        None => None,
+    };
+    let xs_mat = match x_smooths {
+        Some(xs) => Some(extract_smooth_mat_f64(xs, Some(n_obs))?),
+        None => None,
+    };
+    let terms = match smooth_terms {
+        Some(st) => parse_smooth_terms(st)?,
+        None => match &xs_mat {
+            Some(m) => (0..m.ncols())
+                .map(|j| {
+                    SmoothTerm::new(
+                        format!("s(x{j})"),
+                        SmoothBasis::p_spline(n_basis, degree, 2),
+                        vec![j],
+                    )
+                })
+                .collect(),
+            None => Vec::new(),
+        },
+    };
+    let w_vec = match weights {
+        Some(w) => Some(Array1F64::extract(w)?.as_slice()?.to_vec()),
+        None => None,
+    };
+    let off_vec = match offset {
+        Some(o) => Some(Array1F64::extract(o)?.as_slice()?.to_vec()),
+        None => None,
+    };
+    let smooth_method = match method {
+        Some(m) => parse_gam_smoothing_method(m)?,
+        None => GamSmoothingMethod::Reml,
+    };
+    let mut sb = GamSpec::builder()
+        .with_method(smooth_method)
+        .with_include_intercept(include_intercept)
+        .with_max_iter(max_iter)
+        .with_tol(tol)
+        .with_alpha(alpha);
+    if let Some(l) = parsed_link {
+        sb = sb.with_link(l);
+    }
+    if let Some(ls) = lams {
+        sb = sb.with_lambdas(ls);
+    }
+    if let Some(pn) = param_names {
+        sb = sb.with_param_names(pn);
+    }
+    let spec = sb.build().map_err(so_err_to_py)?;
+    let x_new_mat = match x_new {
+        Some(xn) => Some(extract_smooth_mat_f64(xn, None)?),
+        None => None,
+    };
+
+    let xp_ref = match &xp_holder {
+        Some(h) => Some(h.as_mat_ref()?),
+        None => None,
+    };
+    let xs_ref = xs_mat.as_ref().map(Mat::as_ref);
+
+    let (fit, pred) = py
+        .detach(|| -> so_core::SoResult<(GamFit, Option<Vec<f64>>)> {
+            let f = GamModel::fit_spec(
+                xp_ref,
+                xs_ref,
+                &terms,
+                ys,
+                fam,
+                w_vec.as_deref(),
+                off_vec.as_deref(),
+                &spec,
+            )?;
+            let p = match &x_new_mat {
+                Some(xn) if f.n_param_external == 0 => {
+                    Some(f.predict_spec(None, Some(xn.as_ref()), None, true)?)
+                }
+                _ => None,
+            };
+            Ok((f, p))
+        })
         .map_err(so_err_to_py)?;
 
-    let coefs_list = PyList::empty(py);
-    for c in fit.smooth_coefs {
-        coefs_list.append(PyArray1::from_vec(py, c))?;
+    Ok(PyGamResult {
+        inner: fit,
+        predicted: pred,
+    })
+}
+
+/// Fit a Big Additive Model (`BamModel`) via exact streaming chunked QR (`discrete=False`)
+/// or Wood et al. (2017) covariate discretization (`discrete=True`).
+#[pyfunction]
+#[pyo3(signature = (
+    x_smooths,
+    y,
+    *,
+    smooth_terms = None,
+    x_param = None,
+    family = "gaussian",
+    link = None,
+    link_power = None,
+    nb_alpha = 1.0,
+    tweedie_power = 1.5,
+    method = "reml",
+    lambdas = None,
+    weights = None,
+    offset = None,
+    include_intercept = true,
+    discrete = false,
+    chunk_size = 10_000,
+    n_discrete_bins = 1000,
+    tensor_marginal_bins = 100,
+    n_basis = 10,
+    degree = 3,
+    max_iter = 100,
+    tol = 1e-9,
+    alpha = 0.05,
+    param_names = None,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors mgcv::bam chunked QR and discretization configuration options"
+)]
+fn fit_bam(
+    py: Python<'_>,
+    x_smooths: Option<&Bound<'_, PyAny>>,
+    y: &Bound<'_, PyAny>,
+    smooth_terms: Option<&Bound<'_, PyAny>>,
+    x_param: Option<&Bound<'_, PyAny>>,
+    family: &str,
+    link: Option<&str>,
+    link_power: Option<f64>,
+    nb_alpha: f64,
+    tweedie_power: f64,
+    method: &str,
+    lambdas: Option<&Bound<'_, PyAny>>,
+    weights: Option<&Bound<'_, PyAny>>,
+    offset: Option<&Bound<'_, PyAny>>,
+    include_intercept: bool,
+    discrete: bool,
+    chunk_size: usize,
+    n_discrete_bins: usize,
+    tensor_marginal_bins: usize,
+    n_basis: usize,
+    degree: usize,
+    max_iter: usize,
+    tol: f64,
+    alpha: f64,
+    param_names: Option<Vec<String>>,
+) -> PyResult<PyBamResult> {
+    let yh = Array1F64::extract(y)?;
+    let ys = yh.as_slice()?;
+    let n_obs = ys.len();
+    let fam = parse_glm_family(family, nb_alpha, tweedie_power)?;
+    let parsed_link = resolve_glm_link(link, link_power)?;
+    let smooth_method = parse_gam_smoothing_method(method)?;
+    let xp_holder = match x_param {
+        Some(xp) => Some(extract_design_2d(xp)?),
+        None => None,
+    };
+    let xs_mat = match x_smooths {
+        Some(xs) => Some(extract_smooth_mat_f64(xs, Some(n_obs))?),
+        None => None,
+    };
+    let terms = match smooth_terms {
+        Some(st) => parse_smooth_terms(st)?,
+        None => match &xs_mat {
+            Some(m) => (0..m.ncols())
+                .map(|j| {
+                    SmoothTerm::new(
+                        format!("s(x{j})"),
+                        SmoothBasis::p_spline(n_basis, degree, 2),
+                        vec![j],
+                    )
+                })
+                .collect(),
+            None => Vec::new(),
+        },
+    };
+    let lams = match lambdas {
+        Some(l) => Some(Array1F64::extract(l)?.as_slice()?.to_vec()),
+        None => None,
+    };
+    let w_vec = match weights {
+        Some(w) => Some(Array1F64::extract(w)?.as_slice()?.to_vec()),
+        None => None,
+    };
+    let off_vec = match offset {
+        Some(o) => Some(Array1F64::extract(o)?.as_slice()?.to_vec()),
+        None => None,
+    };
+
+    let mut bb = BamConfig::builder()
+        .with_method(smooth_method)
+        .with_include_intercept(include_intercept)
+        .with_max_iter(max_iter)
+        .with_tol(tol)
+        .with_alpha(alpha)
+        .with_chunk_size(chunk_size)
+        .with_discrete(discrete)
+        .with_n_discrete_bins(n_discrete_bins)
+        .with_tensor_marginal_bins(tensor_marginal_bins);
+    if let Some(l) = parsed_link {
+        bb = bb.with_link(l);
+    }
+    if let Some(ls) = lams {
+        bb = bb.with_lambdas(ls);
+    }
+    if let Some(pn) = param_names {
+        bb = bb.with_param_names(pn);
+    }
+    let cfg = bb.build().map_err(so_err_to_py)?;
+
+    let xp_ref = match &xp_holder {
+        Some(h) => Some(h.as_mat_ref()?),
+        None => None,
+    };
+    let xs_ref = xs_mat.as_ref().map(Mat::as_ref);
+
+    let fit = py
+        .detach(|| {
+            BamModel::fit_spec(
+                xp_ref,
+                xs_ref,
+                &terms,
+                ys,
+                fam,
+                w_vec.as_deref(),
+                off_vec.as_deref(),
+                &cfg,
+            )
+        })
+        .map_err(so_err_to_py)?;
+    Ok(PyBamResult { inner: fit })
+}
+
+/// Parse an additive GAM formula string supporting `s`, `ps`, `tp`, `cc`, `te`, `ti`, and `ad`.
+#[pyfunction]
+fn parse_gam_formula<'py>(py: Python<'py>, formula: &str) -> PyResult<Bound<'py, PyDict>> {
+    let parsed = core_parse_gam_formula(formula).map_err(so_err_to_py)?;
+    let smooths_list = PyList::empty(py);
+    for s in &parsed.smooths {
+        let sd = PyDict::new(py);
+        sd.set_item("label", &s.label)?;
+        sd.set_item("vars", s.vars.clone())?;
+        sd.set_item("basis", smooth_basis_to_pydict(py, &s.basis)?)?;
+        smooths_list.append(sd)?;
     }
     let out = PyDict::new(py);
-    out.set_item("intercept", fit.intercept)?;
-    out.set_item("smooth_coefs", coefs_list)?;
-    out.set_item("lambdas", vec_f64_to_pyarray1(py, fit.lambdas))?;
-    out.set_item("edf_total", fit.edf_total)?;
-    out.set_item(
-        "edf_per_smooth",
-        vec_f64_to_pyarray1(py, fit.edf_per_smooth),
-    )?;
-    out.set_item("fitted", vec_f64_to_pyarray1(py, fit.fitted))?;
-    out.set_item("eta", vec_f64_to_pyarray1(py, fit.eta))?;
-    out.set_item("deviance", fit.deviance)?;
-    out.set_item("gcv", fit.gcv)?;
-    out.set_item("converged", fit.converged)?;
-    out.set_item("iterations", fit.iterations)?;
-    match pred {
-        Some(p) => out.set_item("predicted", vec_f64_to_pyarray1(py, p))?,
-        None => out.set_item("predicted", py.None())?,
-    }
+    out.set_item("response", parsed.response)?;
+    out.set_item("has_intercept", parsed.has_intercept)?;
+    out.set_item("parametric_vars", parsed.parametric_vars)?;
+    out.set_item("smooths", smooths_list)?;
     Ok(out)
 }
 
@@ -5916,6 +8573,10 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     // Rich result handles
     sub.add_class::<PyLinearResult>()?;
     sub.add_class::<PyGlmResult>()?;
+    sub.add_class::<PyGamResult>()?;
+    sub.add_class::<PyBamResult>()?;
+    sub.add_class::<PyLmmResult>()?;
+    sub.add_class::<PyGlmmResult>()?;
     // Linear models & covariance
     sub.add_function(wrap_pyfunction!(fit_ols, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_ols_formula, &sub)?)?;
@@ -5959,6 +8620,8 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_function(wrap_pyfunction!(lowess, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_smoothing_spline, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_gam, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_bam, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(parse_gam_formula, &sub)?)?;
     // Wave 2 extended bindings (previously unbound + Tier-B)
     sub.add_function(wrap_pyfunction!(fit_hurdle, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_kernel_reg, &sub)?)?;

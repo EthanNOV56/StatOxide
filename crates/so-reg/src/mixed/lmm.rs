@@ -1,34 +1,41 @@
 //! Linear Mixed-Effects Models (`LmmModel`, exact Bates–Mächler–Bolker–Walker `lme4` profiled
-//! REML/ML via block-diagonal Woodbury factorization with zero $n \times n$ matrices) and
-//! Generalized Linear Mixed Models (`GlmmModel`, Laplace & Adaptive Gauss–Hermite Quadrature).
+//! REML/ML via block-diagonal Woodbury factorization with zero $n \times n$ matrices, plus
+//! structured random-effects covariances, `rePCA`, and AutoInfer 2.0 ergonomics).
 
 use std::collections::BTreeMap;
-use std::f64::consts::{PI, SQRT_2};
+use std::f64::consts::PI;
 
 use serde::{Deserialize, Serialize};
-use so_core::{ConfInt, SoError, SoResult, SummaryTable};
+use so_autodiff::HyperDual;
+use so_core::{
+    CoefficientRow, ConfInt, ConfigBuilder, FitDiagnostics, PostEstimable, Predictable, SoError,
+    SoResult, SummaryTable, TabularFit, VcovKind, WeightKind, validate_finite_slice,
+};
+use so_infer::{
+    Estimate, EstimateVec, HypothesisTarget, PredictScale, Rows, Sample, SingleIndexPredictor,
+};
 use so_linalg::{
     CholeskySolver, Mat, MatRef, ProductWorkspace, col_ref_from_slice, frobenius_norm, gram_xtx,
-    l2_norm, map_error, mat_mul, mat_mul_t, mat_vec_mul, mat_vec_mul_into, validate_finite_mat,
+    l2_norm, map_error, mat_mul, mat_mul_t, mat_to_row_major, mat_vec_mul, mat_vec_mul_into,
+    validate_finite_mat,
 };
 use so_optim::{
-    Bounds, DiffObjective, FiniteDiffObjective, LbfgsConfig, OptimConfig, PowellConfig,
-    ScalarObjective, TwiceDiffObjective, brent_min, minimize_lbfgs_b, powell,
+    Bounds, DiffObjective, LbfgsConfig, OptimConfig, PowellConfig, ScalarObjective, brent_min,
+    minimize_lbfgs_b, powell,
 };
-use so_special::{expit, gauss_hermite_nodes_weights, lgamma, logsumexp, softplus};
 
-use crate::glm::{GlmConfig, GlmFamily, GlmModel};
+use crate::mixed::cov::RandomCovStructure;
+use crate::mixed::repca::{DEFAULT_REPCA_TOL, RePcaReport, compute_re_pca};
 use crate::utils::{
-    CoefTableInput, build_summary_table, factor_equilibrated_qr_mat, invert_symmetric_matrix,
-    normal_inference, resolve_col_names, serde_mat, std_errors_from_vcov, symmetrize, t_inference,
-    validate_xy,
+    CoefTableInput, build_summary_table, factor_equilibrated_qr_mat, resolve_col_names, serde_mat,
+    serde_opt_mat, std_errors_from_vcov, symmetrize, t_inference, validate_xy,
 };
 
 // ============================================================================
-// 1. Linear Mixed-Effects Model (lme4 Profiled REML / ML)
+// 1. LmmConfig, LmmConfigBuilder, LmmSpec, LmmSpecBuilder
 // ============================================================================
 
-/// Configuration for [`LmmModel::fit`].
+/// Configuration for [`LmmModel::fit`] (100% 0.8.1 backwards-compatible).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LmmConfig {
     /// Estimate variance components by REML (`true`, default) or full ML (`false`).
@@ -54,6 +61,164 @@ impl Default for LmmConfig {
     }
 }
 
+impl LmmConfig {
+    /// Create a fluent [`LmmConfigBuilder`] starting from defaults.
+    #[must_use]
+    pub fn builder() -> LmmConfigBuilder {
+        LmmConfigBuilder::default()
+    }
+
+    /// Validate all configuration fields.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError`] if optimizer config or `alpha` is invalid.
+    pub fn validate(&self) -> SoResult<()> {
+        self.optim.validate()?;
+        if !self.alpha.is_finite() || self.alpha <= 0.0 || self.alpha >= 1.0 {
+            return Err(SoError::InvalidInput(format!(
+                "LmmConfig::alpha must lie in (0, 1), got {}",
+                self.alpha
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Fluent builder for [`LmmConfig`] implementing [`ConfigBuilder`].
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct LmmConfigBuilder {
+    config: LmmConfig,
+}
+
+impl LmmConfigBuilder {
+    /// Select REML (`true`) or full ML (`false`).
+    #[must_use]
+    pub const fn with_reml(mut self, reml: bool) -> Self {
+        self.config.reml = reml;
+        self
+    }
+
+    /// Set outer optimization stopping criteria.
+    #[must_use]
+    pub const fn with_optim(mut self, optim: OptimConfig) -> Self {
+        self.config.optim = optim;
+        self
+    }
+
+    /// Set confidence-interval significance level $\alpha \in (0, 1)$.
+    #[must_use]
+    pub const fn with_alpha(mut self, alpha: f64) -> Self {
+        self.config.alpha = alpha;
+        self
+    }
+}
+
+impl ConfigBuilder for LmmConfigBuilder {
+    type Config = LmmConfig;
+
+    fn build(self) -> SoResult<Self::Config> {
+        self.config.validate()?;
+        Ok(self.config)
+    }
+}
+
+/// Extended specification for [`LmmModel::fit_structured`] supporting all 7 [`RandomCovStructure`] variants.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LmmSpec {
+    /// Base LMM estimation configuration (`reml`, `optim`, `alpha`).
+    pub config: LmmConfig,
+    /// Random-effects covariance structure (default [`RandomCovStructure::Unstructured`]).
+    pub cov_structure: RandomCovStructure,
+    /// Optional strictly increasing time coordinates $t_0 < \dots < t_{q-1}$ for
+    /// [`RandomCovStructure::OrnsteinUhlenbeck`].
+    pub time_coords: Option<Vec<f64>>,
+}
+
+impl Default for LmmSpec {
+    fn default() -> Self {
+        Self {
+            config: LmmConfig::default(),
+            cov_structure: RandomCovStructure::Unstructured,
+            time_coords: None,
+        }
+    }
+}
+
+impl LmmSpec {
+    /// Create a fluent [`LmmSpecBuilder`].
+    #[must_use]
+    pub fn builder() -> LmmSpecBuilder {
+        LmmSpecBuilder::default()
+    }
+}
+
+/// Fluent builder for [`LmmSpec`] implementing [`ConfigBuilder`].
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct LmmSpecBuilder {
+    spec: LmmSpec,
+}
+
+impl LmmSpecBuilder {
+    /// Select REML (`true`) or full ML (`false`).
+    #[must_use]
+    pub const fn with_reml(mut self, reml: bool) -> Self {
+        self.spec.config.reml = reml;
+        self
+    }
+
+    /// Set optimizer stopping criteria.
+    #[must_use]
+    pub const fn with_optim(mut self, optim: OptimConfig) -> Self {
+        self.spec.config.optim = optim;
+        self
+    }
+
+    /// Set confidence-interval significance level $\alpha \in (0, 1)$.
+    #[must_use]
+    pub const fn with_alpha(mut self, alpha: f64) -> Self {
+        self.spec.config.alpha = alpha;
+        self
+    }
+
+    /// Select the random-effects covariance structure.
+    #[must_use]
+    pub const fn with_cov_structure(mut self, cov_structure: RandomCovStructure) -> Self {
+        self.spec.cov_structure = cov_structure;
+        self
+    }
+
+    /// Set strictly increasing time coordinates for [`RandomCovStructure::OrnsteinUhlenbeck`].
+    #[must_use]
+    pub fn with_time_coords(mut self, time_coords: Vec<f64>) -> Self {
+        self.spec.time_coords = Some(time_coords);
+        self
+    }
+}
+
+impl ConfigBuilder for LmmSpecBuilder {
+    type Config = LmmSpec;
+
+    fn build(self) -> SoResult<Self::Config> {
+        self.spec.config.validate()?;
+        if let Some(ref tc) = self.spec.time_coords {
+            validate_finite_slice("time_coords", tc)?;
+            for w in tc.windows(2) {
+                if w[1] <= w[0] {
+                    return Err(SoError::InvalidInput(
+                        "LmmSpec time_coords must be strictly increasing".to_owned(),
+                    ));
+                }
+            }
+        }
+        Ok(self.spec)
+    }
+}
+
+// ============================================================================
+// 2. LmmFit (100% 0.8.1 Backwards-Compatible + rePCA + Predictable/PostEstimable)
+// ============================================================================
+
 /// Fitted Linear Mixed-Effects Model ($y_g = X_g \beta + Z_g b_g + \varepsilon_g$,
 /// $b_g \sim \mathcal{N}(0, G)$, $\varepsilon_g \sim \mathcal{N}(0, \sigma^2 I)$).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -76,7 +241,7 @@ pub struct LmmFit {
     pub random_cov: Mat<f64>,
     /// Estimated residual variance $\hat{\sigma}^2$.
     pub sigma2: f64,
-    /// Relative covariance factor Cholesky parameter vector $\hat{\theta}$.
+    /// Relative covariance factor parameter vector $\hat{\theta}$.
     pub theta: Vec<f64>,
     /// Conditional modes (BLUPs) $\hat{b}_g = E[b_g \mid y]$ of shape `(n_groups, q)`.
     #[serde(with = "serde_mat")]
@@ -111,15 +276,152 @@ pub struct LmmFit {
     pub converged: bool,
     /// Fixed-effect predictor names.
     pub col_names: Vec<String>,
+    // ---- Wave B1 extensions ----
+    /// Active random-effects covariance structure.
+    pub cov_structure: RandomCovStructure,
+    /// Relative covariance factor $\Lambda_{\text{rel}} \in \mathbb{R}^{q \times d}$ in original $Z$
+    /// units satisfying $\hat{G} = \hat{\sigma}^2 \Lambda_{\text{rel}} \Lambda_{\text{rel}}^\top$.
+    #[serde(with = "serde_mat")]
+    pub lambda_rel: Mat<f64>,
+    /// Optional $n \times p$ unit-level GLS influence contributions for [`Self::to_estimate_vec`].
+    #[serde(with = "serde_opt_mat")]
+    pub(crate) unit_influence: Option<Mat<f64>>,
 }
 
 impl LmmFit {
+    /// Compute random-effects PCA (`rePCA`) singularity diagnostics using the default
+    /// `lme4::isSingular` threshold (`1e-4`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates errors from [`compute_re_pca`].
+    pub fn re_pca(&self) -> SoResult<RePcaReport> {
+        self.re_pca_with_tol(DEFAULT_REPCA_TOL)
+    }
+
+    /// Compute random-effects PCA (`rePCA`) singularity diagnostics with a custom threshold `tol`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates errors from [`compute_re_pca`].
+    pub fn re_pca_with_tol(&self, tol: f64) -> SoResult<RePcaReport> {
+        compute_re_pca(self.lambda_rel.as_ref(), tol)
+    }
+
+    /// Predict marginal fixed-effect response $X_{\text{new}} \hat{\beta}$.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError`] on column mismatch or non-finite inputs.
+    pub fn predict_fixed(&self, x_new: MatRef<'_, f64>) -> SoResult<Vec<f64>> {
+        if x_new.ncols() != self.beta.len() {
+            return Err(SoError::DimensionMismatch {
+                context: "LmmFit::predict_fixed x_new cols".to_owned(),
+                expected: self.beta.len(),
+                actual: x_new.ncols(),
+            });
+        }
+        validate_finite_mat("x_new", x_new)?;
+        mat_vec_mul(x_new, &self.beta)
+    }
+
+    /// Predict conditional response $X_{\text{new}} \hat{\beta} + Z_{\text{new}} \hat{b}_g$.
+    /// Unseen group IDs contribute `0.0` random effect (population-level fallback).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError`] on dimension mismatch or non-finite inputs.
+    pub fn predict_conditional(
+        &self,
+        x_new: MatRef<'_, f64>,
+        z_new: MatRef<'_, f64>,
+        groups_new: &[usize],
+    ) -> SoResult<Vec<f64>> {
+        let mut pred = self.predict_fixed(x_new)?;
+        let n = x_new.nrows();
+        let q = self.random_cov.nrows();
+        if z_new.nrows() != n || z_new.ncols() != q {
+            return Err(SoError::DimensionMismatch {
+                context: "LmmFit::predict_conditional z_new".to_owned(),
+                expected: n * q,
+                actual: z_new.nrows() * z_new.ncols(),
+            });
+        }
+        validate_finite_mat("z_new", z_new)?;
+        if groups_new.len() != n {
+            return Err(SoError::DimensionMismatch {
+                context: "LmmFit::predict_conditional groups_new".to_owned(),
+                expected: n,
+                actual: groups_new.len(),
+            });
+        }
+        for (i, &gid) in groups_new.iter().enumerate() {
+            if let Ok(g_idx) = self.group_ids.binary_search(&gid) {
+                let mut zb = 0.0_f64;
+                for k in 0..q {
+                    zb += z_new[(i, k)] * self.blups[(g_idx, k)];
+                }
+                pred[i] += zb;
+            }
+        }
+        Ok(pred)
+    }
+
+    /// Convert fixed-effect estimates into a composable [`EstimateVec`] aligned to `sample`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError`] if sample length mismatches `self.n_obs`.
+    pub fn to_estimate_vec(&self, sample: &Sample) -> SoResult<EstimateVec> {
+        self.to_estimate_vec_rows(&sample.rows())
+    }
+
+    /// Convert fixed-effect estimates into a composable [`EstimateVec`] aligned to explicit [`Rows`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError`] if row count mismatches `self.n_obs` or influence scores are absent.
+    pub fn to_estimate_vec_rows(&self, rows: &Rows) -> SoResult<EstimateVec> {
+        let infl = self.unit_influence.as_ref().ok_or_else(|| {
+            SoError::InvalidInput(
+                "LmmFit::to_estimate_vec missing unit influence scores".to_owned(),
+            )
+        })?;
+        if rows.len() != infl.nrows() {
+            return Err(SoError::DimensionMismatch {
+                context: "LmmFit::to_estimate_vec rows".to_owned(),
+                expected: infl.nrows(),
+                actual: rows.len(),
+            });
+        }
+        let p = self.beta.len();
+        let n = infl.nrows();
+        let mut ests = Vec::with_capacity(p);
+        let mut col = vec![0.0_f64; n];
+        for j in 0..p {
+            for (i, slot) in col.iter_mut().enumerate() {
+                *slot = infl[(i, j)];
+            }
+            ests.push(Estimate::from_contributions(
+                rows,
+                self.beta[j],
+                &col,
+                self.col_names[j].clone(),
+            )?);
+        }
+        EstimateVec::new(ests)?.with_names(self.col_names.clone())
+    }
+
     /// Format fixed-effects and variance-component results as a [`SummaryTable`].
     #[must_use]
     pub fn summary(&self) -> SummaryTable {
         let method = if self.reml { "REML" } else { "ML" };
         let metadata = vec![
             ("Method".to_owned(), method.to_owned()),
+            (
+                "Cov Structure".to_owned(),
+                format!("{:?}", self.cov_structure),
+            ),
             ("Observations".to_owned(), format!("{}", self.n_obs)),
             ("Groups".to_owned(), format!("{}", self.n_groups)),
             (
@@ -163,8 +465,119 @@ impl LmmFit {
     }
 }
 
-/// Retain the equilibrated random design in group order. Row indices map
-/// group-local predictions and residuals back to the original observations.
+impl Predictable<MatRef<'_, f64>> for LmmFit {
+    type Output = Vec<f64>;
+
+    fn predict(&self, input: &MatRef<'_, f64>) -> SoResult<Self::Output> {
+        self.predict_fixed(*input)
+    }
+}
+
+impl TabularFit for LmmFit {
+    fn model_label(&self) -> String {
+        let m = if self.reml { "REML" } else { "ML" };
+        format!("LMM ({m}, {:?})", self.cov_structure)
+    }
+
+    fn coefficient_rows(&self) -> Vec<CoefficientRow> {
+        let p = self.beta.len();
+        let mut rows = Vec::with_capacity(p);
+        for i in 0..p {
+            rows.push(CoefficientRow {
+                name: self.col_names[i].clone(),
+                estimate: self.beta[i],
+                std_error: self.std_errors[i],
+                statistic: self.t_values[i],
+                p_value: self.p_values[i],
+                conf_int: self.conf_int[i],
+            });
+        }
+        rows
+    }
+
+    fn vcov_kind(&self) -> VcovKind {
+        VcovKind::Homoskedastic
+    }
+
+    fn fit_diagnostics(&self) -> FitDiagnostics {
+        let p = self.beta.len();
+        FitDiagnostics {
+            n_obs: self.n_obs,
+            df_model: p as f64,
+            df_resid: (self.n_obs.saturating_sub(p)) as f64,
+            log_likelihood: Some(self.log_likelihood),
+            aic: Some(self.aic),
+            bic: Some(self.bic),
+            r_squared: Some(self.r2_marginal),
+            adj_r_squared: Some(self.r2_conditional),
+            converged: self.converged,
+            iterations: 1,
+            weight_kind: WeightKind::Uniform,
+            n_raw: Some(self.n_obs),
+            n_active: Some(self.n_obs),
+            n_eff: Some(self.n_obs as f64),
+        }
+    }
+}
+
+impl PostEstimable for LmmFit {
+    fn param_names(&self) -> &[String] {
+        &self.col_names
+    }
+
+    fn param_values(&self) -> &[f64] {
+        &self.beta
+    }
+
+    fn param_std_errors(&self) -> &[f64] {
+        &self.std_errors
+    }
+
+    fn param_vcov_row_major(&self) -> SoResult<Vec<f64>> {
+        Ok(mat_to_row_major(self.vcov_beta.as_ref()))
+    }
+
+    fn residual_df(&self) -> Option<f64> {
+        Some((self.n_obs.saturating_sub(self.beta.len())).max(1) as f64)
+    }
+}
+
+impl HypothesisTarget for LmmFit {
+    fn param_names(&self) -> &[String] {
+        &self.col_names
+    }
+
+    fn params(&self) -> &[f64] {
+        &self.beta
+    }
+
+    fn vcov(&self) -> SoResult<MatRef<'_, f64>> {
+        Ok(self.vcov_beta.as_ref())
+    }
+
+    fn vcov_kind(&self) -> VcovKind {
+        VcovKind::Homoskedastic
+    }
+
+    fn weight_kind(&self) -> WeightKind {
+        WeightKind::Uniform
+    }
+
+    fn residual_df(&self) -> Option<f64> {
+        PostEstimable::residual_df(self)
+    }
+}
+
+impl SingleIndexPredictor for LmmFit {
+    fn eval_link_hyperdual(&self, eta: HyperDual, _scale: PredictScale) -> SoResult<HyperDual> {
+        Ok(eta)
+    }
+}
+
+// ============================================================================
+// 3. Profiled REML/ML Woodbury Engine (supports general rectangular Lambda q x d)
+// ============================================================================
+
 struct GroupSufficientStats {
     rows: Vec<usize>,
     z: Mat<f64>,
@@ -187,8 +600,6 @@ impl GroupSufficientStats {
     }
 }
 
-/// Stack residuals and random-effect penalties in a bounded panel. Only
-/// Xᵀ[X y] is needed. Forming yᵀy here could overflow before fitting beta.
 struct ProfileProducts {
     panel: Mat<f64>,
     used: usize,
@@ -304,9 +715,6 @@ fn unpack_lower_tri(theta: &[f64], q: usize) -> Mat<f64> {
     lam
 }
 
-/// Scalar Cholesky factor of M_g = 1 + λ (ZᵀZ λ) for a single random effect.
-/// Keep both triangular divisions: replacing them by division by M_g changes
-/// the rounding of the profile used by the score-based refinement.
 struct ScalarGroupFactor {
     lambda: f64,
     lower: f64,
@@ -323,7 +731,6 @@ impl ScalarGroupFactor {
         Ok(Self { lambda, lower })
     }
 
-    /// Penalized mode u = M_g⁻¹ λ Zᵀv and random effect b = λu.
     fn mode(&self, ztv: f64) -> SoResult<(f64, f64)> {
         let rhs = self.lambda * ztv;
         let u = (rhs / self.lower) / self.lower;
@@ -343,28 +750,144 @@ impl LmmProfileContext<'_> {
             .map(|(eval, _)| eval)
     }
 
-    /// Evaluate the profiled REML/ML criterion and, optionally, conditional modes (BLUPs)
-    /// and the exact analytical gradient $\nabla_\theta d(\theta)$ via the envelope theorem.
     fn evaluate_core(
         &self,
         theta: &[f64],
         compute_blups: bool,
         compute_grad: bool,
     ) -> SoResult<(LmmProfileEval, Option<Vec<f64>>)> {
+        let q = self.q;
+        if q == 1 && !compute_grad {
+            return self.evaluate_scalar_fast(theta[0], compute_blups);
+        }
+        let lam = unpack_lower_tri(theta, q);
+        let (eval, g_lam_opt) = self.evaluate_lambda(lam.as_ref(), compute_blups, compute_grad)?;
+        let grad_opt = g_lam_opt.map(|g_lam| {
+            let mut grad_theta = Vec::with_capacity(theta.len());
+            for i in 0..q {
+                for j in 0..=i {
+                    grad_theta.push(g_lam[(i, j)]);
+                }
+            }
+            grad_theta
+        });
+        Ok((eval, grad_opt))
+    }
+
+    fn evaluate_scalar_fast(
+        &self,
+        lam_scalar: f64,
+        compute_blups: bool,
+    ) -> SoResult<(LmmProfileEval, Option<Vec<f64>>)> {
+        let n = self.x.nrows();
+        let p = self.x.ncols();
+        let n_groups = self.groups.len();
+        let mut products = ProfileProducts::new(p, n.saturating_add(n_groups));
+        let mut log_det_v = 0.0_f64;
+        let mut scalar_factors = Vec::with_capacity(n_groups);
+        let mut u_xy = Mat::zeros(1, p + 1);
+        let mut w_xy = Mat::zeros_row_major(1, p + 1);
+
+        for g in &self.groups {
+            let factor = ScalarGroupFactor::factor(lam_scalar, g.ztz[(0, 0)])?;
+            log_det_v += 2.0 * factor.lower.ln();
+            for c in 0..=p {
+                (u_xy[(0, c)], w_xy[(0, c)]) = factor.mode(g.ztxy[(0, c)])?;
+            }
+            scalar_factors.push(factor);
+            products.add_group(self, g, w_xy.as_ref(), u_xy.as_ref(), None)?;
+        }
+        products.flush()?;
+        let mut xt_vinv_x = products
+            .cross
+            .as_ref()
+            .subcols(0, p)
+            .map_err(map_error)?
+            .to_owned_mat();
+        let xt_vinv_y: Vec<_> = (0..p).map(|i| products.cross[(i, p)]).collect();
+        symmetrize(&mut xt_vinv_x)?;
+
+        let chol_x = CholeskySolver::factor(xt_vinv_x.as_ref())?;
+        let beta = chol_x.solve(col_ref_from_slice(&xt_vinv_y))?.into_vec();
+
+        let xb = mat_vec_mul(self.x, &beta)?;
+        let mut r2_quad = 0.0_f64;
+        let mut blups = Mat::<f64>::zeros(if compute_blups { n_groups } else { 0 }, 1);
+        let max_group = self.groups.iter().map(|g| g.rows.len()).max().unwrap_or(0);
+        let mut residual = vec![0.0_f64; max_group];
+        let mut d_g = [0.0_f64; 1];
+        let mut u_hat = [0.0_f64; 1];
+        let mut b_hat = [0.0_f64; 1];
+
+        for (g_idx, g) in self.groups.iter().enumerate() {
+            let r = &mut residual[..g.rows.len()];
+            for (ri, &i) in r.iter_mut().zip(&g.rows) {
+                *ri = self.y[i] - xb[i];
+            }
+            if let Some(z) = g.z.try_as_col_major_slice() {
+                d_g[0] = so_linalg::dot(z, r)?;
+            } else {
+                mat_vec_mul_into(g.z.as_ref().transpose(), r, &mut d_g)?;
+            }
+            (u_hat[0], b_hat[0]) = scalar_factors[g_idx].mode(d_g[0])?;
+            so_linalg::mat_vec_update(1., r, -1., g.z.as_ref(), &b_hat)?;
+            r2_quad += so_linalg::dot(r, r)? + u_hat[0] * u_hat[0];
+            if compute_blups {
+                blups[(g_idx, 0)] = b_hat[0];
+            }
+        }
+
+        let r2_quad = r2_quad.max(1e-300);
+        let nf = n as f64;
+        let pf = p as f64;
+        let (sigma2, criterion) = if self.reml {
+            let dfr = nf - pf;
+            let s2 = r2_quad / dfr;
+            let crit = log_det_v + chol_x.log_det() + dfr * (1.0 + (2.0 * PI * s2).ln());
+            (s2, crit)
+        } else {
+            let s2 = r2_quad / nf;
+            let crit = log_det_v + nf * (1.0 + (2.0 * PI * s2).ln());
+            (s2, crit)
+        };
+        let xt_vinv_x_inv = if compute_blups {
+            let mut inv = chol_x.inverse()?;
+            symmetrize(&mut inv)?;
+            inv
+        } else {
+            Mat::zeros(0, 0)
+        };
+        Ok((
+            LmmProfileEval {
+                criterion,
+                beta,
+                sigma2,
+                xt_vinv_x_inv,
+                blups,
+            },
+            None,
+        ))
+    }
+
+    /// Evaluate profiled REML/ML criterion and exact envelope-theorem matrix gradient
+    /// $G_\Lambda = \partial d / \partial \Lambda \in \mathbb{R}^{q \times d}$ for ANY
+    /// rectangular covariance factor $\Lambda \in \mathbb{R}^{q \times d}$ ($1 \le d \le q$).
+    fn evaluate_lambda(
+        &self,
+        lam: MatRef<'_, f64>,
+        compute_blups: bool,
+        compute_grad: bool,
+    ) -> SoResult<(LmmProfileEval, Option<Mat<f64>>)> {
         let n = self.x.nrows();
         let p = self.x.ncols();
         let q = self.q;
-        let lam = unpack_lower_tri(theta, q);
+        let d = lam.ncols();
+        let n_groups = self.groups.len();
 
-        let mut products =
-            ProfileProducts::new(p, n.saturating_add(self.groups.len().saturating_mul(q)));
+        let mut products = ProfileProducts::new(p, n.saturating_add(n_groups.saturating_mul(d)));
         let mut log_det_v = 0.0_f64;
 
-        let n_groups = self.groups.len();
-        // Only the score needs the dense factor and group derivative matrices.
-        let scalar = q == 1 && !compute_grad;
-        let mut scalar_factors = Vec::with_capacity(if scalar { n_groups } else { 0 });
-        let mut group_chols = Vec::with_capacity(if scalar { 0 } else { n_groups });
+        let mut group_chols = Vec::with_capacity(n_groups);
         let mut group_a_lams: Vec<Mat<f64>> = if compute_grad {
             Vec::with_capacity(n_groups)
         } else {
@@ -376,47 +899,29 @@ impl LmmProfileContext<'_> {
             Vec::new()
         };
 
-        let mut projected = vec![0.; q];
-        let mut transformed = vec![0.; q];
-        let mut u_xy = Mat::zeros(usize::from(scalar), p + 1);
-        let mut w_xy = Mat::zeros_row_major(usize::from(scalar), p + 1);
         for g in &self.groups {
-            // Cancellation-free penalized-LS identities (Bates et al. 2015):
-            //   U_{g,X} = M_g^{-1} Lambda^T (Z_g^T X_g),  W_{g,X} = Lambda U_{g,X},
-            //   u_{g,y} = M_g^{-1} Lambda^T (Z_g^T y_g),  w_{g,y} = Lambda u_{g,y},
-            //   X_g^T V_g^{-1} X_g = (X_g - Z_g W_{g,X})^T (X_g - Z_g W_{g,X}) + U_{g,X}^T U_{g,X},
-            //   X_g^T V_g^{-1} y_g = (X_g - Z_g W_{g,X})^T (y_g - Z_g w_{g,y}) + U_{g,X}^T u_{g,y}.
-            if scalar {
-                let factor = ScalarGroupFactor::factor(theta[0], g.ztz[(0, 0)])?;
-                log_det_v += 2.0 * factor.lower.ln();
-                for c in 0..=p {
-                    (u_xy[(0, c)], w_xy[(0, c)]) = factor.mode(g.ztxy[(0, c)])?;
-                }
-                scalar_factors.push(factor);
-            } else {
-                // M_g = I_q + Lambda^T (Z_g^T Z_g) Lambda (strictly SPD even when Lambda = 0).
-                let a_lam = mat_mul(g.ztz.as_ref(), lam.as_ref())?;
-                let mut m_g = mat_mul(lam.as_ref().transpose(), a_lam.as_ref())?;
-                for k in 0..q {
-                    m_g[(k, k)] += 1.0;
-                }
-                symmetrize(&mut m_g)?;
-                let chol_m = CholeskySolver::factor(m_g.as_ref())?;
-                log_det_v += chol_m.log_det();
+            // M_g = I_d + Lambda^T (Z_g^T Z_g) Lambda (d x d strictly SPD).
+            let a_lam = mat_mul(g.ztz.as_ref(), lam)?;
+            let mut m_g = mat_mul(lam.transpose(), a_lam.as_ref())?;
+            for k in 0..d {
+                m_g[(k, k)] += 1.0;
+            }
+            symmetrize(&mut m_g)?;
+            let chol_m = CholeskySolver::factor(m_g.as_ref())?;
+            log_det_v += chol_m.log_det();
 
-                let lt_b = mat_mul(lam.as_ref().transpose(), g.ztxy.as_ref())?;
-                u_xy = chol_m.solve_mat(lt_b.as_ref())?;
-                w_xy = mat_mul(lam.as_ref(), u_xy.as_ref())?;
-                group_chols.push(chol_m);
-                if compute_grad {
-                    group_a_lams.push(a_lam);
-                }
+            let lt_b = mat_mul(lam.transpose(), g.ztxy.as_ref())?;
+            let u_xy = chol_m.solve_mat(lt_b.as_ref())?;
+            let w_xy = mat_mul(lam, u_xy.as_ref())?;
+            group_chols.push(chol_m);
+            if compute_grad {
+                group_a_lams.push(a_lam);
             }
 
             let mut score = (compute_grad && self.reml).then(|| Mat::zeros(q, p));
             products.add_group(self, g, w_xy.as_ref(), u_xy.as_ref(), score.as_mut())?;
             if let Some(j_g) = score {
-                group_reml_jk.push((j_g, std::mem::replace(&mut u_xy, Mat::zeros(0, 0))));
+                group_reml_jk.push((j_g, u_xy));
             }
         }
         products.flush()?;
@@ -432,9 +937,6 @@ impl LmmProfileContext<'_> {
         let chol_x = CholeskySolver::factor(xt_vinv_x.as_ref())?;
         let beta = chol_x.solve(col_ref_from_slice(&xt_vinv_y))?.into_vec();
 
-        // Exact cancellation-free penalized weighted RSS (Bates et al. 2015 eq. 18):
-        //   r_g^T V_g^{-1} r_g = ||r_g - Z_g b_hat_g||_2^2 + ||u_hat_g||_2^2 >= 0,
-        // where u_hat_g = M_g^{-1} Lambda^T (Z_g^T r_g) and b_hat_g = Lambda u_hat_g.
         let xb = mat_vec_mul(self.x, &beta)?;
         let mut r2_quad = 0.0_f64;
         let mut blups = Mat::<f64>::zeros(if compute_blups { n_groups } else { 0 }, q);
@@ -445,29 +947,22 @@ impl LmmProfileContext<'_> {
         };
 
         let mut d_g = vec![0.0_f64; q];
-        let mut u_hat = vec![0.0; usize::from(scalar)];
+        let mut projected = vec![0.0_f64; d];
+        let mut transformed = vec![0.0_f64; q];
         let max_group = self.groups.iter().map(|g| g.rows.len()).max().unwrap_or(0);
-        let mut residual = vec![0.; max_group];
+        let mut residual = vec![0.0_f64; max_group];
+
         for (g_idx, g) in self.groups.iter().enumerate() {
             let r = &mut residual[..g.rows.len()];
             for (ri, &i) in r.iter_mut().zip(&g.rows) {
                 *ri = self.y[i] - xb[i];
             }
-            if q == 1
-                && let Some(z) = g.z.try_as_col_major_slice()
-            {
-                d_g[0] = so_linalg::dot(z, r)?;
-            } else {
-                mat_vec_mul_into(g.z.as_ref().transpose(), r, &mut d_g)?;
-            }
-            if scalar {
-                (u_hat[0], transformed[0]) = scalar_factors[g_idx].mode(d_g[0])?;
-            } else {
-                so_linalg::mat_vec_mul_into(lam.as_ref().transpose(), &d_g, &mut projected)?;
-                let chol_m = &group_chols[g_idx];
-                u_hat = chol_m.solve(col_ref_from_slice(&projected))?.into_vec();
-                so_linalg::mat_vec_mul_into(lam.as_ref(), &u_hat, &mut transformed)?;
-            }
+            mat_vec_mul_into(g.z.as_ref().transpose(), r, &mut d_g)?;
+            mat_vec_mul_into(lam.transpose(), &d_g, &mut projected)?;
+            let u_hat = group_chols[g_idx]
+                .solve(col_ref_from_slice(&projected))?
+                .into_vec();
+            mat_vec_mul_into(lam, &u_hat, &mut transformed)?;
             so_linalg::mat_vec_update(1., r, -1., g.z.as_ref(), &transformed)?;
             r2_quad += so_linalg::dot(r, r)? + so_linalg::dot(&u_hat, &u_hat)?;
             if compute_blups {
@@ -477,7 +972,7 @@ impl LmmProfileContext<'_> {
             }
             if compute_grad {
                 let d_res_g = mat_vec_mul(g.z.as_ref().transpose(), r)?;
-                grad_group_res_u.push((d_res_g, std::mem::take(&mut u_hat)));
+                grad_group_res_u.push((d_res_g, u_hat));
             }
         }
 
@@ -503,15 +998,9 @@ impl LmmProfileContext<'_> {
             Mat::<f64>::zeros(0, 0)
         };
 
-        // Exact envelope-theorem gradient (cancellation-free via direct conditional residuals):
-        // d(crit)/d(Lambda) = 2 sum_g [ A_g Lambda M_g^{-1}
-        //                             - (1/sigma^2) Z_g^T (r_g - Z_g b_hat_g) u_g^T
-        //                             - 1_{REML} J_g (X^T V^{-1} X)^{-1} K_g^T ]
-        // where K_g = M_g^{-1} Lambda^T B_g and J_g = Z_g^T (X_g - Z_g Lambda K_g).
         let grad_opt = if compute_grad {
             let inv_sigma2 = 1.0 / sigma2.max(1e-300);
-            let mut g_lam = Mat::<f64>::zeros(q, q);
-
+            let mut g_lam = Mat::<f64>::zeros(q, d);
             for g_idx in 0..n_groups {
                 let chol_m = &group_chols[g_idx];
                 let a_lam = &group_a_lams[g_idx];
@@ -540,14 +1029,7 @@ impl LmmProfileContext<'_> {
                     )?;
                 }
             }
-
-            let mut grad_theta = Vec::with_capacity(theta.len());
-            for i in 0..q {
-                for j in 0..=i {
-                    grad_theta.push(g_lam[(i, j)]);
-                }
-            }
-            Some(grad_theta)
+            Some(g_lam)
         } else {
             None
         };
@@ -563,6 +1045,49 @@ impl LmmProfileContext<'_> {
             grad_opt,
         ))
     }
+
+    /// Compute $n \times p$ unit-level GLS influence contributions $(X^\top V^{-1} X)^{-1} X_i^\top (V^{-1} r)_i$
+    /// in original $X$ units for `LmmFit::to_estimate_vec`.
+    fn compute_unit_influence(
+        &self,
+        lam: MatRef<'_, f64>,
+        beta_eq: &[f64],
+        xt_vinv_x_inv_eq: MatRef<'_, f64>,
+        x_scales: &[f64],
+    ) -> SoResult<Mat<f64>> {
+        let n = self.x.nrows();
+        let p = self.x.ncols();
+        let xb = mat_vec_mul(self.x, beta_eq)?;
+        let mut vinv_r = vec![0.0_f64; n];
+
+        for g in &self.groups {
+            let mut r = vec![0.0_f64; g.rows.len()];
+            for (k, &i) in g.rows.iter().enumerate() {
+                r[k] = self.y[i] - xb[i];
+            }
+            let a_lam = mat_mul(g.ztz.as_ref(), lam)?;
+            let mut m_g = mat_mul(lam.transpose(), a_lam.as_ref())?;
+            for k in 0..lam.ncols() {
+                m_g[(k, k)] += 1.0;
+            }
+            symmetrize(&mut m_g)?;
+            let chol_m = CholeskySolver::factor(m_g.as_ref())?;
+            let ztr = mat_vec_mul(g.z.as_ref().transpose(), &r)?;
+            let lt_ztr = mat_vec_mul(lam.transpose(), &ztr)?;
+            let u_hat = chol_m.solve(col_ref_from_slice(&lt_ztr))?.into_vec();
+            let b_hat = mat_vec_mul(lam, &u_hat)?;
+            so_linalg::mat_vec_update(1.0, &mut r, -1.0, g.z.as_ref(), &b_hat)?;
+            for (k, &i) in g.rows.iter().enumerate() {
+                vinv_r[i] = r[k];
+            }
+        }
+
+        // infl_orig[i, j] = (1 / x_scales[j]) * (X_eq[i, :] * xt_vinv_x_inv_eq)[:, j] * vinv_r[i]
+        let x_c = mat_mul(self.x, xt_vinv_x_inv_eq)?;
+        Ok(Mat::from_fn(n, p, |i, j| {
+            (x_c[(i, j)] * vinv_r[i]) / x_scales[j]
+        }))
+    }
 }
 
 impl ScalarObjective for LmmProfileContext<'_> {
@@ -571,11 +1096,6 @@ impl ScalarObjective for LmmProfileContext<'_> {
     }
 }
 
-/// Scaled log-diagonal Cholesky objective for interior SPD optimization of $\Lambda$.
-///
-/// Parameterizes row-scaled $\tilde{\Lambda}_{ii} = \exp(\eta_{ii}) > 0$ and
-/// $\tilde{\Lambda}_{ij} = \eta_{ij}$ ($i > j$), preventing L-BFGS-B from becoming trapped
-/// on the zero-gradient saddle point $\Lambda_{ii} = 0$.
 struct LmmLogCholObj<'a> {
     ctx: &'a LmmProfileContext<'a>,
     inv_z_scales: &'a [f64],
@@ -636,7 +1156,6 @@ impl ScalarObjective for LmmLogCholObj<'_> {
     fn value(&self, eta: &[f64]) -> SoResult<f64> {
         let theta = self.eta_to_theta(eta);
         let mut val = self.ctx.evaluate(&theta, false)?.criterion;
-        // Soft barrier outside [-20, 10] for unconstrained Powell fallback.
         let mut idx = 0usize;
         for i in 0..self.ctx.q {
             for j in 0..=i {
@@ -679,8 +1198,6 @@ impl DiffObjective for LmmLogCholObj<'_> {
     }
 }
 
-/// Row-scaled direct lower-triangular $\tilde{\Lambda}$ objective for exact boundary polishing
-/// and projected KKT optimality verification.
 struct LmmScaledDirectObj<'a> {
     ctx: &'a LmmProfileContext<'a>,
     inv_z_scales: &'a [f64],
@@ -727,8 +1244,45 @@ impl DiffObjective for LmmScaledDirectObj<'_> {
     }
 }
 
-/// Compute a data-driven Method-of-Moments starting point for scaled lower-triangular $\tilde{\Lambda}$
-/// from per-group OLS residuals.
+struct LmmStructuredObj<'a> {
+    ctx: &'a LmmProfileContext<'a>,
+    cov_structure: RandomCovStructure,
+    time_coords: Option<&'a [f64]>,
+}
+
+impl ScalarObjective for LmmStructuredObj<'_> {
+    fn value(&self, theta: &[f64]) -> SoResult<f64> {
+        let lam = self
+            .cov_structure
+            .build_lambda(self.ctx.q, theta, self.time_coords)?;
+        Ok(self
+            .ctx
+            .evaluate_lambda(lam.as_ref(), false, false)?
+            .0
+            .criterion)
+    }
+}
+
+impl DiffObjective for LmmStructuredObj<'_> {
+    fn value_and_grad(&self, theta: &[f64], grad: &mut [f64]) -> SoResult<f64> {
+        let lam = self
+            .cov_structure
+            .build_lambda(self.ctx.q, theta, self.time_coords)?;
+        let (eval, g_lam_opt) = self.ctx.evaluate_lambda(lam.as_ref(), false, true)?;
+        let g_lam = g_lam_opt.ok_or_else(|| {
+            SoError::NumericalInstability("LmmStructuredObj: missing gradient".to_owned())
+        })?;
+        let g_theta = self.cov_structure.contract_grad(
+            self.ctx.q,
+            theta,
+            self.time_coords,
+            g_lam.as_ref(),
+        )?;
+        grad.copy_from_slice(&g_theta);
+        Ok(eval.criterion)
+    }
+}
+
 fn lmm_mom_initial_tilde(
     ctx: &LmmProfileContext<'_>,
     z_scales: &[f64],
@@ -806,6 +1360,10 @@ fn lmm_mom_initial_tilde(
     Ok(Some(tilde))
 }
 
+// ============================================================================
+// 4. LmmModel::fit (0.8.1 Compatible) & LmmModel::fit_structured
+// ============================================================================
+
 /// Linear Mixed-Effects Model estimator using exact Bates et al. (`lme4`) profiled REML / ML.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LmmModel;
@@ -813,9 +1371,6 @@ pub struct LmmModel;
 impl LmmModel {
     /// Fit a Linear Mixed-Effects Model with fixed-effect design `x` ($n \times p$),
     /// random-effect design `z` ($n \times q$), and group identifiers `groups` (length $n$).
-    ///
-    /// For a random-intercept model, pass an $n \times 1$ column of ones as `z`.
-    /// For random intercept + random slope, pass `[1, x_slope]` ($n \times 2$) as `z`.
     ///
     /// # Errors
     ///
@@ -853,10 +1408,9 @@ impl LmmModel {
                 actual: n,
             });
         }
-        config.optim.validate()?;
+        config.validate()?;
         let names = resolve_col_names(p, col_names)?;
 
-        // Partition rows deterministically by group id and precompute sufficient cross-products.
         let mut group_map: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         for (i, &gid) in groups.iter().enumerate() {
             group_map.entry(gid).or_default().push(i);
@@ -870,8 +1424,6 @@ impl LmmModel {
             });
         }
 
-        // Power-of-two column equilibration of BOTH X and Z (including q == 1) so
-        // cross-products, Cholesky factors, and variance-ratio optimization stay O(1).
         let (qr_x, x_scales, x_zero, x_eq) = factor_equilibrated_qr_mat(x, n)?;
         if qr_x.rank() < p || x_zero.iter().any(|&b| b) {
             return Err(SoError::SingularMatrix(format!(
@@ -912,9 +1464,7 @@ impl LmmModel {
             groups: group_stats,
         };
 
-        // Optimize profiled deviance over packed lower-triangular Lambda (theta) in equilibrated Z units.
         let (best_theta, converged) = if q == 1 {
-            // 1D exact multi-bracket scan (up to 1e8+ for high ICC) + log-space Brent refinement.
             let grid = [
                 0.0_f64, 1e-4, 1e-2, 0.05, 0.15, 0.4, 1.0, 2.5, 6.0, 15.0, 40.0, 120.0, 400.0,
                 1.5e3, 6e3, 2.5e4, 1e5, 4e5, 2e6, 1e7, 1e8,
@@ -973,9 +1523,6 @@ impl LmmModel {
             if f_zero <= f_brent {
                 (vec![0.0], true)
             } else {
-                // Objective values can round to the same f64 on either side
-                // of the optimum. Refine a locally bracketed minimum using
-                // the analytic profile score, preserving the selected basin.
                 let score = |t| -> SoResult<f64> {
                     let (_, gradient) = ctx.evaluate_core(&[t], false, true)?;
                     gradient.and_then(|g| g.first().copied()).ok_or_else(|| {
@@ -1059,7 +1606,6 @@ impl LmmModel {
             let mut best_tilde = starts[0].clone();
             let mut best_val = direct_obj.value(&best_tilde).unwrap_or(f64::INFINITY);
 
-            // Phase 1: Multi-start scaled log-diagonal Cholesky optimization with exact gradient.
             for t0 in &starts {
                 let eta0 = log_obj.tilde_to_eta(t0);
                 if let Ok(res) = minimize_lbfgs_b(&log_obj, &eta0, &log_bounds, &lbfgs_cfg) {
@@ -1073,7 +1619,6 @@ impl LmmModel {
                 }
             }
 
-            // Phase 2: Exact boundary snap & direct scaled L-BFGS-B polish.
             let mut snapped = best_tilde.clone();
             let mut any_snapped = false;
             for &d_idx in &diag_indices {
@@ -1099,7 +1644,6 @@ impl LmmModel {
                 direct_converged = res.converged;
             }
 
-            // Phase 3: Second-order saddle-point escape check on any active zero diagonal.
             for _ in 0..2 {
                 let mut escaped = false;
                 for &d_idx in &diag_indices {
@@ -1140,7 +1684,6 @@ impl LmmModel {
                 }
             }
 
-            // Phase 4: Check exact KKT projected gradient; if not yet tight, run Powell + polish.
             let mut g_tilde = vec![0.0_f64; n_theta];
             let _ = direct_obj.value_and_grad(&best_tilde, &mut g_tilde)?;
             let mut p_gnorm = direct_bounds.projected_grad_norm(&best_tilde, &g_tilde);
@@ -1180,24 +1723,14 @@ impl LmmModel {
         };
 
         let eval = ctx.evaluate(&best_theta, true)?;
-        let lam = unpack_lower_tri(&best_theta, q);
-        let mut random_cov_eq = mat_mul_t(lam.as_ref(), lam.as_ref())?;
-        for j in 0..q {
-            for i in 0..q {
-                random_cov_eq[(i, j)] *= eval.sigma2;
-            }
-        }
-        symmetrize(&mut random_cov_eq)?;
-
-        let mut random_cov = Mat::from_fn(q, q, |i, j| {
-            if z_zero[i] || z_zero[j] {
+        let lam_eq = unpack_lower_tri(&best_theta, q);
+        let lam_orig = Mat::from_fn(q, q, |i, j| {
+            if z_zero[i] {
                 0.0
             } else {
-                random_cov_eq[(i, j)] / (z_scales[i] * z_scales[j])
+                lam_eq[(i, j)] / z_scales[i]
             }
         });
-        symmetrize(&mut random_cov)?;
-
         let mut theta_orig = Vec::with_capacity(best_theta.len());
         let mut t_idx = 0usize;
         for i in 0..q {
@@ -1211,406 +1744,78 @@ impl LmmModel {
             }
         }
 
-        let beta_orig: Vec<f64> = eval
-            .beta
-            .iter()
-            .zip(x_scales.iter())
-            .map(|(&b, &s)| b / s)
-            .collect();
-        let mut vcov_beta = Mat::from_fn(p, p, |i, j| {
-            eval.sigma2 * eval.xt_vinv_x_inv[(i, j)] / (x_scales[i] * x_scales[j])
-        });
-        symmetrize(&mut vcov_beta)?;
-        let std_errors = std_errors_from_vcov(vcov_beta.as_ref());
-        let df_approx = (n - p) as f64;
-        let (t_values, p_values, conf_int) =
-            t_inference(&beta_orig, &std_errors, df_approx, config.alpha)?;
+        let unit_influence = ctx
+            .compute_unit_influence(
+                lam_eq.as_ref(),
+                &eval.beta,
+                eval.xt_vinv_x_inv.as_ref(),
+                &x_scales,
+            )
+            .ok();
 
-        let fitted_fixed = mat_vec_mul(x_eq.as_ref(), &eval.beta)?;
-        let mut fitted_conditional = fitted_fixed.clone();
-        let mut var_random = 0.;
-        let mut effect = vec![0.; q];
-        let mut row = vec![0.; q];
-        let mut fit = vec![0.; ctx.groups.iter().map(|g| g.rows.len()).max().unwrap_or(0)];
-        for (g_idx, g) in ctx.groups.iter().enumerate() {
-            for (k, v) in effect.iter_mut().enumerate() {
-                *v = eval.blups[(g_idx, k)];
-            }
-            mat_vec_mul_into(g.z.as_ref(), &effect, &mut fit[..g.rows.len()])?;
-            for (r, &i) in g.rows.iter().enumerate() {
-                fitted_conditional[i] += fit[r];
-                for (k, v) in row.iter_mut().enumerate() {
-                    *v = g.z[(r, k)];
-                }
-                var_random += crate::utils::quad_form(&row, random_cov_eq.as_ref())?.max(0.);
-            }
-        }
-        let blups_orig = Mat::from_fn(n_groups, q, |g_idx, k| {
-            if z_zero[k] {
-                0.0
-            } else {
-                eval.blups[(g_idx, k)] / z_scales[k]
-            }
-        });
-
-        // Nakagawa & Schielzeth (2013) marginal & conditional R^2 and ICC.
-        let nf = n as f64;
-        let mean_fix = fitted_fixed.iter().sum::<f64>() / nf;
-        let var_fixed = fitted_fixed
-            .iter()
-            .map(|&v| (v - mean_fix).powi(2))
-            .sum::<f64>()
-            / nf;
-
-        var_random /= nf;
-
-        let total_var = var_fixed + var_random + eval.sigma2;
-        let r2_marginal = if total_var > 0.0 {
-            (var_fixed / total_var).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let r2_conditional = if total_var > 0.0 {
-            ((var_fixed + var_random) / total_var).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let icc = if var_random + eval.sigma2 > 0.0 {
-            (var_random / (var_random + eval.sigma2)).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-
-        // Restore exact REML log|X^T V^{-1} X| Jacobian shift when X was column-equilibrated.
-        let reml_logdet_shift = if config.reml {
-            2.0 * x_scales.iter().map(|&s| s.ln()).sum::<f64>()
-        } else {
-            0.0
-        };
-        let criterion_orig = eval.criterion + reml_logdet_shift;
-        let log_likelihood = -0.5 * criterion_orig;
-        let n_params = (p + theta_orig.len() + 1) as f64;
-        let aic = criterion_orig + 2.0 * n_params;
-        let bic = criterion_orig + nf.ln() * n_params;
-
-        Ok(LmmFit {
-            beta: beta_orig,
-            vcov_beta,
-            std_errors,
-            t_values,
-            p_values,
-            conf_int,
-            random_cov,
-            sigma2: eval.sigma2,
-            theta: theta_orig,
-            blups: blups_orig,
+        finalize_lmm_fit(
+            &ctx,
+            eval,
+            lam_eq.as_ref(),
+            lam_orig,
+            theta_orig,
+            &x_scales,
+            &z_scales,
+            &z_zero,
             group_ids,
-            fitted_fixed,
-            fitted_conditional,
-            log_likelihood,
-            deviance: criterion_orig,
-            reml: config.reml,
-            aic,
-            bic,
-            icc,
-            r2_marginal,
-            r2_conditional,
-            n_obs: n,
-            n_groups,
+            config,
+            names,
+            RandomCovStructure::Unstructured,
             converged,
-            col_names: names,
-        })
-    }
-}
-
-// ============================================================================
-// 2. Generalized Linear Mixed Model (Random-Intercept Laplace & AGQ)
-// ============================================================================
-
-/// Supported exponential families for random-intercept [`GlmmModel`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum GlmmFamily {
-    /// Bernoulli / Binomial logistic GLMM ($\operatorname{logit}(\mu_{gi}) = x_{gi}^\top \beta + b_g$).
-    #[default]
-    Binomial,
-    /// Poisson log-link GLMM ($\ln(\mu_{gi}) = x_{gi}^\top \beta + b_g$).
-    Poisson,
-}
-
-/// Configuration for [`GlmmModel::fit`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct GlmmConfig {
-    /// Outer optimization configuration for marginal log-likelihood maximization.
-    pub optim: OptimConfig,
-    /// Significance level for fixed-effect confidence intervals (default `0.05`).
-    pub alpha: f64,
-}
-
-impl Default for GlmmConfig {
-    fn default() -> Self {
-        Self {
-            optim: OptimConfig {
-                max_iter: 200,
-                grad_tol: 1e-6,
-                f_tol: 1e-11,
-                x_tol: 1e-11,
-            },
-            alpha: 0.05,
-        }
-    }
-}
-
-/// Fitted random-intercept Generalized Linear Mixed Model (Laplace or Adaptive Gauss–Hermite).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct GlmmFit {
-    /// Active family (`Binomial` or `Poisson`).
-    pub family: GlmmFamily,
-    /// Number of Gauss–Hermite quadrature nodes (`1` = Laplace, `>= 3` = AGQ).
-    pub n_agq: usize,
-    /// Estimated fixed-effect coefficients $\hat{\beta} \in \mathbb{R}^p$.
-    pub beta: Vec<f64>,
-    /// Estimated random-intercept standard deviation $\hat{\tau} > 0$.
-    pub tau: f64,
-    /// Estimated random-intercept variance $\hat{\tau}^2$.
-    pub tau2: f64,
-    /// Conditional modes (BLUPs) $\hat{b}_g$ for each group.
-    pub blups: Vec<f64>,
-    /// Sorted unique group identifiers aligned with `blups`.
-    pub group_ids: Vec<usize>,
-    /// Observed Hessian covariance for $(\hat{\beta}, \ln \hat{\tau})$.
-    #[serde(with = "serde_mat")]
-    pub vcov: Mat<f64>,
-    /// Asymptotic standard errors for $\hat{\beta}$.
-    pub std_errors: Vec<f64>,
-    /// Asymptotic $z$-statistics for $\hat{\beta}$.
-    pub z_values: Vec<f64>,
-    /// Two-sided $p$-values for $\hat{\beta}$.
-    pub p_values: Vec<f64>,
-    /// Confidence intervals for $\hat{\beta}$.
-    pub conf_int: Vec<ConfInt>,
-    /// Maximized marginal log-likelihood.
-    pub log_likelihood: f64,
-    /// Akaike Information Criterion.
-    pub aic: f64,
-    /// Bayesian Information Criterion.
-    pub bic: f64,
-    /// Number of observations.
-    pub n_obs: usize,
-    /// Number of groups.
-    pub n_groups: usize,
-    /// Whether marginal likelihood optimization converged.
-    pub converged: bool,
-    /// Outer optimizer iterations.
-    pub iterations: usize,
-    /// Predictor column names.
-    pub col_names: Vec<String>,
-}
-
-impl GlmmFit {
-    /// Format GLMM estimation results as a [`SummaryTable`].
-    #[must_use]
-    pub fn summary(&self) -> SummaryTable {
-        let quad_label = if self.n_agq == 1 {
-            "Laplace (n_agq=1)".to_owned()
-        } else {
-            format!("Adaptive Gauss-Hermite (n_agq={})", self.n_agq)
-        };
-        let metadata = vec![
-            ("Family".to_owned(), format!("{:?}", self.family)),
-            ("Quadrature".to_owned(), quad_label),
-            ("Observations".to_owned(), format!("{}", self.n_obs)),
-            ("Groups".to_owned(), format!("{}", self.n_groups)),
-            ("Random Intercept SD".to_owned(), format!("{:.4}", self.tau)),
-            (
-                "Log-Likelihood".to_owned(),
-                format!("{:.4}", self.log_likelihood),
-            ),
-            ("AIC".to_owned(), format!("{:.4}", self.aic)),
-            ("BIC".to_owned(), format!("{:.4}", self.bic)),
-        ];
-        let coefs = CoefTableInput {
-            names: &self.col_names,
-            estimates: &self.beta,
-            std_errors: &self.std_errors,
-            statistics: &self.z_values,
-            p_values: &self.p_values,
-            conf_int: &self.conf_int,
-        };
-        build_summary_table(
-            "Generalized Linear Mixed Model (GLMM) Results",
-            metadata,
-            &coefs,
-            Vec::new(),
+            unit_influence,
         )
     }
-}
 
-struct GlmmObj<'a> {
-    x: MatRef<'a, f64>,
-    y: &'a [f64],
-    groups: Vec<Vec<usize>>,
-    family: GlmmFamily,
-    gh_z: Vec<f64>,
-    gh_log_w: Vec<f64>,
-}
-
-impl GlmmObj<'_> {
-    fn group_loglik(&self, rows: &[usize], eta_fixed: &[f64], b: f64) -> f64 {
-        let mut ll = 0.0_f64;
-        for &idx in rows {
-            let eta = (eta_fixed[idx] + b).clamp(-30.0, 30.0);
-            let yi = self.y[idx];
-            match self.family {
-                GlmmFamily::Binomial => {
-                    ll += yi * eta - softplus(eta);
-                }
-                GlmmFamily::Poisson => {
-                    ll += yi * eta - eta.exp() - lgamma(yi + 1.0);
-                }
-            }
-        }
-        ll
-    }
-
-    /// Safeguarded 1D Newton–Raphson to locate conditional mode $\hat{b}_g$ and curvature $H_g > 0$.
-    fn find_group_mode(&self, rows: &[usize], eta_fixed: &[f64], inv_tau2: f64) -> (f64, f64) {
-        let mut b = 0.0_f64;
-        let mut curv = inv_tau2;
-
-        for _ in 0..40 {
-            let mut g1 = -b * inv_tau2;
-            let mut h2 = inv_tau2;
-            for &idx in rows {
-                let eta = (eta_fixed[idx] + b).clamp(-30.0, 30.0);
-                let yi = self.y[idx];
-                match self.family {
-                    GlmmFamily::Binomial => {
-                        let mu = expit(eta);
-                        g1 += yi - mu;
-                        h2 += mu * (1.0 - mu);
-                    }
-                    GlmmFamily::Poisson => {
-                        let mu = eta.exp();
-                        g1 += yi - mu;
-                        h2 += mu;
-                    }
-                }
-            }
-            curv = h2.max(1e-12);
-            let step = (g1 / curv).clamp(-3.0, 3.0);
-            b += step;
-            if step.abs() <= 1e-12 * (1.0 + b.abs()) {
-                break;
-            }
-        }
-        (b, curv)
-    }
-
-    fn eval_marginal_nll_and_blups(&self, params: &[f64]) -> SoResult<(f64, Vec<f64>)> {
-        let p = self.x.ncols();
-        let beta = &params[..p];
-        let log_tau = params[p].clamp(-8.0, 6.0);
-        let tau = log_tau.exp();
-        let tau2 = tau * tau;
-        let inv_tau2 = 1.0 / tau2;
-        let eta_fixed = mat_vec_mul(self.x, beta)?;
-
-        let n_q = self.gh_z.len();
-        let mut total_ll = 0.0_f64;
-        let mut blups = Vec::with_capacity(self.groups.len());
-        let mut terms = vec![0.0_f64; n_q];
-
-        for rows in &self.groups {
-            let (b_hat, h_g) = self.find_group_mode(rows, &eta_fixed, inv_tau2);
-            blups.push(b_hat);
-            let s_g = h_g.powf(-0.5);
-
-            if n_q == 1 {
-                // Exact Laplace approximation.
-                let ll_mode = self.group_loglik(rows, &eta_fixed, b_hat);
-                let g_ll = ll_mode - 0.5 * b_hat * b_hat * inv_tau2 - log_tau - 0.5 * h_g.ln();
-                total_ll += g_ll;
-            } else {
-                // Adaptive Gauss-Hermite Quadrature in log-space.
-                let prefix = s_g.ln() - 0.5 * PI.ln() - log_tau;
-                for ((&zk, &lwk), slot) in self
-                    .gh_z
-                    .iter()
-                    .zip(self.gh_log_w.iter())
-                    .zip(terms.iter_mut())
-                {
-                    let b_k = b_hat + SQRT_2 * s_g * zk;
-                    let ll_k = self.group_loglik(rows, &eta_fixed, b_k);
-                    *slot = lwk + zk * zk + ll_k - 0.5 * b_k * b_k * inv_tau2;
-                }
-                total_ll += prefix + logsumexp(&terms);
-            }
-        }
-        Ok((-total_ll, blups))
-    }
-}
-
-impl ScalarObjective for GlmmObj<'_> {
-    fn value(&self, params: &[f64]) -> SoResult<f64> {
-        let (nll, _) = self.eval_marginal_nll_and_blups(params)?;
-        if !nll.is_finite() {
-            return Err(SoError::NumericalInstability(
-                "GlmmModel marginal log-likelihood became non-finite".to_owned(),
-            ));
-        }
-        Ok(nll)
-    }
-}
-
-/// Random-intercept Generalized Linear Mixed Model via Laplace (`n_agq = 1`) or
-/// Adaptive Gauss–Hermite Quadrature (`n_agq >= 3`).
-#[derive(Debug, Clone, Copy, Default)]
-pub struct GlmmModel;
-
-impl GlmmModel {
-    /// Fit a random-intercept Binomial or Poisson GLMM using `n_agq` quadrature points.
-    ///
-    /// - `n_agq == 1`: exact Laplace approximation.
-    /// - `n_agq >= 3`: Adaptive Gauss–Hermite Quadrature centered and scaled at each group's
-    ///   conditional mode $(\hat{b}_g, H_g^{-1/2})$.
+    /// Fit a Linear Mixed-Effects Model with an explicit [`RandomCovStructure`]
+    /// (`Unstructured`, `Diagonal`, `CompoundSymmetry`, `Ar1`, `OrnsteinUhlenbeck`,
+    /// `Toeplitz`, or `ReducedRank`).
     ///
     /// # Errors
     ///
-    /// Returns [`SoError`] if `n_agq == 0`, inputs are invalid, or fewer than 2 groups exist.
-    pub fn fit(
+    /// Returns [`SoError`] on invalid specs, dimension mismatch, non-finite data, or solver failure.
+    pub fn fit_structured(
         x: MatRef<'_, f64>,
         y: &[f64],
+        z: MatRef<'_, f64>,
         groups: &[usize],
-        family: GlmmFamily,
-        n_agq: usize,
-        config: &GlmmConfig,
+        spec: &LmmSpec,
         col_names: Option<&[String]>,
-    ) -> SoResult<GlmmFit> {
-        let (n, p) = validate_xy("GlmmModel::fit", x, y)?;
-        if crate::utils::factor_equilibrated_qr_mat(x, n)?.0.rank() < p {
-            return Err(SoError::SingularMatrix(
-                "GlmmModel::fit: design matrix is rank-deficient".to_owned(),
-            ));
+    ) -> SoResult<LmmFit> {
+        if spec.cov_structure == RandomCovStructure::Unstructured {
+            return Self::fit(x, y, z, groups, &spec.config, col_names);
         }
+        let (n, p) = validate_xy("LmmModel::fit_structured", x, y)?;
+        let q = z.ncols();
+        if z.nrows() != n || q == 0 {
+            return Err(SoError::DimensionMismatch {
+                context: "LmmModel::fit_structured random-effect design Z".to_owned(),
+                expected: n,
+                actual: z.nrows(),
+            });
+        }
+        validate_finite_mat("z", z)?;
         if groups.len() != n {
             return Err(SoError::DimensionMismatch {
-                context: "GlmmModel::fit groups".to_owned(),
+                context: "LmmModel::fit_structured groups".to_owned(),
                 expected: n,
                 actual: groups.len(),
             });
         }
-        if n_agq == 0 {
-            return Err(SoError::InvalidInput(
-                "GlmmModel::fit requires n_agq >= 1 (1 = Laplace, >= 3 = AGQ)".to_owned(),
-            ));
+        if n <= p {
+            return Err(SoError::InsufficientObservations {
+                context: "LmmModel::fit_structured".to_owned(),
+                required: p + 1,
+                actual: n,
+            });
         }
-        config.optim.validate()?;
-        let glm_fam = match family {
-            GlmmFamily::Binomial => GlmFamily::Binomial,
-            GlmmFamily::Poisson => GlmFamily::Poisson,
-        };
-        glm_fam.validate_response(y)?;
+        spec.config.validate()?;
+        spec.cov_structure
+            .validate(q, spec.time_coords.as_deref())?;
         let names = resolve_col_names(p, col_names)?;
 
         let mut group_map: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
@@ -1620,105 +1825,252 @@ impl GlmmModel {
         let n_groups = group_map.len();
         if n_groups < 2 {
             return Err(SoError::InsufficientObservations {
-                context: "GlmmModel::fit requires at least 2 groups".to_owned(),
+                context: "LmmModel::fit_structured requires at least 2 groups".to_owned(),
                 required: 2,
                 actual: n_groups,
             });
         }
-        let group_ids: Vec<usize> = group_map.keys().copied().collect();
-        let group_rows: Vec<Vec<usize>> = group_map.into_values().collect();
 
-        let (gh_z, gh_w) = if n_agq == 1 {
-            (vec![0.0], vec![PI.sqrt()])
-        } else {
-            gauss_hermite_nodes_weights(n_agq)
-        };
-        let gh_log_w: Vec<f64> = gh_w.iter().map(|&w| w.max(1e-300).ln()).collect();
+        let (qr_x, x_scales, x_zero, x_eq) = factor_equilibrated_qr_mat(x, n)?;
+        if qr_x.rank() < p || x_zero.iter().any(|&b| b) {
+            return Err(SoError::SingularMatrix(
+                "LmmModel::fit_structured: fixed-effects design matrix is rank-deficient"
+                    .to_owned(),
+            ));
+        }
+        // Keep original Z units for structured covariances so shared SD/correlation parameters are exact.
+        let z_scales = vec![1.0_f64; q];
+        let z_zero = vec![false; q];
+        let mut group_ids = Vec::with_capacity(n_groups);
+        let mut group_stats = Vec::with_capacity(n_groups);
+        for (gid, rows) in group_map {
+            let zg = Mat::from_fn(rows.len(), q, |r, k| z[(rows[r], k)]);
+            group_ids.push(gid);
+            group_stats.push(GroupSufficientStats::new(rows, zg, x_eq.as_ref(), y)?);
+        }
 
-        // Standardize predictor columns internally so L-BFGS-B and FiniteDiffObjective
-        // operate in dimensionless O(1) coordinates regardless of raw covariate scale.
-        let (x_std, jx, _) = crate::utils::standardize_design(x)?;
-
-        // Warm-start beta_std from pooled GLM on standardized X and log_tau = -0.5.
-        let glm_init = GlmModel::fit(x_std.as_ref(), y, &GlmConfig::new(glm_fam), None)?;
-        let mut x0 = Vec::with_capacity(p + 1);
-        x0.extend_from_slice(&glm_init.coefficients);
-        x0.push(-0.5_f64);
-
-        let mut bound_pairs = vec![(None, None); p];
-        bound_pairs.push((Some(-6.0), Some(4.0)));
-        let bounds = Bounds::new(bound_pairs)?;
-
-        let obj = GlmmObj {
-            x: x_std.as_ref(),
+        let xtx = gram_xtx(x_eq.as_ref())?;
+        let xty = mat_vec_mul(x_eq.as_ref().transpose(), y)?;
+        let ctx = LmmProfileContext {
+            x: x_eq.as_ref(),
             y,
-            groups: group_rows,
-            family,
-            gh_z,
-            gh_log_w,
+            q,
+            reml: spec.config.reml,
+            xtx,
+            xty,
+            groups: group_stats,
         };
-        let fd = FiniteDiffObjective::new(&obj);
+
+        let obj = LmmStructuredObj {
+            ctx: &ctx,
+            cov_structure: spec.cov_structure,
+            time_coords: spec.time_coords.as_deref(),
+        };
+        let bounds = Bounds::new(spec.cov_structure.default_bounds(q))?;
+        let init0 = spec.cov_structure.default_init_theta(q);
+        let mut init1 = init0.clone();
+        if !init1.is_empty() {
+            init1[0] = 0.0;
+        }
         let lbfgs_cfg = LbfgsConfig {
-            optim: config.optim.clone(),
+            optim: spec.config.optim.clone(),
             ..LbfgsConfig::default()
         };
-        let res = minimize_lbfgs_b(&fd, &x0, &bounds, &lbfgs_cfg)?;
-        if !res.converged {
-            return Err(SoError::ConvergenceFailure {
-                algorithm: "GLMM L-BFGS-B".to_owned(),
-                iterations: res.iterations,
-                detail: "GLMM marginal likelihood optimizer did not converge".to_owned(),
-            });
-        }
 
-        let beta_std = &res.x[..p];
-        let beta = mat_vec_mul(jx.as_ref(), beta_std)?;
-        let tau = res.x[p].exp();
-        let tau2 = tau * tau;
-        let (nll, blups) = obj.eval_marginal_nll_and_blups(&res.x)?;
-        let log_likelihood = -nll;
+        let mut best_theta = init0.clone();
+        let mut best_val = obj.value(&best_theta).unwrap_or(f64::INFINITY);
+        let mut converged = false;
 
-        let fd_hess = FiniteDiffObjective::new(&obj).with_richardson_hessian(true);
-        let hess_std = fd_hess.hessian(&res.x)?;
-        let vcov_std = invert_symmetric_matrix(hess_std.as_ref())?;
-        let mut j_full = Mat::<f64>::zeros(p + 1, p + 1);
-        for i in 0..p {
-            for j in 0..p {
-                j_full[(i, j)] = jx[(i, j)];
+        for start in [&init0, &init1] {
+            if let Ok(res) = minimize_lbfgs_b(&obj, start, &bounds, &lbfgs_cfg)
+                && res.value < best_val
+            {
+                best_val = res.value;
+                best_theta = res.x;
+                converged = res.converged;
             }
         }
-        j_full[(p, p)] = 1.0;
-        let vcov = crate::utils::transform_vcov(j_full.as_ref(), vcov_std.as_ref())?;
-        let std_errors = std_errors_from_vcov(vcov.as_ref())[..p].to_vec();
-        let (z_values, p_values, conf_int) = normal_inference(&beta, &std_errors, config.alpha)?;
 
-        let n_params = (p + 1) as f64;
-        let aic = -2.0 * log_likelihood + 2.0 * n_params;
-        let bic = -2.0 * log_likelihood + (n as f64).ln() * n_params;
+        let lam = spec
+            .cov_structure
+            .build_lambda(q, &best_theta, spec.time_coords.as_deref())?;
+        let (eval, _) = ctx.evaluate_lambda(lam.as_ref(), true, false)?;
+        let unit_influence = ctx
+            .compute_unit_influence(
+                lam.as_ref(),
+                &eval.beta,
+                eval.xt_vinv_x_inv.as_ref(),
+                &x_scales,
+            )
+            .ok();
 
-        Ok(GlmmFit {
-            family,
-            n_agq,
-            beta,
-            tau,
-            tau2,
-            blups,
+        finalize_lmm_fit(
+            &ctx,
+            eval,
+            lam.as_ref(),
+            lam.clone(),
+            best_theta,
+            &x_scales,
+            &z_scales,
+            &z_zero,
             group_ids,
-            vcov,
-            std_errors,
-            z_values,
-            p_values,
-            conf_int,
-            log_likelihood,
-            aic,
-            bic,
-            n_obs: n,
-            n_groups,
-            converged: res.converged,
-            iterations: res.iterations,
-            col_names: names,
-        })
+            &spec.config,
+            names,
+            spec.cov_structure,
+            converged,
+            unit_influence,
+        )
     }
+}
+
+#[allow(clippy::too_many_arguments, reason = "shared LMM fit finalizer")]
+fn finalize_lmm_fit(
+    ctx: &LmmProfileContext<'_>,
+    eval: LmmProfileEval,
+    lam_eq: MatRef<'_, f64>,
+    lam_orig: Mat<f64>,
+    theta_orig: Vec<f64>,
+    x_scales: &[f64],
+    z_scales: &[f64],
+    z_zero: &[bool],
+    group_ids: Vec<usize>,
+    config: &LmmConfig,
+    names: Vec<String>,
+    cov_structure: RandomCovStructure,
+    converged: bool,
+    unit_influence: Option<Mat<f64>>,
+) -> SoResult<LmmFit> {
+    let n = ctx.x.nrows();
+    let p = ctx.x.ncols();
+    let q = ctx.q;
+    let n_groups = ctx.groups.len();
+
+    let mut random_cov_eq = mat_mul_t(lam_eq, lam_eq)?;
+    for j in 0..q {
+        for i in 0..q {
+            random_cov_eq[(i, j)] *= eval.sigma2;
+        }
+    }
+    symmetrize(&mut random_cov_eq)?;
+
+    let mut random_cov = Mat::from_fn(q, q, |i, j| {
+        if z_zero[i] || z_zero[j] {
+            0.0
+        } else {
+            random_cov_eq[(i, j)] / (z_scales[i] * z_scales[j])
+        }
+    });
+    symmetrize(&mut random_cov)?;
+
+    let beta_orig: Vec<f64> = eval
+        .beta
+        .iter()
+        .zip(x_scales.iter())
+        .map(|(&b, &s)| b / s)
+        .collect();
+    let mut vcov_beta = Mat::from_fn(p, p, |i, j| {
+        eval.sigma2 * eval.xt_vinv_x_inv[(i, j)] / (x_scales[i] * x_scales[j])
+    });
+    symmetrize(&mut vcov_beta)?;
+    let std_errors = std_errors_from_vcov(vcov_beta.as_ref());
+    let df_approx = (n - p) as f64;
+    let (t_values, p_values, conf_int) =
+        t_inference(&beta_orig, &std_errors, df_approx, config.alpha)?;
+
+    let fitted_fixed = mat_vec_mul(ctx.x, &eval.beta)?;
+    let mut fitted_conditional = fitted_fixed.clone();
+    let mut var_random = 0.0_f64;
+    let mut effect = vec![0.0_f64; q];
+    let mut row = vec![0.0_f64; q];
+    let mut fit = vec![0.0_f64; ctx.groups.iter().map(|g| g.rows.len()).max().unwrap_or(0)];
+    for (g_idx, g) in ctx.groups.iter().enumerate() {
+        for (k, v) in effect.iter_mut().enumerate() {
+            *v = eval.blups[(g_idx, k)];
+        }
+        mat_vec_mul_into(g.z.as_ref(), &effect, &mut fit[..g.rows.len()])?;
+        for (r, &i) in g.rows.iter().enumerate() {
+            fitted_conditional[i] += fit[r];
+            for (k, v) in row.iter_mut().enumerate() {
+                *v = g.z[(r, k)];
+            }
+            var_random += crate::utils::quad_form(&row, random_cov_eq.as_ref())?.max(0.0);
+        }
+    }
+    let blups_orig = Mat::from_fn(n_groups, q, |g_idx, k| {
+        if z_zero[k] {
+            0.0
+        } else {
+            eval.blups[(g_idx, k)] / z_scales[k]
+        }
+    });
+
+    let nf = n as f64;
+    let mean_fix = fitted_fixed.iter().sum::<f64>() / nf;
+    let var_fixed = fitted_fixed
+        .iter()
+        .map(|&v| (v - mean_fix).powi(2))
+        .sum::<f64>()
+        / nf;
+    var_random /= nf;
+
+    let total_var = var_fixed + var_random + eval.sigma2;
+    let r2_marginal = if total_var > 0.0 {
+        (var_fixed / total_var).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let r2_conditional = if total_var > 0.0 {
+        ((var_fixed + var_random) / total_var).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let icc = if var_random + eval.sigma2 > 0.0 {
+        (var_random / (var_random + eval.sigma2)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    let reml_logdet_shift = if config.reml {
+        2.0 * x_scales.iter().map(|&s| s.ln()).sum::<f64>()
+    } else {
+        0.0
+    };
+    let criterion_orig = eval.criterion + reml_logdet_shift;
+    let log_likelihood = -0.5 * criterion_orig;
+    let n_params = (p + theta_orig.len() + 1) as f64;
+    let aic = criterion_orig + 2.0 * n_params;
+    let bic = criterion_orig + nf.ln() * n_params;
+
+    Ok(LmmFit {
+        beta: beta_orig,
+        vcov_beta,
+        std_errors,
+        t_values,
+        p_values,
+        conf_int,
+        random_cov,
+        sigma2: eval.sigma2,
+        theta: theta_orig,
+        blups: blups_orig,
+        group_ids,
+        fitted_fixed,
+        fitted_conditional,
+        log_likelihood,
+        deviance: criterion_orig,
+        reml: config.reml,
+        aic,
+        bic,
+        icc,
+        r2_marginal,
+        r2_conditional,
+        n_obs: n,
+        n_groups,
+        converged,
+        col_names: names,
+        cov_structure,
+        lambda_rel: lam_orig,
+        unit_influence,
+    })
 }
 
 #[cfg(test)]
@@ -1727,8 +2079,6 @@ mod profile_tests {
 
     #[test]
     fn interleaved_slope_profile_matches_full_covariance_and_score() -> SoResult<()> {
-        // The first group crosses the panel boundary. Every 17th row
-        // belongs to the other group. Reference V is in observation order.
         let n = 143;
         let group = |i: usize| usize::from(i % 17 == 0);
         let x = Mat::from_fn(n, 2, |i, j| {

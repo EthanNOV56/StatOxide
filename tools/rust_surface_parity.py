@@ -44,6 +44,7 @@ MATRIX_TAKING_CRATES: tuple[str, ...] = (
     "so-causal",
     "so-survival",
     "so-multivar",
+    "so-survey",
 )
 
 EXCLUDED_SO_PY_RS_STEMS: frozenset[str] = frozenset(
@@ -291,6 +292,9 @@ TIER_A_STRUCTS_EXACT: frozenset[str] = frozenset(
         # so-bayes
         "CompiledBayesModel",
         "ModelBuilder",
+        # so-survey
+        "ReplicateDesign",
+        "SurveyDesign",
     }
 )
 

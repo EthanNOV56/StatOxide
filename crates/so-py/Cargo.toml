@@ -34,6 +34,7 @@ so-panel.workspace = true
 so-reg.workspace = true
 so-special.workspace = true
 so-stats.workspace = true
+so-survey.workspace = true
 so-survival.workspace = true
 so-tsa.workspace = true
 

@@ -2937,6 +2937,151 @@ impl ModelBuilder {
     }
 
     // -------------------------------------------------------------------------
+    // Hilbert-Space Gaussian Process (HSGP) Non-Centered Prior Lowering
+    // -------------------------------------------------------------------------
+
+    /// Lower a Solin–Särkkä (2020) Hilbert-Space Gaussian Process (HSGP) prior
+    /// into the probabilistic graph via the non-centered parameterization
+    /// $z \sim \mathcal{N}(0, I_M)$, $\beta_j = \sqrt{S(\boldsymbol{\omega}_j)} z_j$,
+    /// and $f = \Phi \beta$ so NUTS, WALNUTS, ADVI, and Pathfinder sample HSGP
+    /// posteriors natively without funnel geometry.
+    ///
+    /// For Gaussian likelihoods, pair the returned [`crate::gp::HsgpHandle`] with
+    /// [`Self::observe_hsgp_normal`] to evaluate the fused $O(M^2)$ sufficient-statistics
+    /// likelihood; for non-Gaussian likelihoods (e.g. Bernoulli-logit or Poisson-log),
+    /// pass `hsgp.f` to [`Self::observe_bernoulli_logit`] or [`Self::observe_poisson_log`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError`] if `x` has dimension outside `1..=3`, hyperparameters are
+    /// invalid, or `spec.length_scales` does not match `x.ncols()`.
+    pub fn add_hsgp(
+        &mut self,
+        name: &str,
+        x: MatRef<'_, f64>,
+        spec: &crate::gp::HsgpPriorSpec,
+    ) -> SoResult<crate::gp::HsgpHandle> {
+        let basis = crate::gp::HsgpBasis::new(x, &spec.n_basis, &spec.boundary_factors)?;
+        let d = basis.input_dim();
+        let m = basis.n_basis_total();
+        let n = basis.phi().nrows();
+
+        let ls_params: Vec<Param> = if spec.length_scales.len() == 1 {
+            vec![spec.length_scales[0]; d]
+        } else if spec.length_scales.len() == d {
+            spec.length_scales.clone()
+        } else {
+            return Err(SoError::DimensionMismatch {
+                context: format!("add_hsgp({name}) length_scales vs input_dim"),
+                expected: d,
+                actual: spec.length_scales.len(),
+            });
+        };
+
+        if spec.kernel == crate::gp::HsgpKernel::RationalQuadratic && spec.alpha.is_none() {
+            return Err(SoError::InvalidInput(format!(
+                "add_hsgp({name}): RationalQuadratic kernel requires alpha"
+            )));
+        }
+
+        let sqrt_s_vars = if let Param::Const(var_c) = spec.variance
+            && ls_params.iter().all(|p| matches!(p, Param::Const(_)))
+            && spec
+                .alpha
+                .as_ref()
+                .is_none_or(|p| matches!(p, Param::Const(_)))
+        {
+            validate_positive("variance", var_c)?;
+            let mut ls_c = Vec::with_capacity(d);
+            for (r, p) in ls_params.iter().enumerate() {
+                if let Param::Const(c) = *p {
+                    validate_positive(&format!("length_scales[{r}]"), c)?;
+                    ls_c.push(c);
+                }
+            }
+            let alpha_c = match spec.alpha {
+                Some(Param::Const(c)) => {
+                    validate_positive("alpha", c)?;
+                    Some(c)
+                }
+                _ => None,
+            };
+            let mut vars = Vec::with_capacity(m);
+            for j in 0..m {
+                let s_j = crate::gp::hsgp_spectral_density(
+                    spec.kernel,
+                    basis.omega(j),
+                    var_c,
+                    &ls_c,
+                    alpha_c,
+                )?;
+                vars.push(self.gb.constant(s_j.sqrt()));
+            }
+            vars
+        } else {
+            let (var_v, _) = self.resolve_positive_param("variance", spec.variance)?;
+            let mut ls_vars = Vec::with_capacity(d);
+            for (r, &p) in ls_params.iter().enumerate() {
+                let (lv, _) = self.resolve_positive_param(&format!("length_scales[{r}]"), p)?;
+                ls_vars.push(lv);
+            }
+            let alpha_v = match spec.alpha {
+                Some(a) => Some(self.resolve_positive_param("alpha", a)?.0),
+                None => None,
+            };
+            crate::gp::build_hsgp_sqrt_spectral_density_vars(
+                &mut self.gb,
+                spec.kernel,
+                &basis,
+                var_v,
+                &ls_vars,
+                alpha_v,
+            )?
+        };
+
+        let z = self.normal_vec(&format!("{name}_z"), m, 0.0, 1.0)?;
+        let mut beta = Vec::with_capacity(m);
+        for j in 0..m {
+            beta.push(self.gb.mul(sqrt_s_vars[j], z.vars[j]));
+        }
+
+        let phi_rm = mat_to_row_major(basis.phi().as_ref());
+        let mut f = Vec::with_capacity(n);
+        for i in 0..n {
+            let row = &phi_rm[i * m..(i + 1) * m];
+            f.push(self.linear_combination(row, &beta)?);
+        }
+
+        Ok(crate::gp::HsgpHandle { z, beta, f, basis })
+    }
+
+    /// Observe Gaussian data $y_i \sim \mathcal{N}(\alpha + f(x_i), \sigma^2)$ for an
+    /// HSGP prior registered via [`Self::add_hsgp`], using the fused $O(M^2)$
+    /// [`GraphBuilder::linear_normal_logpdf_sum`] primitive over the precomputed basis
+    /// matrix $\Phi$.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError`] on dimension mismatch, non-finite inputs, or invalid `sigma`.
+    pub fn observe_hsgp_normal(
+        &mut self,
+        name: impl Into<String>,
+        hsgp: &crate::gp::HsgpHandle,
+        intercept: Option<Var>,
+        sigma: impl Into<Param>,
+        y: &[f64],
+    ) -> SoResult<()> {
+        self.observe_linear_normal(
+            name,
+            hsgp.basis.phi().as_ref(),
+            &hsgp.beta,
+            intercept,
+            sigma,
+            y,
+        )
+    }
+
+    // -------------------------------------------------------------------------
     // Compilation
     // -------------------------------------------------------------------------
 

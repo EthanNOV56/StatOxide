@@ -5,9 +5,13 @@ use so_core::{Alternative, MissingPolicy, SoRng, Weights};
 use so_dist::{ContinuousDist, Normal};
 use so_linalg::{Mat, MatRef, mat_ref_col_major, mat_ref_row_major, mat_to_row_major};
 use so_stats::{
-    BandwidthRule, Kde1d, KendallVariant, KernelKind, QuantileMethod, WeightedStatsConfig,
-    WelfordAccumulator, cqr_intervals, jackknife_plus_intervals, kendall_tau, mann_whitney_u, mean,
-    pearson_corr, pearson_r, quantile_sorted, r2_oos, romano_wolf_stepdown, variance,
+    AciMethod, BandwidthRule, EnsembleAggregation, Kde1d, KendallVariant, KernelKind,
+    QuantileMethod, RcpsBound, WeightedStatsConfig, WelfordAccumulator, aci_conformal,
+    conformal_predictive_system, cqr_intervals, cv_plus_intervals, enbpi_intervals,
+    jackknife_plus_after_bootstrap, jackknife_plus_intervals, kendall_tau, mann_whitney_u, mean,
+    mondrian_aps, mondrian_conformal_regression, pearson_corr, pearson_r, quantile_sorted, r2_oos,
+    raps_prediction_sets, rcps_threshold, romano_wolf_stepdown, variance,
+    weighted_conformal_regression,
 };
 
 use crate::harness::{BenchCaseResult, RunConfig, run_case};
@@ -478,9 +482,327 @@ fn bench_weighted_stats_cov_dual_layout(
     )
 }
 
+fn bench_raps_conformal_n50k(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let (n_cal, n_test, k) = if cfg.quick {
+        (10_000, 2_000, 10)
+    } else {
+        (50_000, 5_000, 10)
+    };
+    let mut rng = SoRng::seed(1111);
+    let mut cal_p_mat = Mat::<f64>::zeros(n_cal, k);
+    let mut cal_y = Vec::with_capacity(n_cal);
+    let mut test_p_mat = Mat::<f64>::zeros(n_test, k);
+    let mut test_y = Vec::with_capacity(n_test);
+    let mut logits = vec![0.0_f64; k];
+
+    for (mat, labels, n_rows) in [
+        (&mut cal_p_mat, &mut cal_y, n_cal),
+        (&mut test_p_mat, &mut test_y, n_test),
+    ] {
+        for i in 0..n_rows {
+            logits[0] = 1.6 + 0.7 * rng.standard_normal();
+            for slot in logits.iter_mut().skip(1) {
+                *slot = 0.7 * rng.standard_normal();
+            }
+            let max_l = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let mut sum = 0.0_f64;
+            for c in 0..k {
+                let e = (logits[c] - max_l).exp();
+                mat[(i, c)] = e;
+                sum += e;
+            }
+            let u = rng.next_f64();
+            let mut cum = 0.0_f64;
+            let mut lbl = k - 1;
+            for c in 0..k {
+                let p = mat[(i, c)] / sum;
+                mat[(i, c)] = p;
+                cum += p;
+                if lbl == k - 1 && u < cum {
+                    lbl = c;
+                }
+            }
+            labels.push(lbl);
+        }
+    }
+
+    let cal_col_buf = mat_to_col_major(cal_p_mat.as_ref());
+    let cal_col = mat_ref_col_major(&cal_col_buf, n_cal, k).map_err(|e| e.to_string())?;
+    let cal_row_buf = mat_to_row_major(cal_p_mat.as_ref());
+    let cal_row = mat_ref_row_major(&cal_row_buf, n_cal, k).map_err(|e| e.to_string())?;
+    let test_col_buf = mat_to_col_major(test_p_mat.as_ref());
+    let test_col = mat_ref_col_major(&test_col_buf, n_test, k).map_err(|e| e.to_string())?;
+    let test_row_buf = mat_to_row_major(test_p_mat.as_ref());
+    let test_row = mat_ref_row_major(&test_row_buf, n_test, k).map_err(|e| e.to_string())?;
+    let (warmup, iters) = if cfg.quick { (1, 5) } else { (2, 7) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "raps_conformal_n50k",
+        warmup,
+        iters,
+        || {
+            let rc = raps_prediction_sets(
+                black_box(cal_col),
+                &cal_y,
+                black_box(test_col),
+                0.10,
+                0.05,
+                2,
+                false,
+                true,
+                None,
+            )
+            .map_err(|e| e.to_string())?;
+            let rr = raps_prediction_sets(
+                black_box(cal_row),
+                &cal_y,
+                black_box(test_row),
+                0.10,
+                0.05,
+                2,
+                false,
+                true,
+                None,
+            )
+            .map_err(|e| e.to_string())?;
+            let cov = rc.coverage(&test_y).map_err(|e| e.to_string())?;
+            let q_diff = (rc.quantile - rr.quantile).abs();
+            if rc.sets != rr.sets || cov < 0.87 || !q_diff.is_finite() || q_diff > 1e-12 {
+                return Err(format!(
+                    "raps_conformal_n50k failed: cov={cov:.4}, q_diff={q_diff:.3e}"
+                ));
+            }
+            Ok(Some(q_diff))
+        },
+    )
+}
+
+fn bench_rcps_wsr_ucb(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let (n, m) = if cfg.quick { (2_000, 30) } else { (10_000, 50) };
+    let mut rng = SoRng::seed(1212);
+    let lambdas: Vec<f64> = (0..m).map(|k| (k as f64) / ((m - 1) as f64)).collect();
+    let losses = Mat::from_fn(n, m, |_, col| {
+        let p = (0.30 * (1.0 - lambdas[col])).clamp(0.0, 1.0);
+        if rng.next_f64() < p { 1.0 } else { 0.0 }
+    });
+    let col_buf = mat_to_col_major(losses.as_ref());
+    let l_col = mat_ref_col_major(&col_buf, n, m).map_err(|e| e.to_string())?;
+    let row_buf = mat_to_row_major(losses.as_ref());
+    let l_row = mat_ref_row_major(&row_buf, n, m).map_err(|e| e.to_string())?;
+    let (warmup, iters) = if cfg.quick { (1, 5) } else { (2, 7) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "rcps_wsr_ucb",
+        warmup,
+        iters,
+        || {
+            let rc = rcps_threshold(
+                black_box(l_col),
+                &lambdas,
+                0.10,
+                0.05,
+                RcpsBound::WaudbySmithRamdas,
+            )
+            .map_err(|e| e.to_string())?;
+            let rr = rcps_threshold(
+                black_box(l_row),
+                &lambdas,
+                0.10,
+                0.05,
+                RcpsBound::WaudbySmithRamdas,
+            )
+            .map_err(|e| e.to_string())?;
+            let max_diff = rc
+                .upper_confidence_bounds
+                .iter()
+                .zip(rr.upper_confidence_bounds.iter())
+                .map(|(&a, &b)| (a - b).abs())
+                .fold(0.0_f64, f64::max);
+            if rc.selected_index != rr.selected_index
+                || rc.lambda_hat.is_none()
+                || !max_diff.is_finite()
+                || max_diff > 1e-12
+            {
+                return Err(format!(
+                    "rcps_wsr_ucb failed: sel={:?}/{:?}, diff={max_diff:.3e}",
+                    rc.selected_index, rr.selected_index
+                ));
+            }
+            Ok(Some(max_diff))
+        },
+    )
+}
+
+fn bench_conformal_cv_jab_enbpi_suite(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let (n, m, b_models) = if cfg.quick {
+        (120, 120, 24)
+    } else {
+        (300, 200, 40)
+    };
+    let k_folds = 5usize;
+    let mut rng = SoRng::seed(1313);
+    let y_tr: Vec<f64> = (0..n).map(|_| rng.standard_normal()).collect();
+    let y_te: Vec<f64> = (0..m).map(|_| rng.standard_normal()).collect();
+    let fold_ids: Vec<usize> = (0..n).map(|i| i % k_folds).collect();
+    let oof_resids: Vec<f64> = y_tr.iter().map(|&v| v.abs()).collect();
+    let fold_preds = Mat::from_fn(m, k_folds, |_, f| 0.02 * (f as f64));
+
+    let mut in_bag = Mat::<f64>::zeros(b_models, n);
+    let mut b_tr = Mat::<f64>::zeros(b_models, n);
+    let mut b_te = Mat::<f64>::zeros(b_models, m);
+    for b in 0..b_models {
+        for i in 0..n {
+            if (i + b) % 3 != 0 {
+                in_bag[(b, i)] = 1.0;
+            }
+            b_tr[(b, i)] = 0.05 * rng.standard_normal();
+        }
+        for j in 0..m {
+            b_te[(b, j)] = 0.05 * rng.standard_normal();
+        }
+    }
+    let (warmup, iters) = if cfg.quick { (1, 5) } else { (2, 7) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "conformal_cv_jab_enbpi_suite",
+        warmup,
+        iters,
+        || {
+            let cvp =
+                cv_plus_intervals(black_box(&oof_resids), &fold_ids, fold_preds.as_ref(), 0.10)
+                    .map_err(|e| e.to_string())?;
+            let jab = jackknife_plus_after_bootstrap(
+                black_box(&y_tr),
+                in_bag.as_ref(),
+                b_tr.as_ref(),
+                b_te.as_ref(),
+                0.10,
+                EnsembleAggregation::Mean,
+            )
+            .map_err(|e| e.to_string())?;
+            let enb = enbpi_intervals(
+                black_box(&y_tr),
+                in_bag.as_ref(),
+                b_tr.as_ref(),
+                b_te.as_ref(),
+                Some(&y_te),
+                0.10,
+                EnsembleAggregation::Median,
+                true,
+                Some(n),
+                5,
+            )
+            .map_err(|e| e.to_string())?;
+            if cvp.len() != m || jab.len() != m || enb.len() != m {
+                return Err("conformal_cv_jab_enbpi_suite length mismatch".to_owned());
+            }
+            Ok(Some(0.0))
+        },
+    )
+}
+
+fn bench_conformal_mondrian_weighted_aci_cps(
+    cfg: &RunConfig,
+) -> Result<Option<BenchCaseResult>, String> {
+    let (n_cal, n_test, k) = if cfg.quick {
+        (300, 150, 4)
+    } else {
+        (1_000, 300, 4)
+    };
+    let mut rng = SoRng::seed(1414);
+    let cal_y: Vec<f64> = (0..n_cal).map(|_| rng.standard_normal()).collect();
+    let cal_pred = vec![0.0_f64; n_cal];
+    let cal_grp: Vec<usize> = (0..n_cal).map(|i| i % 2).collect();
+    let cal_w: Vec<f64> = (0..n_cal).map(|_| 0.5 + rng.next_f64()).collect();
+    let cal_scores: Vec<f64> = cal_y.iter().map(|&v| v.abs()).collect();
+
+    let test_y: Vec<f64> = (0..n_test).map(|_| rng.standard_normal()).collect();
+    let test_pred = vec![0.0_f64; n_test];
+    let test_grp: Vec<usize> = (0..n_test).map(|i| i % 2).collect();
+    let test_w: Vec<f64> = (0..n_test).map(|_| 0.5 + rng.next_f64()).collect();
+
+    let cal_p = Mat::from_fn(n_cal, k, |i, c| if c == i % k { 0.7 } else { 0.1 });
+    let cal_lbl: Vec<usize> = (0..n_cal).map(|i| i % k).collect();
+    let test_p = Mat::from_fn(n_test, k, |j, c| if c == j % k { 0.7 } else { 0.1 });
+    let (warmup, iters) = if cfg.quick { (1, 5) } else { (2, 7) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "conformal_mondrian_weighted_aci_cps",
+        warmup,
+        iters,
+        || {
+            let mon = mondrian_conformal_regression(
+                black_box(&cal_y),
+                &cal_pred,
+                &cal_grp,
+                &test_pred,
+                &test_grp,
+                0.10,
+                false,
+            )
+            .map_err(|e| e.to_string())?;
+            let maps = mondrian_aps(
+                black_box(cal_p.as_ref()),
+                &cal_lbl,
+                &cal_grp,
+                test_p.as_ref(),
+                &test_grp,
+                0.10,
+                false,
+                false,
+                None,
+            )
+            .map_err(|e| e.to_string())?;
+            let wcr = weighted_conformal_regression(
+                black_box(&cal_y),
+                &cal_pred,
+                &cal_w,
+                &test_pred,
+                &test_w,
+                0.10,
+            )
+            .map_err(|e| e.to_string())?;
+            let aci = aci_conformal(
+                black_box(&cal_scores),
+                &test_pred,
+                &test_y,
+                0.10,
+                AciMethod::Aci { gamma: 0.05 },
+                Some(100),
+            )
+            .map_err(|e| e.to_string())?;
+            let cps =
+                conformal_predictive_system(black_box(&cal_y), &cal_pred, None, &test_pred, None)
+                    .map_err(|e| e.to_string())?;
+            let q95 = cps.quantile(0, 0.95).map_err(|e| e.to_string())?;
+            if mon.intervals.len() != n_test
+                || maps.aps.sets.len() != n_test
+                || wcr.len() != n_test
+                || aci.intervals.len() != n_test
+                || !q95.is_finite()
+            {
+                return Err("conformal_mondrian_weighted_aci_cps invariant failed".to_owned());
+            }
+            Ok(Some(0.0))
+        },
+    )
+}
+
 pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
     type CaseFn = fn(&RunConfig) -> Result<Option<BenchCaseResult>, String>;
-    let cases: [CaseFn; 9] = [
+    let cases: [CaseFn; 13] = [
         bench_kendall_tau_n20k,
         bench_mann_whitney_u_n50k,
         bench_kde1d_fft_n50k,
@@ -490,6 +812,10 @@ pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
         bench_welford_accumulator_100k,
         bench_r2_oos_100k,
         bench_weighted_stats_cov_dual_layout,
+        bench_raps_conformal_n50k,
+        bench_rcps_wsr_ucb,
+        bench_conformal_cv_jab_enbpi_suite,
+        bench_conformal_mondrian_weighted_aci_cps,
     ];
     let mut results = Vec::with_capacity(cases.len());
     for func in cases {

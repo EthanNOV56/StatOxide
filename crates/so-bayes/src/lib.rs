@@ -38,6 +38,10 @@
 //!   Transform ([`loo_pit`], [`loo_pit_continuous`], [`loo_pit_discrete`],
 //!   [`loo_pit_discrete_cdf`]), and ESS-adjusted Benjamini–Hochberg calibration testing
 //!   ([`ess_adjusted_bh_test`], [`ess_adjusted_bh_test_from_draws`]).
+//! - [`gp`]: Composable Gaussian Process engine — 13-variant [`GpKernel`] algebra
+//!   with exact analytic derivatives, $O(N^3)$ [`ExactGp`], Solin–Särkkä [`HsgpModel`]
+//!   and non-centered [`ModelBuilder::add_hsgp`] lowering, exact $O(N)$ 1D Markov SDE
+//!   [`QuasiseparableGp1d`], and $O(N M^2)$ inducing-point [`SparseGp`] (`Vfe`/`Dtc`/`Fitc`).
 //! - [`presets`]: Ergonomic [`bayesian_linear_regression`],
 //!   [`bayesian_logistic_regression`], and [`hierarchical_normal_model`]
 //!   (Eight Schools, centered and non-centered).
@@ -60,6 +64,7 @@
 pub mod calibration;
 pub mod diagnostics;
 pub mod formula_model;
+pub mod gp;
 pub mod mcmc;
 pub mod model;
 pub mod presets;
@@ -83,6 +88,14 @@ pub use diagnostics::{
 pub use formula_model::{
     AutoScalePrior, BayesFamily, BayesFormulaConfig, BayesFormulaModel, RandomEffectBlockMeta,
     RandomEffectsParam,
+};
+pub use gp::{
+    ArdBaseKernel, ExactGp, ExactGpConfig, ExactGpConfigBuilder, ExactGpFit, GpKernel,
+    GpPrediction, HsgpBasis, HsgpConfig, HsgpConfigBuilder, HsgpFit, HsgpHandle, HsgpKernel,
+    HsgpModel, HsgpPriorSpec, MarkovKernel1d, QuasiseparableGp1d, QuasiseparableGp1dConfig,
+    QuasiseparableGp1dConfigBuilder, QuasiseparableGp1dFit, SparseGp, SparseGpConfig,
+    SparseGpConfigBuilder, SparseGpFit, SparseGpMethod, SparseGpObjectiveGrad,
+    hsgp_rq_spectral_density_quad, hsgp_spectral_density,
 };
 pub use mcmc::{
     HmcConfig, InferenceData, MassMatrixKind, MclmcConfig, MclmcDiagnostics, MetropolisConfig,
