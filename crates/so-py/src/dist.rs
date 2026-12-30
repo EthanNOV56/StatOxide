@@ -969,11 +969,64 @@ fn build_discrete(
     Ok(dist)
 }
 
+/// Frozen rich result handle returned by continuous distribution evaluators
+/// (`eval_continuous`, `eval_truncated`, `eval_censored`, `eval_mixture`).
+#[pyclass(
+    frozen,
+    mapping,
+    name = "ContinuousEvalResult",
+    module = "statoxide.dist"
+)]
+struct PyContinuousEvalResult {
+    data: Py<PyDict>,
+}
+
+crate::impl_frozen_dict_handle!(PyContinuousEvalResult, "ContinuousEvalResult");
+
+/// Frozen rich result handle returned by `eval_discrete`.
+#[pyclass(
+    frozen,
+    mapping,
+    name = "DiscreteEvalResult",
+    module = "statoxide.dist"
+)]
+struct PyDiscreteEvalResult {
+    data: Py<PyDict>,
+}
+
+crate::impl_frozen_dict_handle!(PyDiscreteEvalResult, "DiscreteEvalResult");
+
+/// Frozen rich result handle returned by `eval_multivariate`.
+#[pyclass(
+    frozen,
+    mapping,
+    name = "MultivariateEvalResult",
+    module = "statoxide.dist"
+)]
+struct PyMultivariateEvalResult {
+    data: Py<PyDict>,
+}
+
+crate::impl_frozen_dict_handle!(PyMultivariateEvalResult, "MultivariateEvalResult");
+
+/// Frozen rich result handle returned by `bijector_forward`.
+#[pyclass(
+    frozen,
+    mapping,
+    name = "BijectorForwardResult",
+    module = "statoxide.dist"
+)]
+struct PyBijectorForwardResult {
+    data: Py<PyDict>,
+}
+
+crate::impl_frozen_dict_handle!(PyBijectorForwardResult, "BijectorForwardResult");
+
 /// Evaluate a continuous distribution family across evaluation points `x` and optional
 /// quantile probabilities `probs`.
 ///
-/// Returns a dict with keys `pdf`, `log_pdf`, `cdf`, `sf`, `log_cdf`, `log_sf`, `ppf`,
-/// `isf`, `mean`, `variance`, `skewness`, `excess_kurtosis`, `entropy`, `support`.
+/// Returns a frozen `ContinuousEvalResult` with keys `pdf`, `log_pdf`, `cdf`, `sf`, `log_cdf`,
+/// `log_sf`, `ppf`, `isf`, `mean`, `variance`, `skewness`, `excess_kurtosis`, `entropy`, `support`.
 #[pyfunction]
 #[pyo3(signature = (name, params, x, probs = None))]
 fn eval_continuous<'py>(
@@ -982,7 +1035,7 @@ fn eval_continuous<'py>(
     params: &Bound<'py, PyDict>,
     x: &Bound<'py, PyAny>,
     probs: Option<&Bound<'py, PyAny>>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyContinuousEvalResult> {
     let x_holder = F64Input::extract(x)?;
     let xs = x_holder.as_slice()?;
     let p_holder = match probs {
@@ -1032,14 +1085,16 @@ fn eval_continuous<'py>(
         }
     };
 
-    pack_continuous_output(py, res)
+    Ok(PyContinuousEvalResult::from_dict(pack_continuous_output(
+        py, res,
+    )?))
 }
 
 /// Evaluate a discrete distribution family across integer points `k` and optional
 /// quantile probabilities `probs`.
 ///
-/// Returns a dict with keys `pmf`, `log_pmf`, `cdf`, `sf`, `ppf`, `isf`, `mean`,
-/// `variance`, `entropy`, `support`.
+/// Returns a frozen `DiscreteEvalResult` with keys `pmf`, `log_pmf`, `cdf`, `sf`, `ppf`, `isf`,
+/// `mean`, `variance`, `entropy`, `support`.
 #[pyfunction]
 #[pyo3(signature = (name, params, k, probs = None))]
 fn eval_discrete<'py>(
@@ -1048,7 +1103,7 @@ fn eval_discrete<'py>(
     params: &Bound<'py, PyDict>,
     k: &Bound<'py, PyAny>,
     probs: Option<&Bound<'py, PyAny>>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyDiscreteEvalResult> {
     let dist = build_discrete(name, params)?;
     let ks = extract_i64_vec(k)?;
     let ps = match probs {
@@ -1088,7 +1143,7 @@ fn eval_discrete<'py>(
     out.set_item("variance", var)?;
     out.set_item("entropy", entropy)?;
     out.set_item("support", support)?;
-    Ok(out)
+    Ok(PyDiscreteEvalResult::from_dict(out))
 }
 
 fn eval_vector_mv<'py, D: MultivariateDist + Send + Sync>(
@@ -1315,30 +1370,30 @@ fn build_bijector(
 /// Evaluate a multivariate or matrix-variate distribution (`mvn`, `mvt`, `dirichlet`,
 /// `multinomial`, `wishart`, `invwishart`, `lkj_cholesky`, `lkj_corr`, `matrix_normal`).
 ///
-/// Returns a dict with keys `log_pdf`, `pdf`, `mean`, `cov`, `entropy`.
+/// Returns a frozen `MultivariateEvalResult` with keys `log_pdf`, `pdf`, `mean`, `cov`, `entropy`.
 #[pyfunction]
 fn eval_multivariate<'py>(
     py: Python<'py>,
     name: &str,
     params: &Bound<'py, PyDict>,
     x: &Bound<'py, PyAny>,
-) -> PyResult<Bound<'py, PyDict>> {
-    match name {
+) -> PyResult<PyMultivariateEvalResult> {
+    let out = match name {
         "mvn" => {
             let dist = build_mvn(params, name)?;
-            eval_vector_mv(py, &dist, x)
+            eval_vector_mv(py, &dist, x)?
         }
         "mvt" => {
             let dist = build_mvt(params, name)?;
-            eval_vector_mv(py, &dist, x)
+            eval_vector_mv(py, &dist, x)?
         }
         "dirichlet" => {
             let dist = build_dirichlet(params, name)?;
-            eval_vector_mv(py, &dist, x)
+            eval_vector_mv(py, &dist, x)?
         }
         "multinomial" => {
             let dist = build_multinomial(params, name)?;
-            eval_vector_mv(py, &dist, x)
+            eval_vector_mv(py, &dist, x)?
         }
         "wishart" => {
             let dist = build_wishart(params, name)?;
@@ -1370,7 +1425,7 @@ fn eval_multivariate<'py>(
                 None => out.set_item("cov", py.None())?,
             }
             out.set_item("entropy", dist.entropy())?;
-            Ok(out)
+            out
         }
         "invwishart" => {
             let dist = build_invwishart(params, name)?;
@@ -1405,7 +1460,7 @@ fn eval_multivariate<'py>(
                 None => out.set_item("cov", py.None())?,
             }
             out.set_item("entropy", dist.entropy())?;
-            Ok(out)
+            out
         }
         "lkj_cholesky" | "lkj_corr" => {
             let dist = build_lkj(params, name)?;
@@ -1453,7 +1508,7 @@ fn eval_multivariate<'py>(
                 None => out.set_item("cov", py.None())?,
             }
             out.set_item("entropy", dist.entropy())?;
-            Ok(out)
+            out
         }
         "matrix_normal" => {
             let dist = build_matrix_normal(params, name)?;
@@ -1476,12 +1531,15 @@ fn eval_multivariate<'py>(
                 None => out.set_item("cov", py.None())?,
             }
             out.set_item("entropy", dist.entropy())?;
-            Ok(out)
+            out
         }
-        other => Err(PyValueError::new_err(format!(
-            "unknown multivariate distribution `{other}`"
-        ))),
-    }
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "unknown multivariate distribution `{other}`"
+            )));
+        }
+    };
+    Ok(PyMultivariateEvalResult::from_dict(out))
 }
 
 /// Draw `n_samples` deterministic variates from any continuous distribution family.
@@ -1589,8 +1647,8 @@ fn sample_multivariate<'py>(
     }
 }
 
-/// Apply the forward bijector transform $x = T(z)$ and return
-/// `{"constrained": x, "log_det_jacobian": ldj}`.
+/// Apply the forward bijector transform $x = T(z)$ and return a frozen
+/// `BijectorForwardResult` (`constrained`, `log_det_jacobian`).
 #[pyfunction]
 #[pyo3(signature = (kind, z, low = None, high = None, dim = None))]
 fn bijector_forward<'py>(
@@ -1600,7 +1658,7 @@ fn bijector_forward<'py>(
     low: Option<f64>,
     high: Option<f64>,
     dim: Option<usize>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyBijectorForwardResult> {
     let bij = build_bijector(kind, low, high, dim)?;
     let z_vec = extract_f64_1d_or_scalar(z)?;
     let (constrained, log_det_jacobian) = py
@@ -1613,7 +1671,7 @@ fn bijector_forward<'py>(
     let out = PyDict::new(py);
     out.set_item("constrained", vec_f64_to_pyarray1(py, constrained))?;
     out.set_item("log_det_jacobian", log_det_jacobian)?;
-    Ok(out)
+    Ok(PyBijectorForwardResult::from_dict(out))
 }
 
 /// Apply the inverse bijector transform $z = T^{-1}(x)$ back to unconstrained space.
@@ -1651,7 +1709,7 @@ fn eval_truncated<'py>(
     hi: f64,
     x: &Bound<'py, PyAny>,
     probs: Option<&Bound<'py, PyAny>>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyContinuousEvalResult> {
     let inner = DynContinuousDist(build_continuous(base_name, base_params)?);
     let dist = Truncated::new(inner, lo, hi).map_err(so_err_to_py)?;
     let x_holder = F64Input::extract(x)?;
@@ -1668,7 +1726,7 @@ fn eval_truncated<'py>(
     let res = py.detach(|| eval_continuous_impl(&dist, xs, ps));
     let out = pack_continuous_output(py, res)?;
     out.set_item("log_normalizer", ln_z)?;
-    Ok(out)
+    Ok(PyContinuousEvalResult::from_dict(out))
 }
 
 /// Draw `n_samples` deterministic samples from a truncated continuous distribution (`so_dist::Truncated`).
@@ -1703,7 +1761,7 @@ fn eval_censored<'py>(
     lo: Option<f64>,
     hi: Option<f64>,
     probs: Option<&Bound<'py, PyAny>>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyContinuousEvalResult> {
     let inner = DynContinuousDist(build_continuous(base_name, base_params)?);
     let dist = Censored::new(inner, lo, hi).map_err(so_err_to_py)?;
     let x_holder = F64Input::extract(x)?;
@@ -1717,7 +1775,9 @@ fn eval_censored<'py>(
         None => &[],
     };
     let res = py.detach(|| eval_continuous_impl(&dist, xs, ps));
-    pack_continuous_output(py, res)
+    Ok(PyContinuousEvalResult::from_dict(pack_continuous_output(
+        py, res,
+    )?))
 }
 
 /// Draw `n_samples` deterministic samples from a censored continuous distribution (`so_dist::Censored`).
@@ -1750,7 +1810,7 @@ fn eval_mixture<'py>(
     weights: &Bound<'py, PyAny>,
     x: &Bound<'py, PyAny>,
     probs: Option<&Bound<'py, PyAny>>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyContinuousEvalResult> {
     let comps = parse_mixture_components(components)?;
     let w_vec = extract_f64_1d_or_scalar(weights)?;
     let dist = Mixture::new(comps, w_vec).map_err(so_err_to_py)?;
@@ -1765,7 +1825,9 @@ fn eval_mixture<'py>(
         None => &[],
     };
     let res = py.detach(|| eval_continuous_impl(&dist, xs, ps));
-    pack_continuous_output(py, res)
+    Ok(PyContinuousEvalResult::from_dict(pack_continuous_output(
+        py, res,
+    )?))
 }
 
 /// Draw `n_samples` deterministic ancestral samples from a finite mixture (`so_dist::Mixture`).
@@ -1791,6 +1853,10 @@ fn sample_mixture<'py>(
 /// Register the `dist` submodule on `parent`.
 pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult<()> {
     let sub = PyModule::new(py, "dist")?;
+    sub.add_class::<PyContinuousEvalResult>()?;
+    sub.add_class::<PyDiscreteEvalResult>()?;
+    sub.add_class::<PyMultivariateEvalResult>()?;
+    sub.add_class::<PyBijectorForwardResult>()?;
     sub.add_function(wrap_pyfunction!(eval_continuous, &sub)?)?;
     sub.add_function(wrap_pyfunction!(eval_discrete, &sub)?)?;
     sub.add_function(wrap_pyfunction!(eval_multivariate, &sub)?)?;

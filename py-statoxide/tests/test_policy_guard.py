@@ -66,14 +66,14 @@ def test_repo_policy_config_uses_three_tier_architecture() -> None:
     kernel_crates = {name for name, tier in tiers.items() if tier == "kernel"}
     surface_crates = {name for name, tier in tiers.items() if tier == "surface"}
     assert required_kernel <= kernel_crates
-    assert surface_crates == {"statoxide", "so-py", "so-r2", "so-bench"}
+    assert surface_crates == {"statoxide", "so-py", "so-r2", "so-wasm", "so-bench"}
 
-    # Root zero-dependency kernels and build-script prohibition on kernel crates, `so-r2`, and `so-bench`.
+    # Root zero-dependency kernels and build-script prohibition on kernel crates, `so-r2`, `so-wasm`, and `so-bench`.
     assert {"so-core", "so-special"} <= set(arch["zero_workspace_deps"])
-    assert (kernel_crates | {"so-r2", "so-bench"}) <= set(arch["no_build_rs"])
+    assert (kernel_crates | {"so-r2", "so-wasm", "so-bench"}) <= set(arch["no_build_rs"])
 
     # Sibling surfaces must never depend on each other in either direction.
-    assert ["statoxide", "so-py", "so-r2", "so-bench"] in arch["independent_siblings"]
+    assert ["statoxide", "so-py", "so-r2", "so-wasm", "so-bench"] in arch["independent_siblings"]
 
     # Heavy dependencies remain strictly isolated to their designated owner crates.
     required_heavy_deps = {
@@ -81,6 +81,7 @@ def test_repo_policy_config_uses_three_tier_architecture() -> None:
         "linearspan": ["so-linalg"],
         "pyo3": ["so-py"],
         "numpy": ["so-py"],
+        "wasm-bindgen": ["so-wasm"],
     }
     for dep, expected_owners in required_heavy_deps.items():
         assert arch["heavy_deps"][dep] == expected_owners

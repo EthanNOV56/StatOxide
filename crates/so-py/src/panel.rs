@@ -53,13 +53,14 @@ use crate::numpy_bridge::{
 };
 use crate::reg::{parse_glm_family, parse_scale_method, resolve_glm_link};
 use crate::result_common::{
-    ParsedVcovOverride, PyReadonlyMapping, PyRichFit, PySummaryTable, compute_confint_matrix,
-    extract_array1_f64_no_bool, extract_design_2d_no_bool, extract_f64_no_bool_py,
-    extract_opt_f64_no_bool_py, extract_opt_strict_bool_py, extract_opt_usize_no_bool,
-    extract_opt_usize_no_bool_py, extract_strict_bool_py, extract_u64_no_bool_py,
-    extract_usize_no_bool_py, extract_usize_vec_no_bool, is_py_or_np_bool, mapping_contains,
-    mapping_get, mapping_getitem, mapping_items, mapping_iter, mapping_keys, mapping_len,
-    mapping_values, predictor_only_encoding, weight_kind_label,
+    ParsedVcovOverride, PyHypothesisTestResult, PyReadonlyMapping, PyRichFit, PySummaryTable,
+    compute_confint_matrix, define_frozen_mapping_handle, extract_array1_f64_no_bool,
+    extract_design_2d_no_bool, extract_f64_no_bool_py, extract_opt_f64_no_bool_py,
+    extract_opt_strict_bool_py, extract_opt_usize_no_bool, extract_opt_usize_no_bool_py,
+    extract_strict_bool_py, extract_u64_no_bool_py, extract_usize_no_bool_py,
+    extract_usize_vec_no_bool, is_py_or_np_bool, mapping_contains, mapping_get, mapping_getitem,
+    mapping_items, mapping_iter, mapping_keys, mapping_len, mapping_values,
+    predictor_only_encoding, weight_kind_label,
 };
 use crate::{
     conf_int_to_dict, conf_ints_to_pylist, hypothesis_test_to_dict, parse_deferred_clusters,
@@ -3192,6 +3193,90 @@ fn fit_fe_ols_formula<'py>(
     Ok(res)
 }
 
+// ============================================================================
+// Frozen Rich Handles for Legacy Panel & Causal Econometrics Endpoints (Track 5C)
+// ============================================================================
+
+define_frozen_mapping_handle!(
+    PyRandomEffectsResult,
+    name = "RandomEffectsResult",
+    module = "statoxide.panel",
+    doc = "Frozen one-way Random Effects panel GLS result handle returned by `fit_random_effects`."
+);
+
+define_frozen_mapping_handle!(
+    PyPanelLinearResult,
+    name = "PanelLinearResult",
+    module = "statoxide.panel",
+    doc = "Frozen linear panel regression result handle returned by `fit_first_difference`, `fit_between`, and `fit_pooled_ols`."
+);
+
+define_frozen_mapping_handle!(
+    PyDynamicPanelGmmResult,
+    name = "DynamicPanelGmmResult",
+    module = "statoxide.panel",
+    doc = "Frozen Dynamic Panel GMM (Arellano-Bond / Blundell-Bond) result handle returned by `fit_dynamic_panel_gmm`."
+);
+
+define_frozen_mapping_handle!(
+    PySystemRegressionResult,
+    name = "SystemRegressionResult",
+    module = "statoxide.panel",
+    doc =
+        "Frozen multi-equation system regression handle returned by `fit_sur` and `fit_three_sls`."
+);
+
+define_frozen_mapping_handle!(
+    PyFamaMacBethResult,
+    name = "FamaMacBethResult",
+    module = "statoxide.panel",
+    doc = "Frozen two-pass Fama-MacBeth asset pricing regression handle returned by `fit_fama_macbeth`."
+);
+
+define_frozen_mapping_handle!(
+    PyCallawaySantAnnaResult,
+    name = "CallawaySantAnnaResult",
+    module = "statoxide.panel",
+    doc = "Frozen Callaway-Sant'Anna staggered DiD result handle returned by `fit_callaway_santanna`."
+);
+
+define_frozen_mapping_handle!(
+    PyEventStudyResult,
+    name = "EventStudyResult",
+    module = "statoxide.panel",
+    doc = "Frozen staggered DiD / event-study result handle returned by `fit_sun_abraham`, `fit_borusyak_imputation`, and `fit_event_study`."
+);
+
+define_frozen_mapping_handle!(
+    PyHonestDidResult,
+    name = "HonestDidResult",
+    module = "statoxide.panel",
+    doc = "Frozen Rambachan-Roth HonestDiD sensitivity result handle returned by `honest_did_sensitivity`."
+);
+
+define_frozen_mapping_handle!(
+    PySyntheticControlResult,
+    name = "SyntheticControlResult",
+    module = "statoxide.panel",
+    doc = "Frozen synthetic control / SDID / ASCM result handle returned by `fit_synthetic_control`, `fit_synthetic_did`, and `fit_augmented_synth`."
+);
+
+define_frozen_mapping_handle!(
+    PyRddResult,
+    name = "RddResult",
+    module = "statoxide.panel",
+    doc =
+        "Frozen Sharp / Fuzzy Regression Discontinuity Design result handle returned by `fit_rdd`."
+);
+
+define_frozen_mapping_handle!(
+    PyRddDensityTestResult,
+    name = "RddDensityTestResult",
+    module = "statoxide.panel",
+    doc =
+        "Frozen Cattaneo-Jansson-Ma RDD density test result handle returned by `rdd_density_test`."
+);
+
 /// Fit one-way Random Effects Panel GLS (Swamy–Arora, Wallace–Hussain, or Nerlove).
 #[pyfunction]
 #[pyo3(signature = (
@@ -3213,22 +3298,22 @@ fn fit_fe_ols_formula<'py>(
     clippy::too_many_arguments,
     reason = "matches RandomEffectsConfig + PanelVcovSpec econometric surface"
 )]
-fn fit_random_effects<'py>(
-    py: Python<'py>,
-    y: &Bound<'py, PyAny>,
-    x: &Bound<'py, PyAny>,
-    entity_ids: &Bound<'py, PyAny>,
+fn fit_random_effects(
+    py: Python<'_>,
+    y: &Bound<'_, PyAny>,
+    x: &Bound<'_, PyAny>,
+    entity_ids: &Bound<'_, PyAny>,
     method: &str,
     vcov: &str,
-    clusters: Option<&Bound<'py, PyAny>>,
-    time_ids: Option<&Bound<'py, PyAny>>,
+    clusters: Option<&Bound<'_, PyAny>>,
+    time_ids: Option<&Bound<'_, PyAny>>,
     hac_lags: Option<usize>,
     hac_kernel: &str,
     small_sample_correction: bool,
     clip_psd: bool,
     alpha: f64,
     col_names: Option<Vec<String>>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyRandomEffectsResult> {
     let yh = Array1F64::extract(y)?;
     let xh = extract_design_2d(x)?;
     let ys = yh.as_slice()?;
@@ -3253,7 +3338,7 @@ fn fit_random_effects<'py>(
     let fit = py
         .detach(|| RandomEffectsModel::fit(ys, xref, &eids, &cfg))
         .map_err(so_err_to_py)?;
-    re_fit_to_dict(py, fit)
+    Ok(PyRandomEffectsResult::from_dict(re_fit_to_dict(py, fit)?))
 }
 
 /// Fit First-Difference Panel OLS.
@@ -3277,14 +3362,14 @@ fn fit_random_effects<'py>(
     clippy::too_many_arguments,
     reason = "matches PanelLinearConfig + PanelVcovSpec econometric surface"
 )]
-fn fit_first_difference<'py>(
-    py: Python<'py>,
-    y: &Bound<'py, PyAny>,
-    x: &Bound<'py, PyAny>,
-    entity_ids: &Bound<'py, PyAny>,
-    time_ids: &Bound<'py, PyAny>,
+fn fit_first_difference(
+    py: Python<'_>,
+    y: &Bound<'_, PyAny>,
+    x: &Bound<'_, PyAny>,
+    entity_ids: &Bound<'_, PyAny>,
+    time_ids: &Bound<'_, PyAny>,
     vcov: &str,
-    clusters: Option<&Bound<'py, PyAny>>,
+    clusters: Option<&Bound<'_, PyAny>>,
     hac_lags: Option<usize>,
     hac_kernel: &str,
     small_sample_correction: bool,
@@ -3292,7 +3377,7 @@ fn fit_first_difference<'py>(
     require_consecutive: bool,
     alpha: f64,
     col_names: Option<Vec<String>>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyPanelLinearResult> {
     let yh = Array1F64::extract(y)?;
     let xh = extract_design_2d(x)?;
     let ys = yh.as_slice()?;
@@ -3317,7 +3402,9 @@ fn fit_first_difference<'py>(
     let fit = py
         .detach(|| FirstDifferenceModel::fit(ys, xref, &eids, &tids, &cfg))
         .map_err(so_err_to_py)?;
-    panel_linear_fit_to_dict(py, fit)
+    Ok(PyPanelLinearResult::from_dict(panel_linear_fit_to_dict(
+        py, fit,
+    )?))
 }
 
 /// Fit Between Panel OLS on entity time-averages.
@@ -3340,21 +3427,21 @@ fn fit_first_difference<'py>(
     clippy::too_many_arguments,
     reason = "matches PanelLinearConfig + PanelVcovSpec econometric surface"
 )]
-fn fit_between<'py>(
-    py: Python<'py>,
-    y: &Bound<'py, PyAny>,
-    x: &Bound<'py, PyAny>,
-    entity_ids: &Bound<'py, PyAny>,
+fn fit_between(
+    py: Python<'_>,
+    y: &Bound<'_, PyAny>,
+    x: &Bound<'_, PyAny>,
+    entity_ids: &Bound<'_, PyAny>,
     vcov: &str,
-    clusters: Option<&Bound<'py, PyAny>>,
-    time_ids: Option<&Bound<'py, PyAny>>,
+    clusters: Option<&Bound<'_, PyAny>>,
+    time_ids: Option<&Bound<'_, PyAny>>,
     hac_lags: Option<usize>,
     hac_kernel: &str,
     small_sample_correction: bool,
     clip_psd: bool,
     alpha: f64,
     col_names: Option<Vec<String>>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyPanelLinearResult> {
     let yh = Array1F64::extract(y)?;
     let xh = extract_design_2d(x)?;
     let ys = yh.as_slice()?;
@@ -3378,7 +3465,9 @@ fn fit_between<'py>(
     let fit = py
         .detach(|| BetweenModel::fit(ys, xref, &eids, &cfg))
         .map_err(so_err_to_py)?;
-    panel_linear_fit_to_dict(py, fit)
+    Ok(PyPanelLinearResult::from_dict(panel_linear_fit_to_dict(
+        py, fit,
+    )?))
 }
 
 /// Fit Pooled Panel OLS with full panel covariance estimators.
@@ -3400,20 +3489,20 @@ fn fit_between<'py>(
     clippy::too_many_arguments,
     reason = "matches PanelLinearConfig + PanelVcovSpec econometric surface"
 )]
-fn fit_pooled_ols<'py>(
-    py: Python<'py>,
-    y: &Bound<'py, PyAny>,
-    x: &Bound<'py, PyAny>,
+fn fit_pooled_ols(
+    py: Python<'_>,
+    y: &Bound<'_, PyAny>,
+    x: &Bound<'_, PyAny>,
     vcov: &str,
-    clusters: Option<&Bound<'py, PyAny>>,
-    time_ids: Option<&Bound<'py, PyAny>>,
+    clusters: Option<&Bound<'_, PyAny>>,
+    time_ids: Option<&Bound<'_, PyAny>>,
     hac_lags: Option<usize>,
     hac_kernel: &str,
     small_sample_correction: bool,
     clip_psd: bool,
     alpha: f64,
     col_names: Option<Vec<String>>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyPanelLinearResult> {
     let yh = Array1F64::extract(y)?;
     let xh = extract_design_2d(x)?;
     let ys = yh.as_slice()?;
@@ -3436,18 +3525,20 @@ fn fit_pooled_ols<'py>(
     let fit = py
         .detach(|| PooledOlsModel::fit(ys, xref, &cfg))
         .map_err(so_err_to_py)?;
-    panel_linear_fit_to_dict(py, fit)
+    Ok(PyPanelLinearResult::from_dict(panel_linear_fit_to_dict(
+        py, fit,
+    )?))
 }
 
 /// Hausman (1978) specification test comparing Fixed Effects vs Random Effects estimates.
 #[pyfunction]
-fn hausman_test<'py>(
-    py: Python<'py>,
-    fe_beta: &Bound<'py, PyAny>,
-    fe_vcov: &Bound<'py, PyAny>,
-    re_beta: &Bound<'py, PyAny>,
-    re_vcov: &Bound<'py, PyAny>,
-) -> PyResult<Bound<'py, PyDict>> {
+fn hausman_test(
+    py: Python<'_>,
+    fe_beta: &Bound<'_, PyAny>,
+    fe_vcov: &Bound<'_, PyAny>,
+    re_beta: &Bound<'_, PyAny>,
+    re_vcov: &Bound<'_, PyAny>,
+) -> PyResult<PyHypothesisTestResult> {
     let fb = Array1F64::extract(fe_beta)?;
     let fv = Array2F64::extract(fe_vcov)?;
     let rb = Array1F64::extract(re_beta)?;
@@ -3459,17 +3550,17 @@ fn hausman_test<'py>(
     let ht = py
         .detach(|| so_panel::hausman_test(fbs, fvr, rbs, rvr))
         .map_err(so_err_to_py)?;
-    hypothesis_test_to_dict(py, ht)
+    Ok(PyHypothesisTestResult::new(ht))
 }
 
 /// Pesaran (2004, 2015) Cross-Sectional Dependence (CD) test on panel residuals.
 #[pyfunction]
-fn pesaran_cd_test<'py>(
-    py: Python<'py>,
-    residuals: &Bound<'py, PyAny>,
-    entity_ids: &Bound<'py, PyAny>,
-    time_ids: &Bound<'py, PyAny>,
-) -> PyResult<Bound<'py, PyDict>> {
+fn pesaran_cd_test(
+    py: Python<'_>,
+    residuals: &Bound<'_, PyAny>,
+    entity_ids: &Bound<'_, PyAny>,
+    time_ids: &Bound<'_, PyAny>,
+) -> PyResult<PyHypothesisTestResult> {
     let rh = Array1F64::extract(residuals)?;
     let rs = rh.as_slice()?;
     let eids = extract_usize_vec(entity_ids)?;
@@ -3477,7 +3568,7 @@ fn pesaran_cd_test<'py>(
     let ht = py
         .detach(|| so_panel::pesaran_cd_test(rs, &eids, &tids))
         .map_err(so_err_to_py)?;
-    hypothesis_test_to_dict(py, ht)
+    Ok(PyHypothesisTestResult::new(ht))
 }
 
 /// Fit Dynamic Panel GMM (Arellano–Bond Difference GMM or Blundell–Bond System GMM)
@@ -3501,12 +3592,12 @@ fn pesaran_cd_test<'py>(
     clippy::too_many_arguments,
     reason = "matches DynamicPanelConfig econometric surface"
 )]
-fn fit_dynamic_panel_gmm<'py>(
-    py: Python<'py>,
-    y: &Bound<'py, PyAny>,
-    entity_ids: &Bound<'py, PyAny>,
-    time_ids: &Bound<'py, PyAny>,
-    x_exog: Option<&Bound<'py, PyAny>>,
+fn fit_dynamic_panel_gmm(
+    py: Python<'_>,
+    y: &Bound<'_, PyAny>,
+    entity_ids: &Bound<'_, PyAny>,
+    time_ids: &Bound<'_, PyAny>,
+    x_exog: Option<&Bound<'_, PyAny>>,
     method: &str,
     lags_y: usize,
     two_step: bool,
@@ -3515,7 +3606,7 @@ fn fit_dynamic_panel_gmm<'py>(
     max_iv_lags: Option<usize>,
     alpha: f64,
     exog_names: Option<Vec<String>>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyDynamicPanelGmmResult> {
     let yh = Array1F64::extract(y)?;
     let ys = yh.as_slice()?;
     let xh = match x_exog {
@@ -3541,7 +3632,9 @@ fn fit_dynamic_panel_gmm<'py>(
     let fit = py
         .detach(|| DynamicPanelGmm::fit(ys, xref, &eids, &tids, &cfg))
         .map_err(so_err_to_py)?;
-    dynamic_panel_fit_to_dict(py, fit)
+    Ok(PyDynamicPanelGmmResult::from_dict(
+        dynamic_panel_fit_to_dict(py, fit)?,
+    ))
 }
 
 // ============================================================================
@@ -3954,22 +4047,22 @@ fn fit_iv_formula<'py>(
     clippy::too_many_arguments,
     reason = "matches full IvConfig + PanelVcovSpec + HDFE + typed weights + missing policy surface for GMM C-statistic"
 )]
-fn iv_c_statistic<'py>(
-    py: Python<'py>,
-    y: &Bound<'py, PyAny>,
-    x_endog: &Bound<'py, PyAny>,
-    z_excl: &Bound<'py, PyAny>,
-    suspect_indices: &Bound<'py, PyAny>,
-    x_exog: Option<&Bound<'py, PyAny>>,
+fn iv_c_statistic(
+    py: Python<'_>,
+    y: &Bound<'_, PyAny>,
+    x_endog: &Bound<'_, PyAny>,
+    z_excl: &Bound<'_, PyAny>,
+    suspect_indices: &Bound<'_, PyAny>,
+    x_exog: Option<&Bound<'_, PyAny>>,
     vcov: &str,
-    clusters: Option<&Bound<'py, PyAny>>,
-    time_ids: Option<&Bound<'py, PyAny>>,
+    clusters: Option<&Bound<'_, PyAny>>,
+    time_ids: Option<&Bound<'_, PyAny>>,
     hac_lags: Option<usize>,
     hac_kernel: &str,
     small_sample_correction: bool,
     clip_psd: bool,
-    weights: Option<&Bound<'py, PyAny>>,
-    fe_groups: Option<&Bound<'py, PyAny>>,
+    weights: Option<&Bound<'_, PyAny>>,
+    fe_groups: Option<&Bound<'_, PyAny>>,
     drop_singletons: bool,
     nested_fe_dof_adjust: bool,
     hdfe_tol: f64,
@@ -3978,7 +4071,7 @@ fn iv_c_statistic<'py>(
     alpha: f64,
     weight_type: Option<&str>,
     missing: Option<&str>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyHypothesisTestResult> {
     let yh = Array1F64::extract(y)?;
     let ys = yh.as_slice()?;
     let x_endog_h = extract_design_2d(x_endog)?;
@@ -4033,7 +4126,7 @@ fn iv_c_statistic<'py>(
     let ht = py
         .detach(|| so_panel::c_statistic(ys, x_exog_ref, x_endog_ref, z_excl_ref, &suspect, &cfg))
         .map_err(so_err_to_py)?;
-    hypothesis_test_to_dict(py, ht)
+    Ok(PyHypothesisTestResult::new(ht))
 }
 
 /// GMM C-statistic endogeneity test evaluating whether `tested_endog_indices`
@@ -4067,22 +4160,22 @@ fn iv_c_statistic<'py>(
     clippy::too_many_arguments,
     reason = "matches full IvConfig + PanelVcovSpec + HDFE + typed weights + missing policy surface for endogeneity C-statistic"
 )]
-fn iv_endogeneity_c_statistic<'py>(
-    py: Python<'py>,
-    y: &Bound<'py, PyAny>,
-    x_endog: &Bound<'py, PyAny>,
-    z_excl: &Bound<'py, PyAny>,
-    x_exog: Option<&Bound<'py, PyAny>>,
-    tested_endog_indices: Option<&Bound<'py, PyAny>>,
+fn iv_endogeneity_c_statistic(
+    py: Python<'_>,
+    y: &Bound<'_, PyAny>,
+    x_endog: &Bound<'_, PyAny>,
+    z_excl: &Bound<'_, PyAny>,
+    x_exog: Option<&Bound<'_, PyAny>>,
+    tested_endog_indices: Option<&Bound<'_, PyAny>>,
     vcov: &str,
-    clusters: Option<&Bound<'py, PyAny>>,
-    time_ids: Option<&Bound<'py, PyAny>>,
+    clusters: Option<&Bound<'_, PyAny>>,
+    time_ids: Option<&Bound<'_, PyAny>>,
     hac_lags: Option<usize>,
     hac_kernel: &str,
     small_sample_correction: bool,
     clip_psd: bool,
-    weights: Option<&Bound<'py, PyAny>>,
-    fe_groups: Option<&Bound<'py, PyAny>>,
+    weights: Option<&Bound<'_, PyAny>>,
+    fe_groups: Option<&Bound<'_, PyAny>>,
     drop_singletons: bool,
     nested_fe_dof_adjust: bool,
     hdfe_tol: f64,
@@ -4091,7 +4184,7 @@ fn iv_endogeneity_c_statistic<'py>(
     alpha: f64,
     weight_type: Option<&str>,
     missing: Option<&str>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyHypothesisTestResult> {
     let yh = Array1F64::extract(y)?;
     let ys = yh.as_slice()?;
     let x_endog_h = extract_design_2d(x_endog)?;
@@ -4158,7 +4251,7 @@ fn iv_endogeneity_c_statistic<'py>(
             )
         })
         .map_err(so_err_to_py)?;
-    hypothesis_test_to_dict(py, ht)
+    Ok(PyHypothesisTestResult::new(ht))
 }
 
 // ============================================================================
@@ -4168,15 +4261,15 @@ fn iv_endogeneity_c_statistic<'py>(
 /// Fit Seemingly Unrelated Regressions (Zellner SUR / Iterated SUR).
 #[pyfunction]
 #[pyo3(signature = (equations, iterated = false, debiased_sigma = false, max_iter = 100, tol = 1e-10, alpha = 0.05))]
-fn fit_sur<'py>(
-    py: Python<'py>,
-    equations: &Bound<'py, PyAny>,
+fn fit_sur(
+    py: Python<'_>,
+    equations: &Bound<'_, PyAny>,
     iterated: bool,
     debiased_sigma: bool,
     max_iter: usize,
     tol: f64,
     alpha: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PySystemRegressionResult> {
     let extracted = extract_system_equations(equations)?;
     let mut sys_eqs = Vec::with_capacity(extracted.len());
     for eq in &extracted {
@@ -4196,7 +4289,9 @@ fn fit_sur<'py>(
     let fit = py
         .detach(|| SurModel::fit(&sys_eqs, &cfg))
         .map_err(so_err_to_py)?;
-    sur_fit_to_dict(py, fit)
+    Ok(PySystemRegressionResult::from_dict(sur_fit_to_dict(
+        py, fit,
+    )?))
 }
 
 /// Fit Three-Stage Least Squares (Zellner–Theil 3SLS / Iterated 3SLS).
@@ -4206,16 +4301,16 @@ fn fit_sur<'py>(
     clippy::too_many_arguments,
     reason = "matches SurConfig + instruments 3SLS surface"
 )]
-fn fit_three_sls<'py>(
-    py: Python<'py>,
-    equations: &Bound<'py, PyAny>,
-    instruments: &Bound<'py, PyAny>,
+fn fit_three_sls(
+    py: Python<'_>,
+    equations: &Bound<'_, PyAny>,
+    instruments: &Bound<'_, PyAny>,
     iterated: bool,
     debiased_sigma: bool,
     max_iter: usize,
     tol: f64,
     alpha: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PySystemRegressionResult> {
     let extracted = extract_system_equations(equations)?;
     let mut sys_eqs = Vec::with_capacity(extracted.len());
     for eq in &extracted {
@@ -4237,7 +4332,9 @@ fn fit_three_sls<'py>(
     let fit = py
         .detach(|| ThreeSlsModel::fit(&sys_eqs, zref, &cfg))
         .map_err(so_err_to_py)?;
-    three_sls_fit_to_dict(py, fit)
+    Ok(PySystemRegressionResult::from_dict(three_sls_fit_to_dict(
+        py, fit,
+    )?))
 }
 
 /// Fit Two-Pass Fama–MacBeth (1973) asset pricing regressions with optional Newey–West HAC,
@@ -4257,17 +4354,17 @@ fn fit_three_sls<'py>(
     clippy::too_many_arguments,
     reason = "matches FamaMacBethConfig asset pricing surface"
 )]
-fn fit_fama_macbeth<'py>(
-    py: Python<'py>,
-    returns: &Bound<'py, PyAny>,
-    factors: &Bound<'py, PyAny>,
-    time_ids: Option<&Bound<'py, PyAny>>,
+fn fit_fama_macbeth(
+    py: Python<'_>,
+    returns: &Bound<'_, PyAny>,
+    factors: &Bound<'_, PyAny>,
+    time_ids: Option<&Bound<'_, PyAny>>,
     se_method: &str,
     hac_lags: Option<usize>,
     include_intercept: bool,
     alpha: f64,
     factor_names: Option<Vec<String>>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyFamaMacBethResult> {
     let rh = Array2F64::extract(returns)?;
     let fh = extract_design_2d(factors)?;
     let rref = rh.as_mat_ref()?;
@@ -4286,7 +4383,9 @@ fn fit_fama_macbeth<'py>(
     let fit = py
         .detach(|| FamaMacBeth::fit(rref, fref, &tids, &cfg))
         .map_err(so_err_to_py)?;
-    fama_macbeth_fit_to_dict(py, fit)
+    Ok(PyFamaMacBethResult::from_dict(fama_macbeth_fit_to_dict(
+        py, fit,
+    )?))
 }
 
 // ============================================================================
@@ -4314,13 +4413,13 @@ fn fit_fama_macbeth<'py>(
     clippy::too_many_arguments,
     reason = "matches CallawaySantAnnaConfig staggered DiD surface"
 )]
-fn fit_callaway_santanna<'py>(
-    py: Python<'py>,
-    y: &Bound<'py, PyAny>,
-    unit_id: &Bound<'py, PyAny>,
-    time_id: &Bound<'py, PyAny>,
-    first_treat: &Bound<'py, PyAny>,
-    covariates: Option<&Bound<'py, PyAny>>,
+fn fit_callaway_santanna(
+    py: Python<'_>,
+    y: &Bound<'_, PyAny>,
+    unit_id: &Bound<'_, PyAny>,
+    time_id: &Bound<'_, PyAny>,
+    first_treat: &Bound<'_, PyAny>,
+    covariates: Option<&Bound<'_, PyAny>>,
     control_group: &str,
     method: &str,
     base_period_universal: bool,
@@ -4328,7 +4427,7 @@ fn fit_callaway_santanna<'py>(
     seed: u64,
     alpha: f64,
     pscore_trim: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyCallawaySantAnnaResult> {
     let yh = Array1F64::extract(y)?;
     let ys = yh.as_slice()?;
     let uids = extract_usize_vec(unit_id)?;
@@ -4409,7 +4508,7 @@ fn fit_callaway_santanna<'py>(
     out.set_item("control_group", cg_str)?;
     out.set_item("aggregations", aggs)?;
     out.set_item("summary", summary_md)?;
-    Ok(out)
+    Ok(PyCallawaySantAnnaResult::from_dict(out))
 }
 
 /// Fit Sun & Abraham (2021) interaction-weighted event-study estimator.
@@ -4419,16 +4518,16 @@ fn fit_callaway_santanna<'py>(
     clippy::too_many_arguments,
     reason = "matches SunAbrahamConfig staggered DiD surface"
 )]
-fn fit_sun_abraham<'py>(
-    py: Python<'py>,
-    y: &Bound<'py, PyAny>,
-    unit_id: &Bound<'py, PyAny>,
-    time_id: &Bound<'py, PyAny>,
-    first_treat: &Bound<'py, PyAny>,
+fn fit_sun_abraham(
+    py: Python<'_>,
+    y: &Bound<'_, PyAny>,
+    unit_id: &Bound<'_, PyAny>,
+    time_id: &Bound<'_, PyAny>,
+    first_treat: &Bound<'_, PyAny>,
     ref_period: isize,
     cluster_by_unit: bool,
     alpha: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyEventStudyResult> {
     let yh = Array1F64::extract(y)?;
     let ys = yh.as_slice()?;
     let uids = extract_usize_vec(unit_id)?;
@@ -4454,7 +4553,7 @@ fn fit_sun_abraham<'py>(
     }
     out.set_item("ref_period", fit.ref_period)?;
     out.set_item("n_obs", fit.n_obs)?;
-    Ok(out)
+    Ok(PyEventStudyResult::from_dict(out))
 }
 
 /// Fit Borusyak, Jaravel & Spiess (2024) two-way fixed-effects imputation DiD estimator.
@@ -4464,16 +4563,16 @@ fn fit_sun_abraham<'py>(
     clippy::too_many_arguments,
     reason = "matches BorusyakConfig staggered DiD imputation surface"
 )]
-fn fit_borusyak_imputation<'py>(
-    py: Python<'py>,
-    y: &Bound<'py, PyAny>,
-    unit_id: &Bound<'py, PyAny>,
-    time_id: &Bound<'py, PyAny>,
-    first_treat: &Bound<'py, PyAny>,
+fn fit_borusyak_imputation(
+    py: Python<'_>,
+    y: &Bound<'_, PyAny>,
+    unit_id: &Bound<'_, PyAny>,
+    time_id: &Bound<'_, PyAny>,
+    first_treat: &Bound<'_, PyAny>,
     hdfe_tol: f64,
     hdfe_max_iter: usize,
     alpha: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyEventStudyResult> {
     let yh = Array1F64::extract(y)?;
     let ys = yh.as_slice()?;
     let uids = extract_usize_vec(unit_id)?;
@@ -4500,7 +4599,7 @@ fn fit_borusyak_imputation<'py>(
     out.set_item("n_untreated", fit.n_untreated)?;
     out.set_item("n_treated_identified", fit.n_treated_identified)?;
     out.set_item("n_treated_unidentified", fit.n_treated_unidentified)?;
-    Ok(out)
+    Ok(PyEventStudyResult::from_dict(out))
 }
 
 /// Fit canonical TWFE Event Study with optional binning endpoints and joint pre-trend Wald test.
@@ -4520,18 +4619,18 @@ fn fit_borusyak_imputation<'py>(
     clippy::too_many_arguments,
     reason = "matches EventStudyConfig TWFE event study surface"
 )]
-fn fit_event_study<'py>(
-    py: Python<'py>,
-    y: &Bound<'py, PyAny>,
-    unit_id: &Bound<'py, PyAny>,
-    time_id: &Bound<'py, PyAny>,
-    first_treat: &Bound<'py, PyAny>,
+fn fit_event_study(
+    py: Python<'_>,
+    y: &Bound<'_, PyAny>,
+    unit_id: &Bound<'_, PyAny>,
+    time_id: &Bound<'_, PyAny>,
+    first_treat: &Bound<'_, PyAny>,
     ref_period: isize,
     min_event: Option<isize>,
     max_event: Option<isize>,
     cluster_by_unit: bool,
     alpha: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyEventStudyResult> {
     let yh = Array1F64::extract(y)?;
     let ys = yh.as_slice()?;
     let uids = extract_usize_vec(unit_id)?;
@@ -4557,7 +4656,7 @@ fn fit_event_study<'py>(
     out.set_item("ref_period", fit.ref_period)?;
     out.set_item("n_obs", fit.n_obs)?;
     out.set_item("n_pre", fit.n_pre)?;
-    Ok(out)
+    Ok(PyEventStudyResult::from_dict(out))
 }
 
 /// Rambachan & Roth (2023) HonestDiD parallel-trends sensitivity bounds via LP.
@@ -4567,17 +4666,17 @@ fn fit_event_study<'py>(
     clippy::too_many_arguments,
     reason = "matches HonestDidSensitivity::compute surface"
 )]
-fn honest_did_sensitivity<'py>(
-    py: Python<'py>,
-    beta_hat: &Bound<'py, PyAny>,
-    vcov: &Bound<'py, PyAny>,
+fn honest_did_sensitivity(
+    py: Python<'_>,
+    beta_hat: &Bound<'_, PyAny>,
+    vcov: &Bound<'_, PyAny>,
     n_pre: usize,
-    l_vec: &Bound<'py, PyAny>,
+    l_vec: &Bound<'_, PyAny>,
     method: &str,
     m_bar: f64,
     m: f64,
     alpha: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyHonestDidResult> {
     let bh = Array1F64::extract(beta_hat)?;
     let vh = Array2F64::extract(vcov)?;
     let lh = Array1F64::extract(l_vec)?;
@@ -4610,7 +4709,7 @@ fn honest_did_sensitivity<'py>(
     out.set_item("robust_ci", conf_int_to_dict(py, res.robust_ci)?)?;
     out.set_item("breakdown_m", res.breakdown_m)?;
     out.set_item("method", method_str)?;
-    Ok(out)
+    Ok(PyHonestDidResult::from_dict(out))
 }
 
 // ============================================================================
@@ -4633,17 +4732,17 @@ fn honest_did_sensitivity<'py>(
     clippy::too_many_arguments,
     reason = "matches SyntheticControl::fit_with_covariates + SynthConfig surface"
 )]
-fn fit_synthetic_control<'py>(
-    py: Python<'py>,
-    y_panel: &Bound<'py, PyAny>,
+fn fit_synthetic_control(
+    py: Python<'_>,
+    y_panel: &Bound<'_, PyAny>,
     treated_unit: usize,
     treat_time: usize,
-    covariates: Option<&Bound<'py, PyAny>>,
-    feature_weights: Option<&Bound<'py, PyAny>>,
+    covariates: Option<&Bound<'_, PyAny>>,
+    feature_weights: Option<&Bound<'_, PyAny>>,
     ridge: f64,
     run_placebo: bool,
     ipm_tol: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PySyntheticControlResult> {
     let yh = Array2F64::extract(y_panel)?;
     let yref = yh.as_mat_ref()?;
     let cov_h = match covariates {
@@ -4679,7 +4778,9 @@ fn fit_synthetic_control<'py>(
             )
         })
         .map_err(so_err_to_py)?;
-    synth_fit_to_dict(py, fit)
+    Ok(PySyntheticControlResult::from_dict(synth_fit_to_dict(
+        py, fit,
+    )?))
 }
 
 /// Fit Arkhangelsky et al. (2021) Synthetic Difference-in-Differences (SDID).
@@ -4700,10 +4801,10 @@ fn fit_synthetic_control<'py>(
     clippy::too_many_arguments,
     reason = "matches SdidConfig Synthetic DiD surface"
 )]
-fn fit_synthetic_did<'py>(
-    py: Python<'py>,
-    y_panel: &Bound<'py, PyAny>,
-    treated_units: &Bound<'py, PyAny>,
+fn fit_synthetic_did(
+    py: Python<'_>,
+    y_panel: &Bound<'_, PyAny>,
+    treated_units: &Bound<'_, PyAny>,
     treat_time: usize,
     se_method: &str,
     n_reps: usize,
@@ -4712,7 +4813,7 @@ fn fit_synthetic_did<'py>(
     zeta_unit: Option<f64>,
     zeta_time: Option<f64>,
     ipm_tol: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PySyntheticControlResult> {
     let yh = Array2F64::extract(y_panel)?;
     let yref = yh.as_mat_ref()?;
     let treated = extract_usize_vec(treated_units)?;
@@ -4728,21 +4829,23 @@ fn fit_synthetic_did<'py>(
     let fit = py
         .detach(|| SyntheticDid::fit(yref, &treated, treat_time, &cfg))
         .map_err(so_err_to_py)?;
-    sdid_fit_to_dict(py, fit)
+    Ok(PySyntheticControlResult::from_dict(sdid_fit_to_dict(
+        py, fit,
+    )?))
 }
 
 /// Fit Ben-Michael, Feller & Rothstein (2021) Ridge-Augmented Synthetic Control (ASCM).
 #[pyfunction]
 #[pyo3(signature = (y_panel, treated_unit, treat_time, lam = None, scm_ridge = 1e-10, ipm_tol = 1e-10))]
-fn fit_augmented_synth<'py>(
-    py: Python<'py>,
-    y_panel: &Bound<'py, PyAny>,
+fn fit_augmented_synth(
+    py: Python<'_>,
+    y_panel: &Bound<'_, PyAny>,
     treated_unit: usize,
     treat_time: usize,
     lam: Option<f64>,
     scm_ridge: f64,
     ipm_tol: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PySyntheticControlResult> {
     let yh = Array2F64::extract(y_panel)?;
     let yref = yh.as_mat_ref()?;
     let cfg = AugSynthConfig {
@@ -4753,7 +4856,9 @@ fn fit_augmented_synth<'py>(
     let fit = py
         .detach(|| AugmentedSynth::fit(yref, treated_unit, treat_time, &cfg))
         .map_err(so_err_to_py)?;
-    aug_synth_fit_to_dict(py, fit)
+    Ok(PySyntheticControlResult::from_dict(aug_synth_fit_to_dict(
+        py, fit,
+    )?))
 }
 
 // ============================================================================
@@ -4780,11 +4885,11 @@ fn fit_augmented_synth<'py>(
     clippy::too_many_arguments,
     reason = "matches RddConfig + Sharp/Fuzzy RDD surface"
 )]
-fn fit_rdd<'py>(
-    py: Python<'py>,
-    y: &Bound<'py, PyAny>,
-    running_var: &Bound<'py, PyAny>,
-    treatment: Option<&Bound<'py, PyAny>>,
+fn fit_rdd(
+    py: Python<'_>,
+    y: &Bound<'_, PyAny>,
+    running_var: &Bound<'_, PyAny>,
+    treatment: Option<&Bound<'_, PyAny>>,
     cutoff: f64,
     kernel: &str,
     poly_order: usize,
@@ -4793,7 +4898,7 @@ fn fit_rdd<'py>(
     bias_bandwidth: Option<f64>,
     nn_matches: usize,
     alpha: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyRddResult> {
     let yh = Array1F64::extract(y)?;
     let rh = Array1F64::extract(running_var)?;
     let ys = yh.as_slice()?;
@@ -4818,17 +4923,17 @@ fn fit_rdd<'py>(
     let fit = py
         .detach(|| RddModel::fit(ys, rs, ts, cutoff, &cfg))
         .map_err(so_err_to_py)?;
-    rdd_fit_to_dict(py, fit)
+    Ok(PyRddResult::from_dict(rdd_fit_to_dict(py, fit)?))
 }
 
 /// Cattaneo–Jansson–Ma (2020) local-polynomial CDF manipulation / density discontinuity test.
 #[pyfunction]
 #[pyo3(signature = (running_var, cutoff = 0.0))]
-fn rdd_density_test<'py>(
-    py: Python<'py>,
-    running_var: &Bound<'py, PyAny>,
+fn rdd_density_test(
+    py: Python<'_>,
+    running_var: &Bound<'_, PyAny>,
     cutoff: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyRddDensityTestResult> {
     let rh = Array1F64::extract(running_var)?;
     let rs = rh.as_slice()?;
     let res: RddDensityTestResult = py
@@ -4848,7 +4953,7 @@ fn rdd_density_test<'py>(
     out.set_item("n_eff_left", res.n_eff_left)?;
     out.set_item("n_eff_right", res.n_eff_right)?;
     out.set_item("test", hypothesis_test_to_dict(py, res.test)?)?;
-    Ok(out)
+    Ok(PyRddDensityTestResult::from_dict(out))
 }
 
 // ============================================================================
@@ -9336,6 +9441,18 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_class::<PyNonlinearGmmResult>()?;
     sub.add_class::<PyEmpiricalLikelihoodResult>()?;
     sub.add_class::<PyElCiResult>()?;
+    // Track 5C: Frozen rich handles for legacy panel & causal econometrics endpoints
+    sub.add_class::<PyRandomEffectsResult>()?;
+    sub.add_class::<PyPanelLinearResult>()?;
+    sub.add_class::<PyDynamicPanelGmmResult>()?;
+    sub.add_class::<PySystemRegressionResult>()?;
+    sub.add_class::<PyFamaMacBethResult>()?;
+    sub.add_class::<PyCallawaySantAnnaResult>()?;
+    sub.add_class::<PyEventStudyResult>()?;
+    sub.add_class::<PyHonestDidResult>()?;
+    sub.add_class::<PySyntheticControlResult>()?;
+    sub.add_class::<PyRddResult>()?;
+    sub.add_class::<PyRddDensityTestResult>()?;
     sub.add_function(wrap_pyfunction!(fit_fe_ols, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_fe_ols_multi, &sub)?)?;
     sub.add_function(wrap_pyfunction!(prepare_fe_ols, &sub)?)?;

@@ -68,11 +68,12 @@ use crate::numpy_bridge::{
     vec_f64_to_pyarray1, vec_usize_to_pyarray1, vec_vec_f64_to_pyarray2,
 };
 use crate::result_common::{
-    ParsedVcovOverride, PyReadonlyMapping, PyRichFit, PySummaryTable, compute_confint_matrix,
-    dict_to_pandas, dict_to_polars, extract_opt_f64_no_bool_py, extract_opt_u64_no_bool,
-    extract_opt_usize_no_bool, extract_opt_usize_no_bool_py, mapping_contains, mapping_get,
-    mapping_getitem, mapping_items, mapping_iter, mapping_keys, mapping_len, mapping_values,
-    predictor_only_encoding, weight_kind_label,
+    ParsedVcovOverride, PyHypothesisTestResult, PyReadonlyMapping, PyRichFit, PySummaryTable,
+    compute_confint_matrix, define_frozen_mapping_handle, dict_to_pandas, dict_to_polars,
+    extract_opt_f64_no_bool_py, extract_opt_u64_no_bool, extract_opt_usize_no_bool,
+    extract_opt_usize_no_bool_py, mapping_contains, mapping_get, mapping_getitem, mapping_items,
+    mapping_iter, mapping_keys, mapping_len, mapping_values, predictor_only_encoding,
+    weight_kind_label,
 };
 use crate::{
     conf_int_to_dict, conf_ints_to_pylist, hypothesis_test_to_dict, parse_deferred_clusters,
@@ -3233,17 +3234,176 @@ fn fit_gls<'py>(
     Ok(PyLinearResult::from(outputs))
 }
 
+// ============================================================================
+// Frozen Rich Handles for Legacy Regression & Diagnostics Endpoints (Track 5C)
+// ============================================================================
+
+define_frozen_mapping_handle!(
+    PyGlsarResult,
+    name = "GlsarResult",
+    module = "statoxide.reg",
+    doc = "Frozen Feasible GLS with AR(p) errors result handle returned by `fit_glsar`."
+);
+
+define_frozen_mapping_handle!(
+    PyCr2VcovResult,
+    name = "Cr2VcovResult",
+    module = "statoxide.reg",
+    doc = "Frozen Bell-McCaffrey CR2 cluster-robust covariance handle returned by `compute_cr2_vcov`."
+);
+
+define_frozen_mapping_handle!(
+    PyWildBootstrapResult,
+    name = "WildBootstrapResult",
+    module = "statoxide.reg",
+    doc = "Frozen Cameron-Gelbach-Miller wild cluster bootstrap handle returned by `wild_cluster_bootstrap`."
+);
+
+define_frozen_mapping_handle!(
+    PyDiagnosticTestResult,
+    name = "DiagnosticTestResult",
+    module = "statoxide.reg",
+    doc = "Frozen LM/F regression specification test handle returned by `breusch_pagan_test`, `white_test`, and `breusch_godfrey_test`."
+);
+
+define_frozen_mapping_handle!(
+    PyGeeResult,
+    name = "GeeResult",
+    module = "statoxide.reg",
+    doc = "Frozen Generalized Estimating Equations result handle returned by `fit_gee`."
+);
+
+define_frozen_mapping_handle!(
+    PyBinaryChoiceResult,
+    name = "BinaryChoiceResult",
+    module = "statoxide.reg",
+    doc = "Frozen binary choice MLE result handle returned by `fit_logit` and `fit_probit`."
+);
+
+define_frozen_mapping_handle!(
+    PyDiscreteChoiceResult,
+    name = "DiscreteChoiceResult",
+    module = "statoxide.reg",
+    doc = "Frozen multi-category discrete choice result handle returned by `fit_mnlogit` and `fit_ordered`."
+);
+
+define_frozen_mapping_handle!(
+    PyCountModelResult,
+    name = "CountModelResult",
+    module = "statoxide.reg",
+    doc = "Frozen count regression result handle returned by `fit_negbin`, `fit_zip`, `fit_zinb`, and `fit_hurdle`."
+);
+
+define_frozen_mapping_handle!(
+    PySelectionModelResult,
+    name = "SelectionModelResult",
+    module = "statoxide.reg",
+    doc = "Frozen censored / sample-selection regression handle returned by `fit_tobit` and `fit_heckman`."
+);
+
+define_frozen_mapping_handle!(
+    PyRlmResult,
+    name = "RlmResult",
+    module = "statoxide.reg",
+    doc = "Frozen robust regression result handle returned by `fit_rlm`, `fit_mm`, and `theil_sen_1d`."
+);
+
+define_frozen_mapping_handle!(
+    PyQuantRegResult,
+    name = "QuantRegResult",
+    module = "statoxide.reg",
+    doc = "Frozen linear quantile regression result handle returned by `fit_quantreg` and `fit_quantreg_multi`."
+);
+
+define_frozen_mapping_handle!(
+    PyRidgeResult,
+    name = "RidgeResult",
+    module = "statoxide.reg",
+    doc = "Frozen Ridge regression / CV / Gram-solver result handle returned by `fit_ridge`, `fit_ridge_cv`, `solve_ridge_gram`, and `solve_ridge_gram_path`."
+);
+
+define_frozen_mapping_handle!(
+    PyElasticNetResult,
+    name = "ElasticNetResult",
+    module = "statoxide.reg",
+    doc = "Frozen ElasticNet / Lasso / penalized logit result handle returned by `fit_elastic_net`, `fit_elastic_net_cv`, `fit_elastic_net_path`, and `fit_penalized_logit`."
+);
+
+define_frozen_mapping_handle!(
+    PyDebiasedLassoResult,
+    name = "DebiasedLassoResult",
+    module = "statoxide.reg",
+    doc = "Frozen Debiased (Desparsified) Lasso inference handle returned by `fit_debiased_lasso`."
+);
+
+define_frozen_mapping_handle!(
+    PyNonparametricRegResult,
+    name = "NonparametricRegResult",
+    module = "statoxide.reg",
+    doc = "Frozen 1D nonparametric smoother / kernel regression handle returned by `lowess`, `fit_smoothing_spline`, and `fit_kernel_reg`."
+);
+
+define_frozen_mapping_handle!(
+    PyGamFormulaResult,
+    name = "GamFormulaResult",
+    module = "statoxide.reg",
+    doc = "Frozen parsed GAM formula specification handle returned by `parse_gam_formula`."
+);
+
+define_frozen_mapping_handle!(
+    PyRestrictedLsResult,
+    name = "RestrictedLsResult",
+    module = "statoxide.reg",
+    doc = "Frozen equality-constrained Restricted Least Squares handle returned by `fit_restricted_ls`."
+);
+
+define_frozen_mapping_handle!(
+    PyDynamicOlsResult,
+    name = "DynamicOlsResult",
+    module = "statoxide.reg",
+    doc = "Frozen rolling / recursive OLS result handle returned by `fit_rolling_ols` and `fit_recursive_ls`."
+);
+
+define_frozen_mapping_handle!(
+    PyDeltaMethodResult,
+    name = "DeltaMethodResult",
+    module = "statoxide.reg",
+    doc = "Frozen multivariate Delta-method inference handle returned by `delta_method`."
+);
+
+define_frozen_mapping_handle!(
+    PyInfluenceDiagnosticsResult,
+    name = "InfluenceDiagnosticsResult",
+    module = "statoxide.reg",
+    doc = "Frozen Belsley-Kuh-Welsch OLS influence diagnostics handle returned by `ols_influence_diagnostics`."
+);
+
+define_frozen_mapping_handle!(
+    PyAnovaLmResult,
+    name = "AnovaLmResult",
+    module = "statoxide.reg",
+    doc =
+        "Frozen sequential nested linear-model ANOVA F-test handle returned by `anova_lm_nested`."
+);
+
+define_frozen_mapping_handle!(
+    PyBetaRegResult,
+    name = "BetaRegResult",
+    module = "statoxide.reg",
+    doc = "Frozen Ferrari-Cribari-Neto Beta regression handle returned by `fit_beta_reg`."
+);
+
 /// Fit Feasible GLS with AR(p) errors (GLSAR).
 #[pyfunction]
 #[pyo3(signature = (x, y, rho_order = 1, max_iter = 50, tol = 1e-8))]
-fn fit_glsar<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    y: &Bound<'py, PyAny>,
+fn fit_glsar(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
     rho_order: usize,
     max_iter: usize,
     tol: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyGlsarResult> {
     let xh = Array2F64::extract(x)?;
     let yh = Array1F64::extract(y)?;
     let xref = xh.as_mat_ref()?;
@@ -3255,19 +3415,19 @@ fn fit_glsar<'py>(
     out.set_item("rho", vec_f64_to_pyarray1(py, res.rho))?;
     out.set_item("iterations", res.iterations)?;
     out.set_item("converged", res.converged)?;
-    Ok(out)
+    Ok(PyGlsarResult::from_dict(out))
 }
 
 /// Compute Bell-McCaffrey CR2 cluster-robust covariance with exact Satterthwaite degrees of freedom.
 #[pyfunction]
 #[pyo3(signature = (x, resid, clusters, weights = None))]
-fn compute_cr2_vcov<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    resid: &Bound<'py, PyAny>,
-    clusters: &Bound<'py, PyAny>,
-    weights: Option<&Bound<'py, PyAny>>,
-) -> PyResult<Bound<'py, PyDict>> {
+fn compute_cr2_vcov(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    resid: &Bound<'_, PyAny>,
+    clusters: &Bound<'_, PyAny>,
+    weights: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PyCr2VcovResult> {
     let xh = Array2F64::extract(x)?;
     let rh = Array1F64::extract(resid)?;
     let cl = extract_usize_vec(clusters)?;
@@ -3292,7 +3452,7 @@ fn compute_cr2_vcov<'py>(
         vec_f64_to_pyarray1(py, res.satterthwaite_df),
     )?;
     out.set_item("n_clusters", res.n_clusters)?;
-    Ok(out)
+    Ok(PyCr2VcovResult::from_dict(out))
 }
 
 /// Fast Cameron-Gelbach-Miller wild cluster bootstrap test for a single regression coefficient.
@@ -3302,18 +3462,18 @@ fn compute_cr2_vcov<'py>(
     clippy::too_many_arguments,
     reason = "matches wild cluster bootstrap inference surface"
 )]
-fn wild_cluster_bootstrap<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    y: &Bound<'py, PyAny>,
-    clusters: &Bound<'py, PyAny>,
+fn wild_cluster_bootstrap(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
+    clusters: &Bound<'_, PyAny>,
     coef_idx: usize,
     null_val: f64,
     n_boot: usize,
     seed: u64,
     weight: &str,
     small_sample_correction: bool,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyWildBootstrapResult> {
     let xh = Array2F64::extract(x)?;
     let yh = Array1F64::extract(y)?;
     let cl = extract_usize_vec(clusters)?;
@@ -3344,7 +3504,7 @@ fn wild_cluster_bootstrap<'py>(
     out.set_item("boot_t_stats", vec_f64_to_pyarray1(py, res.boot_t_stats))?;
     out.set_item("n_boot", res.n_boot)?;
     out.set_item("n_clusters", res.n_clusters)?;
-    Ok(out)
+    Ok(PyWildBootstrapResult::from_dict(out))
 }
 
 // ============================================================================
@@ -3353,11 +3513,11 @@ fn wild_cluster_bootstrap<'py>(
 
 /// Breusch-Pagan / Koenker LM and F heteroskedasticity test.
 #[pyfunction]
-fn breusch_pagan_test<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    resid: &Bound<'py, PyAny>,
-) -> PyResult<Bound<'py, PyDict>> {
+fn breusch_pagan_test(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    resid: &Bound<'_, PyAny>,
+) -> PyResult<PyDiagnosticTestResult> {
     let xh = Array2F64::extract(x)?;
     let rh = Array1F64::extract(resid)?;
     let xref = xh.as_mat_ref()?;
@@ -3365,16 +3525,18 @@ fn breusch_pagan_test<'py>(
     let res = py
         .detach(|| so_reg::breusch_pagan_test(xref, rs))
         .map_err(so_err_to_py)?;
-    lm_f_test_to_dict(py, res)
+    Ok(PyDiagnosticTestResult::from_dict(lm_f_test_to_dict(
+        py, res,
+    )?))
 }
 
 /// White's general heteroskedasticity test (squares and cross-products).
 #[pyfunction]
-fn white_test<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    resid: &Bound<'py, PyAny>,
-) -> PyResult<Bound<'py, PyDict>> {
+fn white_test(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    resid: &Bound<'_, PyAny>,
+) -> PyResult<PyDiagnosticTestResult> {
     let xh = Array2F64::extract(x)?;
     let rh = Array1F64::extract(resid)?;
     let xref = xh.as_mat_ref()?;
@@ -3382,7 +3544,9 @@ fn white_test<'py>(
     let res = py
         .detach(|| so_reg::white_test(xref, rs))
         .map_err(so_err_to_py)?;
-    lm_f_test_to_dict(py, res)
+    Ok(PyDiagnosticTestResult::from_dict(lm_f_test_to_dict(
+        py, res,
+    )?))
 }
 
 /// Durbin-Watson first-order autocorrelation statistic.
@@ -3397,12 +3561,12 @@ fn durbin_watson(py: Python<'_>, resid: &Bound<'_, PyAny>) -> PyResult<f64> {
 /// Breusch-Godfrey Lagrange Multiplier test for serial correlation up to `nlags`.
 #[pyfunction]
 #[pyo3(signature = (x, resid, nlags = 1))]
-fn breusch_godfrey_test<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    resid: &Bound<'py, PyAny>,
+fn breusch_godfrey_test(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    resid: &Bound<'_, PyAny>,
     nlags: usize,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyDiagnosticTestResult> {
     let xh = Array2F64::extract(x)?;
     let rh = Array1F64::extract(resid)?;
     let xref = xh.as_mat_ref()?;
@@ -3410,18 +3574,20 @@ fn breusch_godfrey_test<'py>(
     let res = py
         .detach(|| so_reg::breusch_godfrey_test(xref, rs, nlags))
         .map_err(so_err_to_py)?;
-    lm_f_test_to_dict(py, res)
+    Ok(PyDiagnosticTestResult::from_dict(lm_f_test_to_dict(
+        py, res,
+    )?))
 }
 
 /// Ramsey RESET functional-form specification test up to fitted-value power `max_power`.
 #[pyfunction]
 #[pyo3(signature = (x, y, max_power = 3))]
-fn ramsey_reset_test<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    y: &Bound<'py, PyAny>,
+fn ramsey_reset_test(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
     max_power: usize,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyHypothesisTestResult> {
     let xh = Array2F64::extract(x)?;
     let yh = Array1F64::extract(y)?;
     let xref = xh.as_mat_ref()?;
@@ -3429,7 +3595,7 @@ fn ramsey_reset_test<'py>(
     let res = py
         .detach(|| so_reg::ramsey_reset_test(xref, ys, max_power))
         .map_err(so_err_to_py)?;
-    hypothesis_test_to_dict(py, res)
+    Ok(PyHypothesisTestResult::new(res))
 }
 
 // ============================================================================
@@ -3825,20 +3991,20 @@ fn fit_glm_formula<'py>(
     clippy::too_many_arguments,
     reason = "matches GEE family/link/working-correlation/prediction configuration surface"
 )]
-fn fit_gee<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    y: &Bound<'py, PyAny>,
-    groups: &Bound<'py, PyAny>,
+fn fit_gee(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
+    groups: &Bound<'_, PyAny>,
     family: &str,
     link: Option<&str>,
     corr_kind: &str,
     max_iter: usize,
     tol: f64,
     col_names: Option<Vec<String>>,
-    x_new: Option<&Bound<'py, PyAny>>,
+    x_new: Option<&Bound<'_, PyAny>>,
     link_power: Option<f64>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyGeeResult> {
     let xh = Array2F64::extract(x)?;
     let yh = Array1F64::extract(y)?;
     let gr = extract_usize_vec(groups)?;
@@ -3905,7 +4071,7 @@ fn fit_gee<'py>(
         Some(p) => out.set_item("predicted_mean", vec_f64_to_pyarray1(py, p))?,
         None => out.set_item("predicted_mean", py.None())?,
     }
-    Ok(out)
+    Ok(PyGeeResult::from_dict(out))
 }
 
 // ============================================================================
@@ -3919,16 +4085,16 @@ fn fit_gee<'py>(
     clippy::too_many_arguments,
     reason = "matches binary logit MLE + AME/MEM marginal-effects and prediction surface"
 )]
-fn fit_logit<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    y: &Bound<'py, PyAny>,
+fn fit_logit(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
     ridge: f64,
     col_names: Option<Vec<String>>,
     compute_ame: bool,
     compute_mem: bool,
-    x_new: Option<&Bound<'py, PyAny>>,
-) -> PyResult<Bound<'py, PyDict>> {
+    x_new: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PyBinaryChoiceResult> {
     let xh = Array2F64::extract(x)?;
     let yh = Array1F64::extract(y)?;
     let xnh = match x_new {
@@ -3970,7 +4136,9 @@ fn fit_logit<'py>(
             })
         })
         .map_err(so_err_to_py)?;
-    binary_choice_to_dict(py, outputs)
+    Ok(PyBinaryChoiceResult::from_dict(binary_choice_to_dict(
+        py, outputs,
+    )?))
 }
 
 /// Fit binary Probit MLE with McFadden pseudo-R^2, LLR test, marginal effects, and prediction.
@@ -3980,16 +4148,16 @@ fn fit_logit<'py>(
     clippy::too_many_arguments,
     reason = "matches binary probit MLE + AME/MEM marginal-effects and prediction surface"
 )]
-fn fit_probit<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    y: &Bound<'py, PyAny>,
+fn fit_probit(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
     ridge: f64,
     col_names: Option<Vec<String>>,
     compute_ame: bool,
     compute_mem: bool,
-    x_new: Option<&Bound<'py, PyAny>>,
-) -> PyResult<Bound<'py, PyDict>> {
+    x_new: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PyBinaryChoiceResult> {
     let xh = Array2F64::extract(x)?;
     let yh = Array1F64::extract(y)?;
     let xnh = match x_new {
@@ -4031,20 +4199,22 @@ fn fit_probit<'py>(
             })
         })
         .map_err(so_err_to_py)?;
-    binary_choice_to_dict(py, outputs)
+    Ok(PyBinaryChoiceResult::from_dict(binary_choice_to_dict(
+        py, outputs,
+    )?))
 }
 
 /// Fit Multinomial Logit MLE (`y_classes` in `0..n_classes`, class 0 as baseline).
 #[pyfunction]
 #[pyo3(signature = (x, y_classes, n_classes = None, ridge = 0.0, x_new = None))]
-fn fit_mnlogit<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    y_classes: &Bound<'py, PyAny>,
+fn fit_mnlogit(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y_classes: &Bound<'_, PyAny>,
     n_classes: Option<usize>,
     ridge: f64,
-    x_new: Option<&Bound<'py, PyAny>>,
-) -> PyResult<Bound<'py, PyDict>> {
+    x_new: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PyDiscreteChoiceResult> {
     let xh = Array2F64::extract(x)?;
     let yc = extract_usize_vec(y_classes)?;
     let xnh = match x_new {
@@ -4097,20 +4267,20 @@ fn fit_mnlogit<'py>(
         Some(p) => out.set_item("predicted_proba", mat_to_pyarray2(py, p.as_ref())?)?,
         None => out.set_item("predicted_proba", py.None())?,
     }
-    Ok(out)
+    Ok(PyDiscreteChoiceResult::from_dict(out))
 }
 
 /// Fit cumulative Ordered Logit or Ordered Probit model (`y_levels` in `0..K`, no intercept column in `x`).
 #[pyfunction]
 #[pyo3(signature = (x, y_levels, link = "logit", ridge = 0.0, x_new = None))]
-fn fit_ordered<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    y_levels: &Bound<'py, PyAny>,
+fn fit_ordered(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y_levels: &Bound<'_, PyAny>,
     link: &str,
     ridge: f64,
-    x_new: Option<&Bound<'py, PyAny>>,
-) -> PyResult<Bound<'py, PyDict>> {
+    x_new: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PyDiscreteChoiceResult> {
     let xh = Array2F64::extract(x)?;
     let yl = extract_usize_vec(y_levels)?;
     let xnh = match x_new {
@@ -4161,19 +4331,19 @@ fn fit_ordered<'py>(
         Some(p) => out.set_item("predicted_proba", mat_to_pyarray2(py, p.as_ref())?)?,
         None => out.set_item("predicted_proba", py.None())?,
     }
-    Ok(out)
+    Ok(PyDiscreteChoiceResult::from_dict(out))
 }
 
 /// Fit NB2 Negative Binomial MLE estimating regression coefficients and overdispersion alpha.
 #[pyfunction]
 #[pyo3(signature = (x, y, ridge = 0.0, x_new = None))]
-fn fit_negbin<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    y: &Bound<'py, PyAny>,
+fn fit_negbin(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
     ridge: f64,
-    x_new: Option<&Bound<'py, PyAny>>,
-) -> PyResult<Bound<'py, PyDict>> {
+    x_new: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PyCountModelResult> {
     let xh = Array2F64::extract(x)?;
     let yh = Array1F64::extract(y)?;
     let xnh = match x_new {
@@ -4220,21 +4390,21 @@ fn fit_negbin<'py>(
         Some(p) => out.set_item("predicted_mean", vec_f64_to_pyarray1(py, p))?,
         None => out.set_item("predicted_mean", py.None())?,
     }
-    Ok(out)
+    Ok(PyCountModelResult::from_dict(out))
 }
 
 /// Fit Zero-Inflated Poisson (ZIP) count model (`x_inflate` defaults to `x_count`).
 #[pyfunction]
 #[pyo3(signature = (x_count, y, x_inflate = None, ridge = 0.0, x_new = None, x_inflate_new = None))]
-fn fit_zip<'py>(
-    py: Python<'py>,
-    x_count: &Bound<'py, PyAny>,
-    y: &Bound<'py, PyAny>,
-    x_inflate: Option<&Bound<'py, PyAny>>,
+fn fit_zip(
+    py: Python<'_>,
+    x_count: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
+    x_inflate: Option<&Bound<'_, PyAny>>,
     ridge: f64,
-    x_new: Option<&Bound<'py, PyAny>>,
-    x_inflate_new: Option<&Bound<'py, PyAny>>,
-) -> PyResult<Bound<'py, PyDict>> {
+    x_new: Option<&Bound<'_, PyAny>>,
+    x_inflate_new: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PyCountModelResult> {
     let xch = Array2F64::extract(x_count)?;
     let xih = match x_inflate {
         Some(xi) => Some(Array2F64::extract(xi)?),
@@ -4279,21 +4449,23 @@ fn fit_zip<'py>(
             },
         )
         .map_err(so_err_to_py)?;
-    zero_inflated_to_dict(py, fit, pred_mean)
+    Ok(PyCountModelResult::from_dict(zero_inflated_to_dict(
+        py, fit, pred_mean,
+    )?))
 }
 
 /// Fit Zero-Inflated Negative Binomial (ZINB, NB2) count model (`x_inflate` defaults to `x_count`).
 #[pyfunction]
 #[pyo3(signature = (x_count, y, x_inflate = None, ridge = 0.0, x_new = None, x_inflate_new = None))]
-fn fit_zinb<'py>(
-    py: Python<'py>,
-    x_count: &Bound<'py, PyAny>,
-    y: &Bound<'py, PyAny>,
-    x_inflate: Option<&Bound<'py, PyAny>>,
+fn fit_zinb(
+    py: Python<'_>,
+    x_count: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
+    x_inflate: Option<&Bound<'_, PyAny>>,
     ridge: f64,
-    x_new: Option<&Bound<'py, PyAny>>,
-    x_inflate_new: Option<&Bound<'py, PyAny>>,
-) -> PyResult<Bound<'py, PyDict>> {
+    x_new: Option<&Bound<'_, PyAny>>,
+    x_inflate_new: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PyCountModelResult> {
     let xch = Array2F64::extract(x_count)?;
     let xih = match x_inflate {
         Some(xi) => Some(Array2F64::extract(xi)?),
@@ -4338,21 +4510,23 @@ fn fit_zinb<'py>(
             },
         )
         .map_err(so_err_to_py)?;
-    zero_inflated_to_dict(py, fit, pred_mean)
+    Ok(PyCountModelResult::from_dict(zero_inflated_to_dict(
+        py, fit, pred_mean,
+    )?))
 }
 
 /// Fit Tobit censored regression MLE via Olsen's globally concave reparameterization.
 #[pyfunction]
 #[pyo3(signature = (x, y, lower_bound = None, upper_bound = None, ridge = 0.0, x_new = None))]
-fn fit_tobit<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    y: &Bound<'py, PyAny>,
+fn fit_tobit(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
     lower_bound: Option<f64>,
     upper_bound: Option<f64>,
     ridge: f64,
-    x_new: Option<&Bound<'py, PyAny>>,
-) -> PyResult<Bound<'py, PyDict>> {
+    x_new: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PySelectionModelResult> {
     let xh = Array2F64::extract(x)?;
     let yh = Array1F64::extract(y)?;
     let xnh = match x_new {
@@ -4402,20 +4576,20 @@ fn fit_tobit<'py>(
         Some(p) => out.set_item("predicted_latent", vec_f64_to_pyarray1(py, p))?,
         None => out.set_item("predicted_latent", py.None())?,
     }
-    Ok(out)
+    Ok(PySelectionModelResult::from_dict(out))
 }
 
 /// Fit Heckman two-step sample-selection model with Greene (1981) corrected SEs.
 #[pyfunction]
 #[pyo3(signature = (x_outcome, z_select, y_outcome, selected, col_names = None))]
-fn fit_heckman<'py>(
-    py: Python<'py>,
-    x_outcome: &Bound<'py, PyAny>,
-    z_select: &Bound<'py, PyAny>,
-    y_outcome: &Bound<'py, PyAny>,
-    selected: &Bound<'py, PyAny>,
+fn fit_heckman(
+    py: Python<'_>,
+    x_outcome: &Bound<'_, PyAny>,
+    z_select: &Bound<'_, PyAny>,
+    y_outcome: &Bound<'_, PyAny>,
+    selected: &Bound<'_, PyAny>,
     col_names: Option<Vec<String>>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PySelectionModelResult> {
     let xh = Array2F64::extract(x_outcome)?;
     let zh = Array2F64::extract(z_select)?;
     let yh = Array1F64::extract(y_outcome)?;
@@ -4446,7 +4620,7 @@ fn fit_heckman<'py>(
     out.set_item("n_selected", fit.n_selected)?;
     out.set_item("col_names", fit.col_names)?;
     out.set_item("summary", summary_md)?;
-    Ok(out)
+    Ok(PySelectionModelResult::from_dict(out))
 }
 
 // ============================================================================
@@ -4460,10 +4634,10 @@ fn fit_heckman<'py>(
     clippy::too_many_arguments,
     reason = "matches robust M-estimation norm/scale/covariance/prediction configuration surface"
 )]
-fn fit_rlm<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    y: &Bound<'py, PyAny>,
+fn fit_rlm(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
     norm: &str,
     cov_type: &str,
     scale_estimator: &str,
@@ -4472,8 +4646,8 @@ fn fit_rlm<'py>(
     max_iter: usize,
     tol: f64,
     col_names: Option<Vec<String>>,
-    x_new: Option<&Bound<'py, PyAny>>,
-) -> PyResult<Bound<'py, PyDict>> {
+    x_new: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PyRlmResult> {
     let xh = Array2F64::extract(x)?;
     let yh = Array1F64::extract(y)?;
     let xnh = match x_new {
@@ -4505,20 +4679,20 @@ fn fit_rlm<'py>(
             Ok((f, p))
         })
         .map_err(so_err_to_py)?;
-    rlm_fit_to_dict(py, fit, pred)
+    Ok(PyRlmResult::from_dict(rlm_fit_to_dict(py, fit, pred)?))
 }
 
 /// Fit high-breakdown Yohai MM-estimator (S-initial + Tukey biweight redescending refinement).
 #[pyfunction]
 #[pyo3(signature = (x, y, seed = 42, col_names = None, x_new = None))]
-fn fit_mm<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    y: &Bound<'py, PyAny>,
+fn fit_mm(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
     seed: u64,
     col_names: Option<Vec<String>>,
-    x_new: Option<&Bound<'py, PyAny>>,
-) -> PyResult<Bound<'py, PyDict>> {
+    x_new: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PyRlmResult> {
     let xh = Array2F64::extract(x)?;
     let yh = Array1F64::extract(y)?;
     let xnh = match x_new {
@@ -4541,18 +4715,18 @@ fn fit_mm<'py>(
             Ok((f, p))
         })
         .map_err(so_err_to_py)?;
-    rlm_fit_to_dict(py, fit, pred)
+    Ok(PyRlmResult::from_dict(rlm_fit_to_dict(py, fit, pred)?))
 }
 
 /// Simple 1D Theil-Sen median-slope regression with Sen (1968) nonparametric CI.
 #[pyfunction]
 #[pyo3(signature = (x, y, alpha = 0.05))]
-fn theil_sen_1d<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    y: &Bound<'py, PyAny>,
+fn theil_sen_1d(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
     alpha: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyRlmResult> {
     let xh = Array1F64::extract(x)?;
     let yh = Array1F64::extract(y)?;
     let xs = xh.as_slice()?;
@@ -4565,7 +4739,7 @@ fn theil_sen_1d<'py>(
     out.set_item("intercept", res.intercept)?;
     out.set_item("slope_conf_int", conf_int_to_dict(py, res.slope_conf_int)?)?;
     out.set_item("n_pairs", res.n_pairs)?;
-    Ok(out)
+    Ok(PyRlmResult::from_dict(out))
 }
 
 /// Fit Linear Quantile Regression via Portnoy-Koenker interior-point LP with Powell kernel or bootstrap SEs.
@@ -4575,10 +4749,10 @@ fn theil_sen_1d<'py>(
     clippy::too_many_arguments,
     reason = "matches Quantile Regression LP + SE estimation and prediction surface"
 )]
-fn fit_quantreg<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    y: &Bound<'py, PyAny>,
+fn fit_quantreg(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
     tau: f64,
     se_method: &str,
     n_boot: usize,
@@ -4586,8 +4760,8 @@ fn fit_quantreg<'py>(
     tol: f64,
     max_iter: usize,
     col_names: Option<Vec<String>>,
-    x_new: Option<&Bound<'py, PyAny>>,
-) -> PyResult<Bound<'py, PyDict>> {
+    x_new: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PyQuantRegResult> {
     let xh = Array2F64::extract(x)?;
     let yh = Array1F64::extract(y)?;
     let xnh = match x_new {
@@ -4619,7 +4793,9 @@ fn fit_quantreg<'py>(
             Ok((f, p))
         })
         .map_err(so_err_to_py)?;
-    quantreg_fit_to_dict(py, fit, pred)
+    Ok(PyQuantRegResult::from_dict(quantreg_fit_to_dict(
+        py, fit, pred,
+    )?))
 }
 
 // ============================================================================
@@ -5882,15 +6058,15 @@ fn fit_glmm(
 /// with optional non-negativity constraint (`non_negative=True`).
 #[pyfunction]
 #[pyo3(signature = (x, y, lambdas = None, criterion = "gcv", fit_intercept = true, non_negative = false))]
-fn fit_ridge_cv<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    y: &Bound<'py, PyAny>,
-    lambdas: Option<&Bound<'py, PyAny>>,
+fn fit_ridge_cv(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
+    lambdas: Option<&Bound<'_, PyAny>>,
     criterion: &str,
     fit_intercept: bool,
     non_negative: bool,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyRidgeResult> {
     let xh = Array2F64::extract(x)?;
     let yh = Array1F64::extract(y)?;
     let lh = match lambdas {
@@ -5922,7 +6098,7 @@ fn fit_ridge_cv<'py>(
     out.set_item("lambdas", vec_f64_to_pyarray1(py, fit.lambdas))?;
     out.set_item("scores", vec_f64_to_pyarray1(py, fit.scores))?;
     out.set_item("effective_dfs", vec_f64_to_pyarray1(py, fit.effective_dfs))?;
-    Ok(out)
+    Ok(PyRidgeResult::from_dict(out))
 }
 
 /// Fit warm-started K-fold cross-validated ElasticNet (L1 + L2) with `lambda_min` and `lambda_1se`.
@@ -5932,11 +6108,11 @@ fn fit_ridge_cv<'py>(
     clippy::too_many_arguments,
     reason = "matches ElasticNet CV coordinate-descent configuration surface"
 )]
-fn fit_elastic_net_cv<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    y: &Bound<'py, PyAny>,
-    lambdas: Option<&Bound<'py, PyAny>>,
+fn fit_elastic_net_cv(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
+    lambdas: Option<&Bound<'_, PyAny>>,
     alpha: f64,
     n_folds: usize,
     seed: u64,
@@ -5944,7 +6120,7 @@ fn fit_elastic_net_cv<'py>(
     non_negative: bool,
     tol: f64,
     max_iter: usize,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyElasticNetResult> {
     let xh = Array2F64::extract(x)?;
     let yh = Array1F64::extract(y)?;
     let lh = match lambdas {
@@ -5978,7 +6154,7 @@ fn fit_elastic_net_cv<'py>(
     out.set_item("coef_min", vec_f64_to_pyarray1(py, fit.fit_min.coef))?;
     out.set_item("intercept_1se", fit.fit_1se.intercept)?;
     out.set_item("coef_1se", vec_f64_to_pyarray1(py, fit.fit_1se.coef))?;
-    Ok(out)
+    Ok(PyElasticNetResult::from_dict(out))
 }
 
 /// Fit Javanmard-Montanari / van de Geer Debiased (Desparsified) Lasso with valid post-selection SEs.
@@ -5988,10 +6164,10 @@ fn fit_elastic_net_cv<'py>(
     clippy::too_many_arguments,
     reason = "matches Debiased Lasso nodewise tuning and inference surface"
 )]
-fn fit_debiased_lasso<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    y: &Bound<'py, PyAny>,
+fn fit_debiased_lasso(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
     fit_intercept: bool,
     lambda_init: Option<f64>,
     lambda_nodewise: Option<f64>,
@@ -5999,7 +6175,7 @@ fn fit_debiased_lasso<'py>(
     seed: u64,
     alpha: f64,
     col_names: Option<Vec<String>>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyDebiasedLassoResult> {
     let xh = Array2F64::extract(x)?;
     let yh = Array1F64::extract(y)?;
     let xref = xh.as_mat_ref()?;
@@ -6037,20 +6213,20 @@ fn fit_debiased_lasso<'py>(
     out.set_item("n_obs", fit.n_obs)?;
     out.set_item("col_names", fit.col_names)?;
     out.set_item("summary", summary_md)?;
-    Ok(out)
+    Ok(PyDebiasedLassoResult::from_dict(out))
 }
 
 /// Cleveland (1979) LOWESS locally weighted scatterplot smoother (degree 1 or 2).
 #[pyfunction]
 #[pyo3(signature = (x, y, frac = 0.6666666666666666, iters = 3, degree = 1))]
-fn lowess<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    y: &Bound<'py, PyAny>,
+fn lowess(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
     frac: f64,
     iters: usize,
     degree: usize,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyNonparametricRegResult> {
     let xh = Array1F64::extract(x)?;
     let yh = Array1F64::extract(y)?;
     let xs = xh.as_slice()?;
@@ -6067,19 +6243,19 @@ fn lowess<'py>(
     out.set_item("frac", res.frac)?;
     out.set_item("iters", res.iters)?;
     out.set_item("degree", res.degree)?;
-    Ok(out)
+    Ok(PyNonparametricRegResult::from_dict(out))
 }
 
 /// Reinsch O(n) cubic smoothing spline with exact Takahashi GCV effective-df trace.
 #[pyfunction]
 #[pyo3(signature = (x, y, lam = None, x_new = None))]
-fn fit_smoothing_spline<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    y: &Bound<'py, PyAny>,
+fn fit_smoothing_spline(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
     lam: Option<f64>,
-    x_new: Option<&Bound<'py, PyAny>>,
-) -> PyResult<Bound<'py, PyDict>> {
+    x_new: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PyNonparametricRegResult> {
     let xh = Array1F64::extract(x)?;
     let yh = Array1F64::extract(y)?;
     let xnh = match x_new {
@@ -6116,7 +6292,7 @@ fn fit_smoothing_spline<'py>(
         Some(p) => out.set_item("predicted", vec_f64_to_pyarray1(py, p))?,
         None => out.set_item("predicted", py.None())?,
     }
-    Ok(out)
+    Ok(PyNonparametricRegResult::from_dict(out))
 }
 
 const GAM_RESULT_KEYS: &[&str] = &[
@@ -7255,7 +7431,7 @@ fn fit_bam(
 
 /// Parse an additive GAM formula string supporting `s`, `ps`, `tp`, `cc`, `te`, `ti`, and `ad`.
 #[pyfunction]
-fn parse_gam_formula<'py>(py: Python<'py>, formula: &str) -> PyResult<Bound<'py, PyDict>> {
+fn parse_gam_formula(py: Python<'_>, formula: &str) -> PyResult<PyGamFormulaResult> {
     let parsed = core_parse_gam_formula(formula).map_err(so_err_to_py)?;
     let smooths_list = PyList::empty(py);
     for s in &parsed.smooths {
@@ -7270,7 +7446,7 @@ fn parse_gam_formula<'py>(py: Python<'py>, formula: &str) -> PyResult<Bound<'py,
     out.set_item("has_intercept", parsed.has_intercept)?;
     out.set_item("parametric_vars", parsed.parametric_vars)?;
     out.set_item("smooths", smooths_list)?;
-    Ok(out)
+    Ok(PyGamFormulaResult::from_dict(out))
 }
 
 // ============================================================================
@@ -7284,16 +7460,16 @@ fn parse_gam_formula<'py>(py: Python<'py>, formula: &str) -> PyResult<Bound<'py,
     clippy::too_many_arguments,
     reason = "matches two-part hurdle count/zero-stage estimation and prediction surface"
 )]
-fn fit_hurdle<'py>(
-    py: Python<'py>,
-    x_count: &Bound<'py, PyAny>,
-    y: &Bound<'py, PyAny>,
-    x_zero: Option<&Bound<'py, PyAny>>,
+fn fit_hurdle(
+    py: Python<'_>,
+    x_count: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
+    x_zero: Option<&Bound<'_, PyAny>>,
     kind: &str,
     ridge: f64,
-    x_new: Option<&Bound<'py, PyAny>>,
-    x_zero_new: Option<&Bound<'py, PyAny>>,
-) -> PyResult<Bound<'py, PyDict>> {
+    x_new: Option<&Bound<'_, PyAny>>,
+    x_zero_new: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PyCountModelResult> {
     let xch = Array2F64::extract(x_count)?;
     let xzh = match x_zero {
         Some(xz) => Some(Array2F64::extract(xz)?),
@@ -7371,21 +7547,21 @@ fn fit_hurdle<'py>(
         Some(p) => out.set_item("predicted_mean", vec_f64_to_pyarray1(py, p))?,
         None => out.set_item("predicted_mean", py.None())?,
     }
-    Ok(out)
+    Ok(PyCountModelResult::from_dict(out))
 }
 
 /// Fit 1D Nadaraya-Watson or Local Linear kernel regression with exact LOO-CV bandwidth selection.
 #[pyfunction]
 #[pyo3(signature = (x, y, x_eval = None, kind = "local_linear", kernel = "gaussian", bandwidth = None))]
-fn fit_kernel_reg<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    y: &Bound<'py, PyAny>,
-    x_eval: Option<&Bound<'py, PyAny>>,
+fn fit_kernel_reg(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
+    x_eval: Option<&Bound<'_, PyAny>>,
     kind: &str,
     kernel: &str,
     bandwidth: Option<f64>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyNonparametricRegResult> {
     let xh = Array1F64::extract(x)?;
     let yh = Array1F64::extract(y)?;
     let xeh = match x_eval {
@@ -7431,18 +7607,18 @@ fn fit_kernel_reg<'py>(
         Some(p) => out.set_item("predicted", vec_f64_to_pyarray1(py, p))?,
         None => out.set_item("predicted", py.None())?,
     }
-    Ok(out)
+    Ok(PyNonparametricRegResult::from_dict(out))
 }
 
 /// Fit equality-constrained Restricted Least Squares (`min ||y - X b||^2` s.t. `R b = q`).
 #[pyfunction]
-fn fit_restricted_ls<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    y: &Bound<'py, PyAny>,
-    r_mat: &Bound<'py, PyAny>,
-    q_vec: &Bound<'py, PyAny>,
-) -> PyResult<Bound<'py, PyDict>> {
+fn fit_restricted_ls(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
+    r_mat: &Bound<'_, PyAny>,
+    q_vec: &Bound<'_, PyAny>,
+) -> PyResult<PyRestrictedLsResult> {
     let xh = Array2F64::extract(x)?;
     let yh = Array1F64::extract(y)?;
     let rm = extract_constraint_matrix(r_mat)?;
@@ -7472,21 +7648,21 @@ fn fit_restricted_ls<'py>(
         "restriction_test",
         hypothesis_test_to_dict(py, fit.restriction_test)?,
     )?;
-    Ok(out)
+    Ok(PyRestrictedLsResult::from_dict(out))
 }
 
 /// Fit sliding-window Ordinary Least Squares across contiguous windows of length `window`.
 #[pyfunction]
 #[pyo3(signature = (x, y, window, weights = None, missing = "raise", min_n_obs = None))]
-fn fit_rolling_ols<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    y: &Bound<'py, PyAny>,
+fn fit_rolling_ols(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
     window: usize,
-    weights: Option<&Bound<'py, PyAny>>,
+    weights: Option<&Bound<'_, PyAny>>,
     missing: &str,
     min_n_obs: Option<usize>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyDynamicOlsResult> {
     let xh = Array2F64::extract(x)?;
     let yh = Array1F64::extract(y)?;
     let xref = xh.as_mat_ref()?;
@@ -7511,16 +7687,16 @@ fn fit_rolling_ols<'py>(
     out.set_item("rank", vec_usize_to_pyarray1(py, res.rank)?)?;
     out.set_item("n_obs", vec_usize_to_pyarray1(py, res.n_obs)?)?;
     out.set_item("window", res.window)?;
-    Ok(out)
+    Ok(PyDynamicOlsResult::from_dict(out))
 }
 
 /// Fit expanding-window Recursive Least Squares (RLS) with Brown-Durbin-Evans CUSUM / CUSUM-SQ tests.
 #[pyfunction]
-fn fit_recursive_ls<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    y: &Bound<'py, PyAny>,
-) -> PyResult<Bound<'py, PyDict>> {
+fn fit_recursive_ls(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
+) -> PyResult<PyDynamicOlsResult> {
     let xh = Array2F64::extract(x)?;
     let yh = Array1F64::extract(y)?;
     let xref = xh.as_mat_ref()?;
@@ -7546,7 +7722,7 @@ fn fit_recursive_ls<'py>(
     )?;
     out.set_item("cusum_squares", vec_f64_to_pyarray1(py, res.cusum_squares))?;
     out.set_item("cusum_rejects_5pct", res.cusum_rejects_5pct)?;
-    Ok(out)
+    Ok(PyDynamicOlsResult::from_dict(out))
 }
 
 /// Fit L1/L2 ElasticNet-penalized logistic regression via proximal Newton-IRLS + weighted CD.
@@ -7556,17 +7732,17 @@ fn fit_recursive_ls<'py>(
     clippy::too_many_arguments,
     reason = "matches penalized logistic regression configuration and prediction surface"
 )]
-fn fit_penalized_logit<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    y: &Bound<'py, PyAny>,
+fn fit_penalized_logit(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
     lam: f64,
     alpha: f64,
     fit_intercept: bool,
     max_iter: usize,
     tol: f64,
-    x_new: Option<&Bound<'py, PyAny>>,
-) -> PyResult<Bound<'py, PyDict>> {
+    x_new: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PyElasticNetResult> {
     let xh = Array2F64::extract(x)?;
     let yh = Array1F64::extract(y)?;
     let xnh = match x_new {
@@ -7611,22 +7787,22 @@ fn fit_penalized_logit<'py>(
         Some(p) => out.set_item("predicted_proba", vec_f64_to_pyarray1(py, p))?,
         None => out.set_item("predicted_proba", py.None())?,
     }
-    Ok(out)
+    Ok(PyElasticNetResult::from_dict(out))
 }
 
 /// Fit SVD closed-form Ridge regression at fixed penalty `lam >= 0` with analytic GCV and LOOCV,
 /// or active-set non-negative Ridge when `non_negative=True`.
 #[pyfunction]
 #[pyo3(signature = (x, y, lam, fit_intercept = true, x_new = None, non_negative = false))]
-fn fit_ridge<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    y: &Bound<'py, PyAny>,
+fn fit_ridge(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
     lam: f64,
     fit_intercept: bool,
-    x_new: Option<&Bound<'py, PyAny>>,
+    x_new: Option<&Bound<'_, PyAny>>,
     non_negative: bool,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyRidgeResult> {
     let xh = Array2F64::extract(x)?;
     let yh = Array1F64::extract(y)?;
     let xnh = match x_new {
@@ -7668,7 +7844,7 @@ fn fit_ridge<'py>(
         Some(p) => out.set_item("predicted", vec_f64_to_pyarray1(py, p))?,
         None => out.set_item("predicted", py.None())?,
     }
-    Ok(out)
+    Ok(PyRidgeResult::from_dict(out))
 }
 
 /// Fit ElasticNet / Lasso coordinate descent at a single penalty `lam >= 0`.
@@ -7678,18 +7854,18 @@ fn fit_ridge<'py>(
     clippy::too_many_arguments,
     reason = "matches single-lambda ElasticNet coordinate-descent and prediction surface"
 )]
-fn fit_elastic_net<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    y: &Bound<'py, PyAny>,
+fn fit_elastic_net(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
     lam: f64,
     alpha: f64,
     fit_intercept: bool,
     non_negative: bool,
     tol: f64,
     max_iter: usize,
-    x_new: Option<&Bound<'py, PyAny>>,
-) -> PyResult<Bound<'py, PyDict>> {
+    x_new: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PyElasticNetResult> {
     let xh = Array2F64::extract(x)?;
     let yh = Array1F64::extract(y)?;
     let xnh = match x_new {
@@ -7734,7 +7910,7 @@ fn fit_elastic_net<'py>(
         Some(p) => out.set_item("predicted", vec_f64_to_pyarray1(py, p))?,
         None => out.set_item("predicted", py.None())?,
     }
-    Ok(out)
+    Ok(PyElasticNetResult::from_dict(out))
 }
 
 /// Fit a warm-started ElasticNet / Lasso regularization path across `lambdas` via active-set
@@ -7760,20 +7936,20 @@ fn fit_elastic_net<'py>(
     clippy::too_many_arguments,
     reason = "matches warm-started ElasticNet regularization path configuration surface"
 )]
-fn fit_elastic_net_path<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    y: &Bound<'py, PyAny>,
-    lambdas: Option<&Bound<'py, PyAny>>,
+fn fit_elastic_net_path(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
+    lambdas: Option<&Bound<'_, PyAny>>,
     alpha: f64,
     fit_intercept: bool,
     non_negative: bool,
-    weights: Option<&Bound<'py, PyAny>>,
-    penalty_factors: Option<&Bound<'py, PyAny>>,
+    weights: Option<&Bound<'_, PyAny>>,
+    penalty_factors: Option<&Bound<'_, PyAny>>,
     n_lambdas: usize,
     tol: f64,
     max_iter: usize,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyElasticNetResult> {
     let xh = Array2F64::extract(x)?;
     let yh = Array1F64::extract(y)?;
     let lh = match lambdas {
@@ -7842,7 +8018,7 @@ fn fit_elastic_net_path<'py>(
     )?;
     out.set_item("iterations", vec_usize_to_pyarray1(py, path.iterations)?)?;
     out.set_item("converged", vec_bool_to_pyarray1(py, path.converged))?;
-    Ok(out)
+    Ok(PyElasticNetResult::from_dict(out))
 }
 
 /// Solve Ridge regression directly from $p \times p$ sufficient statistics `(xtx, xty, n)`
@@ -7853,16 +8029,16 @@ fn fit_elastic_net_path<'py>(
     clippy::too_many_arguments,
     reason = "matches GramSufficientStats + lambda + non_negative Ridge Gram solver surface"
 )]
-fn solve_ridge_gram<'py>(
-    py: Python<'py>,
-    xtx: &Bound<'py, PyAny>,
-    xty: &Bound<'py, PyAny>,
+fn solve_ridge_gram(
+    py: Python<'_>,
+    xtx: &Bound<'_, PyAny>,
+    xty: &Bound<'_, PyAny>,
     n: usize,
     lam: f64,
-    x_mean: Option<&Bound<'py, PyAny>>,
+    x_mean: Option<&Bound<'_, PyAny>>,
     y_mean: Option<f64>,
     non_negative: bool,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyRidgeResult> {
     let xtx_h = Array2F64::extract(xtx)?;
     let xty_h = Array1F64::extract(xty)?;
     let xm_h = match x_mean {
@@ -7894,7 +8070,7 @@ fn solve_ridge_gram<'py>(
     out.set_item("effective_df", fit.effective_df)?;
     out.set_item("converged", fit.converged)?;
     out.set_item("iterations", fit.iterations)?;
-    Ok(out)
+    Ok(PyRidgeResult::from_dict(out))
 }
 
 /// Solve a Ridge regression regularization path across `lambdas` directly from $p \times p$
@@ -7905,16 +8081,16 @@ fn solve_ridge_gram<'py>(
     clippy::too_many_arguments,
     reason = "matches GramSufficientStats + lambdas + non_negative Ridge Gram path solver surface"
 )]
-fn solve_ridge_gram_path<'py>(
-    py: Python<'py>,
-    xtx: &Bound<'py, PyAny>,
-    xty: &Bound<'py, PyAny>,
+fn solve_ridge_gram_path(
+    py: Python<'_>,
+    xtx: &Bound<'_, PyAny>,
+    xty: &Bound<'_, PyAny>,
     n: usize,
-    lambdas: &Bound<'py, PyAny>,
-    x_mean: Option<&Bound<'py, PyAny>>,
+    lambdas: &Bound<'_, PyAny>,
+    x_mean: Option<&Bound<'_, PyAny>>,
     y_mean: Option<f64>,
     non_negative: bool,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyRidgeResult> {
     let xtx_h = Array2F64::extract(xtx)?;
     let xty_h = Array1F64::extract(xty)?;
     let lam_h = Array1F64::extract(lambdas)?;
@@ -7963,7 +8139,7 @@ fn solve_ridge_gram_path<'py>(
     out.set_item("effective_dfs", vec_f64_to_pyarray1(py, out_dfs))?;
     out.set_item("converged", vec_bool_to_pyarray1(py, out_converged))?;
     out.set_item("iterations", vec_usize_to_pyarray1(py, out_iterations)?)?;
-    Ok(out)
+    Ok(PyRidgeResult::from_dict(out))
 }
 
 /// Fit Linear Quantile Regression simultaneously across multiple quantile levels `taus`.
@@ -8027,19 +8203,20 @@ fn fit_quantreg_multi<'py>(
         .map_err(so_err_to_py)?;
     let list = PyList::empty(py);
     for (fit, pred) in results {
-        list.append(quantreg_fit_to_dict(py, fit, pred)?)?;
+        let handle = PyQuantRegResult::from_dict(quantreg_fit_to_dict(py, fit, pred)?);
+        list.append(Py::new(py, handle)?)?;
     }
     Ok(list)
 }
 
 /// Chow (1960) structural break F-test comparing pooled vs split regressions at `split_idx`.
 #[pyfunction]
-fn chow_test<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    y: &Bound<'py, PyAny>,
+fn chow_test(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
     split_idx: usize,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyHypothesisTestResult> {
     let xh = Array2F64::extract(x)?;
     let yh = Array1F64::extract(y)?;
     let xref = xh.as_mat_ref()?;
@@ -8047,18 +8224,18 @@ fn chow_test<'py>(
     let res = py
         .detach(|| so_reg::chow_test(xref, ys, split_idx))
         .map_err(so_err_to_py)?;
-    hypothesis_test_to_dict(py, res)
+    Ok(PyHypothesisTestResult::new(res))
 }
 
 /// Goldfeld-Quandt (1965) two-regime variance-ratio F-test for heteroskedasticity.
 #[pyfunction]
 #[pyo3(signature = (x, y, split_frac = 0.5))]
-fn goldfeld_quandt_test<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    y: &Bound<'py, PyAny>,
+fn goldfeld_quandt_test(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
     split_frac: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyHypothesisTestResult> {
     let xh = Array2F64::extract(x)?;
     let yh = Array1F64::extract(y)?;
     let xref = xh.as_mat_ref()?;
@@ -8066,21 +8243,21 @@ fn goldfeld_quandt_test<'py>(
     let res = py
         .detach(|| so_reg::goldfeld_quandt_test(xref, ys, split_frac))
         .map_err(so_err_to_py)?;
-    hypothesis_test_to_dict(py, res)
+    Ok(PyHypothesisTestResult::new(res))
 }
 
 /// Likelihood Ratio chi-squared test `LR = 2 * (ll_full - ll_restricted) ~ chi2(df_diff)`.
 #[pyfunction]
-fn likelihood_ratio_test<'py>(
-    py: Python<'py>,
+fn likelihood_ratio_test(
+    py: Python<'_>,
     ll_full: f64,
     ll_restricted: f64,
     df_diff: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyHypothesisTestResult> {
     let res = py
         .detach(|| so_reg::likelihood_ratio_test(ll_full, ll_restricted, df_diff))
         .map_err(so_err_to_py)?;
-    hypothesis_test_to_dict(py, res)
+    Ok(PyHypothesisTestResult::new(res))
 }
 
 /// Multivariate Delta-method nonlinear parameter inference.
@@ -8090,14 +8267,14 @@ fn likelihood_ratio_test<'py>(
 /// - `delta_method(estimate, vcov, grad_vec_or_jac, alpha=0.05)` (when `grad_or_fn` is `None`).
 #[pyfunction]
 #[pyo3(signature = (params, vcov, g_or_fn, grad_or_fn = None, alpha = 0.05))]
-fn delta_method<'py>(
-    py: Python<'py>,
-    params: &Bound<'py, PyAny>,
-    vcov: &Bound<'py, PyAny>,
-    g_or_fn: &Bound<'py, PyAny>,
-    grad_or_fn: Option<&Bound<'py, PyAny>>,
+fn delta_method(
+    py: Python<'_>,
+    params: &Bound<'_, PyAny>,
+    vcov: &Bound<'_, PyAny>,
+    g_or_fn: &Bound<'_, PyAny>,
+    grad_or_fn: Option<&Bound<'_, PyAny>>,
     alpha: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyDeltaMethodResult> {
     let vh = Array2F64::extract(vcov)?;
     let vref = vh.as_mat_ref()?;
     let p = vref.nrows();
@@ -8164,7 +8341,7 @@ fn delta_method<'py>(
     out.set_item("z_values", vec_f64_to_pyarray1(py, res.z_values))?;
     out.set_item("p_values", vec_f64_to_pyarray1(py, res.p_values))?;
     out.set_item("conf_int", conf_ints_to_pylist(py, &res.conf_int)?)?;
-    Ok(out)
+    Ok(PyDeltaMethodResult::from_dict(out))
 }
 
 /// Compute unified sandwich covariance matrix (`homoskedastic`, `hc0`..`hc4`, `hac`, `clustered`,
@@ -8384,13 +8561,13 @@ fn compute_sandwich_vcov_from_scores<'py>(
 /// studentized residuals, Cook's distance, DFFITS, leverage diagonal) for OLS or weighted OLS/WLS.
 #[pyfunction]
 #[pyo3(signature = (x, y, weights = None, weight_type = None))]
-fn ols_influence_diagnostics<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    y: &Bound<'py, PyAny>,
-    weights: Option<&Bound<'py, PyAny>>,
+fn ols_influence_diagnostics(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
+    weights: Option<&Bound<'_, PyAny>>,
     weight_type: Option<&str>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyInfluenceDiagnosticsResult> {
     let xh = Array2F64::extract(x)?;
     let yh = Array1F64::extract(y)?;
     let weights_vec = match weights {
@@ -8449,16 +8626,16 @@ fn ols_influence_diagnostics<'py>(
     )?;
     out.set_item("dffits", vec_f64_to_pyarray1(py, res.fit.dffits))?;
     out.set_item("hat_diag", vec_f64_to_pyarray1(py, res.fit.hat_diag))?;
-    Ok(out)
+    Ok(PyInfluenceDiagnosticsResult::from_dict(out))
 }
 
 /// Sequential nested linear-model ANOVA F-test table comparing ordered design matrices `[X1, X2, ...]`.
 #[pyfunction]
-fn anova_lm_nested<'py>(
-    py: Python<'py>,
-    x_models: &Bound<'py, PyAny>,
-    y: &Bound<'py, PyAny>,
-) -> PyResult<Bound<'py, PyDict>> {
+fn anova_lm_nested(
+    py: Python<'_>,
+    x_models: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
+) -> PyResult<PyAnovaLmResult> {
     let yh = Array1F64::extract(y)?;
     let ys = yh.as_slice()?;
     let iter = x_models
@@ -8498,7 +8675,7 @@ fn anova_lm_nested<'py>(
     out.set_item("rows", rows)?;
     out.set_item("scale", res.scale)?;
     out.set_item("scale_df", res.scale_df)?;
-    Ok(out)
+    Ok(PyAnovaLmResult::from_dict(out))
 }
 
 /// Fit Ferrari & Cribari-Neto (2004) Beta regression for continuous proportions `y in (0, 1)`.
@@ -8508,17 +8685,17 @@ fn anova_lm_nested<'py>(
     clippy::too_many_arguments,
     reason = "matches Beta regression link/optimizer/inference/prediction configuration surface"
 )]
-fn fit_beta_reg<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    y: &Bound<'py, PyAny>,
+fn fit_beta_reg(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
     link: &str,
     max_iter: usize,
     tol: f64,
     alpha: f64,
     col_names: Option<Vec<String>>,
-    x_new: Option<&Bound<'py, PyAny>>,
-) -> PyResult<Bound<'py, PyDict>> {
+    x_new: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PyBetaRegResult> {
     let xh = Array2F64::extract(x)?;
     let yh = Array1F64::extract(y)?;
     let xnh = match x_new {
@@ -8581,7 +8758,7 @@ fn fit_beta_reg<'py>(
         Some(p) => out.set_item("predicted_mean", vec_f64_to_pyarray1(py, p))?,
         None => out.set_item("predicted_mean", py.None())?,
     }
-    Ok(out)
+    Ok(PyBetaRegResult::from_dict(out))
 }
 
 // ============================================================================
@@ -15251,6 +15428,29 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_class::<PySofrResult>()?;
     sub.add_class::<PyFosrResult>()?;
     sub.add_class::<PyRegistrationResult>()?;
+    // Track 5C: Frozen rich handles for legacy regression & diagnostics endpoints
+    sub.add_class::<PyGlsarResult>()?;
+    sub.add_class::<PyCr2VcovResult>()?;
+    sub.add_class::<PyWildBootstrapResult>()?;
+    sub.add_class::<PyDiagnosticTestResult>()?;
+    sub.add_class::<PyGeeResult>()?;
+    sub.add_class::<PyBinaryChoiceResult>()?;
+    sub.add_class::<PyDiscreteChoiceResult>()?;
+    sub.add_class::<PyCountModelResult>()?;
+    sub.add_class::<PySelectionModelResult>()?;
+    sub.add_class::<PyRlmResult>()?;
+    sub.add_class::<PyQuantRegResult>()?;
+    sub.add_class::<PyRidgeResult>()?;
+    sub.add_class::<PyElasticNetResult>()?;
+    sub.add_class::<PyDebiasedLassoResult>()?;
+    sub.add_class::<PyNonparametricRegResult>()?;
+    sub.add_class::<PyGamFormulaResult>()?;
+    sub.add_class::<PyRestrictedLsResult>()?;
+    sub.add_class::<PyDynamicOlsResult>()?;
+    sub.add_class::<PyDeltaMethodResult>()?;
+    sub.add_class::<PyInfluenceDiagnosticsResult>()?;
+    sub.add_class::<PyAnovaLmResult>()?;
+    sub.add_class::<PyBetaRegResult>()?;
     // Linear models & covariance
     sub.add_function(wrap_pyfunction!(fit_ols, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_ols_formula, &sub)?)?;

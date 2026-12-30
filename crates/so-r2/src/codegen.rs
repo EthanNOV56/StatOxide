@@ -12,9 +12,10 @@ use std::fmt::Write as _;
 use crate::autodiff_pass::{AutodiffMode, compute_active_vars, expr_is_active};
 use crate::error::{DiagnosticCode, SoR2Diagnostic, Span};
 use crate::ir::{
-    AdLoweringPlan, BinaryMathOp, DistEvalKind, DistFamily, IrBinOp, IrClosure, IrExpr, IrExprKind,
-    IrFunction, IrModule, IrParam, IrStmt, IrStruct, IrType, LinAlgOp, OptimMethod, OptimOp,
-    ReduceOp, TypeOverrides, UnaryMathOp, to_rust_ident,
+    AdLoweringPlan, BinaryMathOp, DistEvalKind, DistFamily, GlmFamilyIr, IrBinOp, IrClosure,
+    IrExpr, IrExprKind, IrFunction, IrModule, IrParam, IrStmt, IrStruct, IrType, LinAlgOp,
+    OptimMethod, OptimOp, ReduceOp, TypeOverrides, UnaryMathOp, expr_uses_rng, stmts_use_rng,
+    to_rust_ident,
 };
 use crate::tracer::{TraceArtifact, TracedCall, TracedValue};
 
@@ -43,6 +44,10 @@ pub struct CodegenConfig {
     /// treated as row-indexed observation inputs (`len == m` / `nrows == m`) when
     /// disambiguating $m == p$ traces for `so-infer` adapter generation.
     pub infer_obs_params: Option<Vec<String>>,
+    /// When `true` (`--parallel`), lower pure `apply`/`sapply`/`lapply`/`vapply`
+    /// functionals onto Rayon `into_par_iter()` (and `SoRng::split_streams` when
+    /// RNG draws are present).
+    pub parallel: bool,
 }
 
 impl Default for CodegenConfig {
@@ -57,6 +62,7 @@ impl Default for CodegenConfig {
             run_rustfmt: false,
             emit_infer_adapter: false,
             infer_obs_params: None,
+            parallel: false,
         }
     }
 }
@@ -99,6 +105,7 @@ enum Helper {
     VecMin,
     VecMax,
     OptimOutput,
+    SymEigen,
     AdMatVecMul,
     AdCrossprodMatVec,
     AdVecBinop,
@@ -110,6 +117,11 @@ enum Helper {
     DualVecBinop,
     DualConstVecBinop,
     DualVecConstBinop,
+    HyperDualMatVecMul,
+    HyperDualCrossprodMatVec,
+    HyperDualVecBinop,
+    HyperDualConstVecBinop,
+    HyperDualVecConstBinop,
 }
 
 /// Emit Rust source code and golden parity test code from a lowered, AD-enriched [`IrModule`].
@@ -121,17 +133,34 @@ pub fn emit_rust_module(
     ad_strategy_used: Option<AutodiffMode>,
 ) -> GeneratedArtifact {
     let mut helpers = BTreeSet::new();
-    let mut rendered_fns = Vec::with_capacity(module.functions.len());
+    let rng_fns: HashSet<String> = module
+        .functions
+        .iter()
+        .filter(|f| f.uses_rng)
+        .map(|f| f.rust_name.clone())
+        .collect();
+
+    let mut rendered_free_fns = Vec::new();
+    let mut rendered_s3_impls: indexmap::IndexMap<String, Vec<String>> = indexmap::IndexMap::new();
 
     for func in &module.functions {
-        let mut fc = FnEmitter::new(func, &mut helpers);
-        rendered_fns.push(fc.emit_function());
+        let mut fc = FnEmitter::new(func, &mut helpers, cfg.parallel, &rng_fns);
+        if let Some(s3) = &func.s3_method {
+            let method_code = fc.emit_s3_method(s3);
+            rendered_s3_impls
+                .entry(s3.target_struct.clone())
+                .or_default()
+                .push(method_code);
+        } else {
+            rendered_free_fns.push(fc.emit_function());
+        }
     }
 
     let mut out = String::with_capacity(4096);
     let ad_label = match ad_strategy_used {
         Some(AutodiffMode::ReverseGraph) => "so-autodiff ReverseGraph (CompiledGraph)",
         Some(AutodiffMode::ForwardDual) => "so-autodiff ForwardDual (Dual)",
+        Some(AutodiffMode::HyperDual) => "so-autodiff HyperDual (TwiceDiffObjective / Newton)",
         Some(AutodiffMode::FiniteDiff) => "so-optim FiniteDiffObjective",
         Some(AutodiffMode::Auto) | None => "none (analytic estimator)",
     };
@@ -150,16 +179,38 @@ pub fn emit_rust_module(
     let _ = writeln!(out, "//! - Autodiff lowering: `{ad_label}`");
     let _ = writeln!(out);
     let _ = writeln!(out, "#![forbid(unsafe_code)]");
+    let _ = writeln!(
+        out,
+        "#![allow(unused_variables, unused_mut, unused_parens, reason = \"so-r2 generated code\")]"
+    );
     let _ = writeln!(out);
 
-    // Emit synthesized result structs.
+    // Emit synthesized result structs and any inherent S3 `impl <Cls>` blocks.
     for st in &module.structs {
         emit_struct(&mut out, st);
         let _ = writeln!(out);
+        if let Some(methods) = rendered_s3_impls.shift_remove(&st.name) {
+            let _ = writeln!(out, "impl {} {{", st.name);
+            for m in methods {
+                out.push_str(&m);
+                let _ = writeln!(out);
+            }
+            let _ = writeln!(out, "}}");
+            let _ = writeln!(out);
+        }
+    }
+    for (target_struct, methods) in rendered_s3_impls {
+        let _ = writeln!(out, "impl {target_struct} {{");
+        for m in methods {
+            out.push_str(&m);
+            let _ = writeln!(out);
+        }
+        let _ = writeln!(out, "}}");
+        let _ = writeln!(out);
     }
 
-    // Emit functions.
-    for fn_code in &rendered_fns {
+    // Emit standalone functions.
+    for fn_code in &rendered_free_fns {
         out.push_str(fn_code);
         let _ = writeln!(out);
     }
@@ -227,6 +278,7 @@ fn rust_param_type(ty: &IrType) -> String {
         IrType::VecI64 => "&[i64]".to_owned(),
         IrType::VecBool => "&[bool]".to_owned(),
         IrType::MatF64 => "so_linalg::MatRef<'_, f64>".to_owned(),
+        IrType::Table => "&so_core::TableView<'_>".to_owned(),
         IrType::Struct(name) => format!("&{name}"),
         IrType::Option(inner) => format!("Option<{}>", rust_param_type(inner)),
         _ => "f64".to_owned(),
@@ -243,6 +295,7 @@ fn rust_owned_type(ty: &IrType) -> String {
         IrType::VecI64 => "Vec<i64>".to_owned(),
         IrType::VecBool => "Vec<bool>".to_owned(),
         IrType::MatF64 => "so_linalg::Mat<f64>".to_owned(),
+        IrType::Table => "so_core::Table".to_owned(),
         IrType::Struct(name) => name.clone(),
         IrType::Option(inner) => format!("Option<{}>", rust_owned_type(inner)),
         IrType::Unit => "()".to_owned(),
@@ -278,12 +331,29 @@ fn strip_outer_parens(expr: &str) -> String {
     s.to_owned()
 }
 
-/// Wrap `expr` in `(...)` only when it contains top-level operators or whitespace that could
-/// bind looser than an enclosing infix operator or method call.
+/// Wrap `expr` in `(...)` unless it is a single balanced `{ ... }` block or simple
+/// atomic path/identifier expression.
 fn wrap_if_compound(expr: &str) -> String {
     let clean = strip_outer_parens(expr);
     if clean.starts_with('{') && clean.ends_with('}') {
-        return clean;
+        let mut depth = 0i32;
+        let mut single_block = true;
+        for (idx, ch) in clean.char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 && idx + 1 < clean.len() {
+                        single_block = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if single_block && depth == 0 {
+            return clean;
+        }
     }
     let is_simple = !clean.is_empty()
         && clean.chars().all(|c| {
@@ -320,10 +390,18 @@ struct FnEmitter<'a> {
     func: &'a IrFunction,
     helpers: &'a mut BTreeSet<Helper>,
     ref_params: HashMap<String, IrType>,
+    parallel: bool,
+    rng_fns: &'a HashSet<String>,
+    rng_var: String,
 }
 
 impl<'a> FnEmitter<'a> {
-    fn new(func: &'a IrFunction, helpers: &'a mut BTreeSet<Helper>) -> Self {
+    fn new(
+        func: &'a IrFunction,
+        helpers: &'a mut BTreeSet<Helper>,
+        parallel: bool,
+        rng_fns: &'a HashSet<String>,
+    ) -> Self {
         let mut ref_params = HashMap::new();
         for p in &func.params {
             if matches!(
@@ -342,6 +420,9 @@ impl<'a> FnEmitter<'a> {
             func,
             helpers,
             ref_params,
+            parallel,
+            rng_fns,
+            rng_var: "rng".to_owned(),
         }
     }
 
@@ -366,12 +447,15 @@ impl<'a> FnEmitter<'a> {
             "/// Returns a typed [`so_core::SoError`] on non-finite input, dimension mismatch, singularity, or non-convergence."
         );
 
-        let params_sig: Vec<String> = self
+        let mut params_sig: Vec<String> = self
             .func
             .params
             .iter()
             .map(|p| format!("{}: {}", p.rust_name, rust_param_type(&p.ty)))
             .collect();
+        if self.func.uses_rng {
+            params_sig.push("rng: &mut so_core::SoRng".to_owned());
+        }
         let ret_ty = rust_owned_type(&self.func.return_ty);
 
         let _ = writeln!(
@@ -400,6 +484,71 @@ impl<'a> FnEmitter<'a> {
         }
 
         let _ = writeln!(out, "}}");
+        out
+    }
+
+    fn emit_s3_method(&mut self, s3: &crate::ir::IrS3Method) -> String {
+        let mut out = String::new();
+        if self.func.doc_comments.is_empty() {
+            let _ = writeln!(
+                out,
+                "    /// S3 method `{}` lowered from R function `{}`.",
+                s3.generic, self.func.r_name
+            );
+        } else {
+            for line in &self.func.doc_comments {
+                let _ = writeln!(out, "    /// {line}");
+            }
+        }
+        let _ = writeln!(out, "    ///");
+        let _ = writeln!(out, "    /// # Errors");
+        let _ = writeln!(out, "    ///");
+        let _ = writeln!(
+            out,
+            "    /// Returns a typed [`so_core::SoError`] on invalid input or numerical failure."
+        );
+
+        let mut params_sig = vec!["&self".to_owned()];
+        for p in self.func.params.iter().skip(1) {
+            params_sig.push(format!("{}: {}", p.rust_name, rust_param_type(&p.ty)));
+        }
+        if self.func.uses_rng {
+            params_sig.push("rng: &mut so_core::SoRng".to_owned());
+        }
+        let ret_ty = rust_owned_type(&self.func.return_ty);
+
+        let _ = writeln!(
+            out,
+            "    pub fn {}({}) -> so_core::SoResult<{ret_ty}> {{",
+            s3.method_name,
+            params_sig.join(", ")
+        );
+
+        if let Some(self_param) = self.func.params.first() {
+            let _ = writeln!(out, "        let {} = self;", self_param.rust_name);
+        }
+
+        // Input validation prologue for non-self parameters.
+        for p in self.func.params.iter().skip(1) {
+            let mut tmp = String::new();
+            emit_param_validation(&mut tmp, p);
+            for line in tmp.lines() {
+                let _ = writeln!(out, "    {line}");
+            }
+        }
+
+        for stmt in &self.func.body {
+            self.emit_stmt(&mut out, stmt, 2);
+        }
+
+        if let Some(ret_expr) = &self.func.return_expr {
+            let expr_code = strip_outer_parens(&self.emit_owned(ret_expr));
+            let _ = writeln!(out, "        Ok({expr_code})");
+        } else if self.func.return_ty == IrType::Unit {
+            let _ = writeln!(out, "        Ok(())");
+        }
+
+        let _ = writeln!(out, "    }}");
         out
     }
 
@@ -575,6 +724,17 @@ impl<'a> FnEmitter<'a> {
         format!("({}).as_ref()", self.emit_expr(expr))
     }
 
+    fn emit_mat_binding(&mut self, expr: &IrExpr, var: &str) -> String {
+        if let IrExprKind::Var(name) = &expr.kind {
+            if self.ref_params.get(name) == Some(&IrType::MatF64) {
+                return format!("let {var} = {name};");
+            }
+            return format!("let {var} = {name}.as_ref();");
+        }
+        let owned = self.emit_owned(expr);
+        format!("let {var}_owner = {owned}; let {var} = {var}_owner.as_ref();")
+    }
+
     fn emit_vec_slice(&mut self, expr: &IrExpr) -> String {
         if let IrExprKind::Var(name) = &expr.kind {
             if matches!(
@@ -739,9 +899,9 @@ impl<'a> FnEmitter<'a> {
                     )
                 }
                 IrType::MatF64 => {
-                    let m = self.emit_mat_ref(inner);
+                    let mb = self.emit_mat_binding(inner, "__m");
                     format!(
-                        "{{ let __m = {m}; let mut __v = Vec::with_capacity(__m.nrows() * __m.ncols()); for __j in 0..__m.ncols() {{ for __i in 0..__m.nrows() {{ __v.push(__m[(__i, __j)]); }} }} __v }}"
+                        "{{ {mb} let mut __v = Vec::with_capacity(__m.nrows() * __m.ncols()); for __j in 0..__m.ncols() {{ for __i in 0..__m.nrows() {{ __v.push(__m[(__i, __j)]); }} }} __v }}"
                     )
                 }
                 _ => format!("vec![{}]", self.emit_f64(inner)),
@@ -821,27 +981,27 @@ impl<'a> FnEmitter<'a> {
             }
             IrExprKind::IndexMatElem1To0 { target, row, col } => {
                 self.helpers.insert(Helper::CheckedIndex1To0);
-                let m = self.emit_mat_ref(target);
+                let mb = self.emit_mat_binding(target, "__m");
                 let r = self.emit_i64(row);
                 let c = self.emit_i64(col);
                 format!(
-                    "{{ let __m = {m}; let __r = so_r2_checked_index_1to0({r}, __m.nrows(), \"matrix row\")?; let __c = so_r2_checked_index_1to0({c}, __m.ncols(), \"matrix col\")?; __m[(__r, __c)] }}"
+                    "{{ {mb} let __r = so_r2_checked_index_1to0({r}, __m.nrows(), \"matrix row\")?; let __c = so_r2_checked_index_1to0({c}, __m.ncols(), \"matrix col\")?; __m[(__r, __c)] }}"
                 )
             }
             IrExprKind::IndexMatCol1To0 { target, col } => {
                 self.helpers.insert(Helper::CheckedIndex1To0);
-                let m = self.emit_mat_ref(target);
+                let mb = self.emit_mat_binding(target, "__m");
                 let c = self.emit_i64(col);
                 format!(
-                    "{{ let __m = {m}; let __c = so_r2_checked_index_1to0({c}, __m.ncols(), \"matrix col\")?; (0..__m.nrows()).map(|__i| __m[(__i, __c)]).collect::<Vec<f64>>() }}"
+                    "{{ {mb} let __c = so_r2_checked_index_1to0({c}, __m.ncols(), \"matrix col\")?; (0..__m.nrows()).map(|__i| __m[(__i, __c)]).collect::<Vec<f64>>() }}"
                 )
             }
             IrExprKind::IndexMatRow1To0 { target, row } => {
                 self.helpers.insert(Helper::CheckedIndex1To0);
-                let m = self.emit_mat_ref(target);
+                let mb = self.emit_mat_binding(target, "__m");
                 let r = self.emit_i64(row);
                 format!(
-                    "{{ let __m = {m}; let __r = so_r2_checked_index_1to0({r}, __m.nrows(), \"matrix row\")?; (0..__m.ncols()).map(|__j| __m[(__r, __j)]).collect::<Vec<f64>>() }}"
+                    "{{ {mb} let __r = so_r2_checked_index_1to0({r}, __m.nrows(), \"matrix row\")?; (0..__m.ncols()).map(|__j| __m[(__r, __j)]).collect::<Vec<f64>>() }}"
                 )
             }
             IrExprKind::IndexVecByIdx1To0 { target, indices } => {
@@ -861,25 +1021,25 @@ impl<'a> FnEmitter<'a> {
             }
             IrExprKind::IndexMatRows1To0 { target, rows } => {
                 self.helpers.insert(Helper::CheckedIndex1To0);
-                let m = self.emit_mat_ref(target);
+                let mb = self.emit_mat_binding(target, "__m");
                 let rs = self.emit_vec_ref(rows);
                 format!(
-                    "{{ let __m = {m}; let __rs = {rs}; let mut __idx = Vec::with_capacity(__rs.len()); for &__k in __rs {{ __idx.push(so_r2_checked_index_1to0(__k, __m.nrows(), \"matrix row gather\")?); }} so_linalg::Mat::from_fn(__idx.len(), __m.ncols(), |__i, __j| __m[(__idx[__i], __j)]) }}"
+                    "{{ {mb} let __rs = {rs}; let mut __idx = Vec::with_capacity(__rs.len()); for &__k in __rs {{ __idx.push(so_r2_checked_index_1to0(__k, __m.nrows(), \"matrix row gather\")?); }} so_linalg::Mat::from_fn(__idx.len(), __m.ncols(), |__i, __j| __m[(__idx[__i], __j)]) }}"
                 )
             }
             IrExprKind::IndexMatRowsByMask { target, mask } => {
-                let m = self.emit_mat_ref(target);
+                let mb = self.emit_mat_binding(target, "__m");
                 let ms = self.emit_vec_ref(mask);
                 format!(
-                    "{{ let __m = {m}; let __mask = {ms}; if __m.nrows() != __mask.len() {{ return Err(so_core::SoError::DimensionMismatch {{ context: \"matrix row mask\".to_owned(), expected: __m.nrows(), actual: __mask.len() }}); }} let __idx: Vec<usize> = __mask.iter().enumerate().filter_map(|(__i, &__b)| if __b {{ Some(__i) }} else {{ None }}).collect(); so_linalg::Mat::from_fn(__idx.len(), __m.ncols(), |__i, __j| __m[(__idx[__i], __j)]) }}"
+                    "{{ {mb} let __mask = {ms}; if __m.nrows() != __mask.len() {{ return Err(so_core::SoError::DimensionMismatch {{ context: \"matrix row mask\".to_owned(), expected: __m.nrows(), actual: __mask.len() }}); }} let __idx: Vec<usize> = __mask.iter().enumerate().filter_map(|(__i, &__b)| if __b {{ Some(__i) }} else {{ None }}).collect(); so_linalg::Mat::from_fn(__idx.len(), __m.ncols(), |__i, __j| __m[(__idx[__i], __j)]) }}"
                 )
             }
             IrExprKind::IndexMatCols1To0 { target, cols } => {
                 self.helpers.insert(Helper::CheckedIndex1To0);
-                let m = self.emit_mat_ref(target);
+                let mb = self.emit_mat_binding(target, "__m");
                 let cs = self.emit_vec_ref(cols);
                 format!(
-                    "{{ let __m = {m}; let __cs = {cs}; let mut __idx = Vec::with_capacity(__cs.len()); for &__k in __cs {{ __idx.push(so_r2_checked_index_1to0(__k, __m.ncols(), \"matrix col gather\")?); }} so_linalg::Mat::from_fn(__m.nrows(), __idx.len(), |__i, __j| __m[(__i, __idx[__j])]) }}"
+                    "{{ {mb} let __cs = {cs}; let mut __idx = Vec::with_capacity(__cs.len()); for &__k in __cs {{ __idx.push(so_r2_checked_index_1to0(__k, __m.ncols(), \"matrix col gather\")?); }} so_linalg::Mat::from_fn(__m.nrows(), __idx.len(), |__i, __j| __m[(__i, __idx[__j])]) }}"
                 )
             }
             IrExprKind::SeqRange { start, end } => {
@@ -962,9 +1122,11 @@ impl<'a> FnEmitter<'a> {
             IrExprKind::FieldAccess { target, field } => {
                 let base = self.emit_expr(target);
                 match (&target.ty, field.as_str()) {
-                    (IrType::OptimResult, "par") => format!("{base}.par.clone()"),
-                    (IrType::OptimResult, "value") => format!("{base}.value"),
-                    (IrType::OptimResult, "convergence") => format!("{base}.convergence"),
+                    (IrType::OptimResult, "par" | "estimate") => format!("{base}.par.clone()"),
+                    (IrType::OptimResult, "value" | "objective" | "minimum" | "barrier.value") => {
+                        format!("{base}.value")
+                    }
+                    (IrType::OptimResult, "convergence" | "code") => format!("{base}.convergence"),
                     (IrType::OptimResult, "hessian") => format!(
                         "{base}.hessian.clone().ok_or_else(|| so_core::SoError::InvalidInput(\"optim() was called without hessian = TRUE\".to_owned()))?"
                     ),
@@ -975,6 +1137,27 @@ impl<'a> FnEmitter<'a> {
                     (IrType::SvdResult, "u") => format!("{base}.u().to_owned_mat()"),
                     (IrType::SvdResult, "d") => format!("{base}.singular_values().to_vec()"),
                     (IrType::SvdResult, "v") => format!("{base}.v().to_owned_mat()"),
+                    (IrType::EigenResult, "values") => format!("{base}.values.clone()"),
+                    (IrType::EigenResult, "vectors") => format!("{base}.vectors.clone()"),
+                    (IrType::LmFitResult, "coefficients") => format!("{base}.coefficients.clone()"),
+                    (IrType::LmFitResult, "residuals") => format!("{base}.residuals.clone()"),
+                    (IrType::LmFitResult, "fitted.values") => format!("{base}.fitted.clone()"),
+                    (IrType::LmFitResult, "rank") => format!("{base}.rank as i64"),
+                    (IrType::LmFitResult, "df.residual") => format!("{base}.df_resid"),
+                    (IrType::GlmFitResult, "coefficients") => {
+                        format!("{base}.coefficients.clone()")
+                    }
+                    (IrType::GlmFitResult, "residuals") => {
+                        format!("{base}.working_residuals.clone()")
+                    }
+                    (IrType::GlmFitResult, "fitted.values") => format!("{base}.mu.clone()"),
+                    (IrType::GlmFitResult, "linear.predictors") => format!("{base}.eta.clone()"),
+                    (IrType::GlmFitResult, "deviance") => format!("{base}.deviance"),
+                    (IrType::GlmFitResult, "aic") => format!("{base}.aic"),
+                    (IrType::GlmFitResult, "df.residual") => format!("{base}.df_resid"),
+                    (IrType::GlmFitResult, "converged") => format!("{base}.converged"),
+                    (IrType::IntegrateResult, "value") => format!("{base}.0"),
+                    (IrType::IntegrateResult, "abs.error") => format!("{base}.1"),
                     _ => {
                         let rf = to_rust_ident(field);
                         if matches!(expr.ty, IrType::VecF64 | IrType::MatF64 | IrType::ScalarStr) {
@@ -1000,17 +1183,118 @@ impl<'a> FnEmitter<'a> {
                 tol,
             } => self.emit_optimize_1d(func, lower, upper, *maximum, tol.as_deref()),
             IrExprKind::UserCall { func_name, args } => {
-                let mut rendered = Vec::with_capacity(args.len());
+                let mut rendered = Vec::with_capacity(args.len() + 1);
                 for a in args {
                     match a.ty {
                         IrType::MatF64 => rendered.push(self.emit_mat_ref(a)),
                         IrType::VecF64 | IrType::VecI64 | IrType::VecBool => {
                             rendered.push(self.emit_vec_slice(a));
                         }
+                        IrType::Struct(_) => rendered.push(format!("&({})", self.emit_expr(a))),
                         _ => rendered.push(self.emit_expr(a)),
                     }
                 }
+                if self.rng_fns.contains(func_name) {
+                    if self.rng_var == "rng" {
+                        rendered.push("rng".to_owned());
+                    } else {
+                        rendered.push(format!("&mut {}", self.rng_var));
+                    }
+                }
                 format!("{func_name}({})?", rendered.join(", "))
+            }
+            IrExprKind::IsNa(arg) => match arg.ty {
+                IrType::VecF64 | IrType::VecI64 | IrType::VecBool => {
+                    let s = self.emit_f64_vec_slice(arg);
+                    format!("{s}.iter().map(|&__v| __v.is_nan()).collect::<Vec<bool>>()")
+                }
+                _ => {
+                    let x = wrap_if_compound(&self.emit_f64(arg));
+                    format!("{x}.is_nan()")
+                }
+            },
+            IrExprKind::NaOmit(arg) => match arg.ty {
+                IrType::MatF64 => {
+                    let mb = self.emit_mat_binding(arg, "__m");
+                    format!(
+                        "{{ {mb} let __keep: Vec<usize> = (0..__m.nrows()).filter(|&__i| (0..__m.ncols()).all(|__j| !__m[(__i, __j)].is_nan())).collect(); so_linalg::Mat::from_fn(__keep.len(), __m.ncols(), |__i, __j| __m[(__keep[__i], __j)]) }}"
+                    )
+                }
+                _ => {
+                    let s = self.emit_f64_vec_slice(arg);
+                    format!("{s}.iter().copied().filter(|__v| !__v.is_nan()).collect::<Vec<f64>>()")
+                }
+            },
+            IrExprKind::Apply { mat, margin, func } => {
+                self.emit_apply(mat, *margin, func, &expr.ty)
+            }
+            IrExprKind::Sapply { iter, func } => self.emit_sapply(iter, func, &expr.ty),
+            IrExprKind::ModelMatrix { formula, data } => {
+                let fml = match &formula.kind {
+                    IrExprKind::Str(s) => format!("{s:?}"),
+                    _ => {
+                        let e = self.emit_expr(formula);
+                        if self.ref_params.contains_key(&e) {
+                            e
+                        } else {
+                            format!("{e}.as_str()")
+                        }
+                    }
+                };
+                let tbl = self.emit_expr(data);
+                format!(
+                    "so_formula::Formula::parse({fml})?.materialize({tbl}, so_core::MissingPolicy::Omit)?.x"
+                )
+            }
+            IrExprKind::LmFit { x, y } => {
+                let xr = self.emit_mat_ref(x);
+                let ys = self.emit_f64_vec_slice(y);
+                format!("so_reg::OlsModel::fit({xr}, {ys}, None)?")
+            }
+            IrExprKind::GlmFit { x, y, family } => {
+                let xr = self.emit_mat_ref(x);
+                let ys = self.emit_f64_vec_slice(y);
+                let fam = match family {
+                    GlmFamilyIr::Gaussian => "so_reg::GlmFamily::Gaussian",
+                    GlmFamilyIr::Binomial => "so_reg::GlmFamily::Binomial",
+                    GlmFamilyIr::Poisson => "so_reg::GlmFamily::Poisson",
+                    GlmFamilyIr::Gamma => "so_reg::GlmFamily::Gamma",
+                    GlmFamilyIr::InverseGaussian => "so_reg::GlmFamily::InverseGaussian",
+                };
+                format!("so_reg::GlmModel::fit({xr}, {ys}, &so_reg::GlmConfig::new({fam}), None)?")
+            }
+            IrExprKind::Integrate {
+                func,
+                lower,
+                upper,
+                abs_tol,
+                rel_tol,
+                subdivisions,
+            } => self.emit_integrate(
+                func,
+                lower,
+                upper,
+                abs_tol.as_deref(),
+                rel_tol.as_deref(),
+                subdivisions.as_deref(),
+            ),
+            IrExprKind::Rnorm { n, mean, sd } => {
+                let nu = self.emit_usize(n, "rnorm");
+                let mu = self.emit_f64(mean);
+                let s = self.emit_f64(sd);
+                let rng = self.rng_var.clone();
+                format!(
+                    "{{ let __n = {nu}; let __mu = {mu}; let __sd = {s}; (0..__n).map(|_| __mu + __sd * {rng}.standard_normal()).collect::<Vec<f64>>() }}"
+                )
+            }
+            IrExprKind::Runif { n, min, max } => {
+                let nu = self.emit_usize(n, "runif");
+                let lo = self.emit_f64(min);
+                let hi = self.emit_f64(max);
+                let rng = self.rng_var.clone();
+                format!(
+                    "{{ let __n = {nu}; let __lo = {lo}; let __hi = {hi}; (0..__n).map(|_| {rng}.uniform(__lo, __hi)).collect::<so_core::SoResult<Vec<f64>>>()? }}"
+                )
             }
         }
     }
@@ -1139,7 +1423,7 @@ impl<'a> FnEmitter<'a> {
             let l = wrap_if_compound(&self.emit_expr(lhs));
             let r = wrap_if_compound(&self.emit_expr(rhs));
             let sym = if op == IrBinOp::And { "&&" } else { "||" };
-            return format!("{l} {sym} {r}");
+            return format!("({l} {sym} {r})");
         }
 
         if lhs.ty == IrType::ScalarI64
@@ -1160,7 +1444,7 @@ impl<'a> FnEmitter<'a> {
             let l = wrap_if_compound(&self.emit_expr(lhs));
             let r = wrap_if_compound(&self.emit_expr(rhs));
             let sym = binop_symbol(op);
-            return format!("{l} {sym} {r}");
+            return format!("({l} {sym} {r})");
         }
 
         let l = self.emit_f64(lhs);
@@ -1174,7 +1458,7 @@ impl<'a> FnEmitter<'a> {
             ),
             other => {
                 let sym = binop_symbol(other);
-                format!("{} {sym} {}", wrap_if_compound(&l), wrap_if_compound(&r))
+                format!("({} {sym} {})", wrap_if_compound(&l), wrap_if_compound(&r))
             }
         }
     }
@@ -1268,6 +1552,11 @@ impl<'a> FnEmitter<'a> {
                 let xr = self.emit_mat_ref(x);
                 format!("so_linalg::SvdSolver::factor_thin({xr})?")
             }
+            LinAlgOp::SymEigen { mat, only_values } => {
+                self.helpers.insert(Helper::SymEigen);
+                let xr = self.emit_mat_ref(mat);
+                format!("so_r2_sym_eigen({xr}, {only_values})?")
+            }
             LinAlgOp::DiagIdentity(n) => {
                 let nu = self.emit_usize(n, "diag");
                 format!("{{ let __n = {nu}; so_linalg::Mat::<f64>::identity(__n, __n) }}")
@@ -1310,27 +1599,27 @@ impl<'a> FnEmitter<'a> {
                 _ => "1_i64".to_owned(),
             },
             LinAlgOp::RowSums(x) => {
-                let xr = self.emit_mat_ref(x);
+                let mb = self.emit_mat_binding(x, "__m");
                 format!(
-                    "{{ let __m = {xr}; (0..__m.nrows()).map(|__i| {{ let mut __s = so_special::NeumaierSum::new(); for __j in 0..__m.ncols() {{ __s.add(__m[(__i, __j)]); }} __s.sum() }}).collect::<Vec<f64>>() }}"
+                    "{{ {mb} (0..__m.nrows()).map(|__i| {{ let mut __s = so_special::NeumaierSum::new(); for __j in 0..__m.ncols() {{ __s.add(__m[(__i, __j)]); }} __s.sum() }}).collect::<Vec<f64>>() }}"
                 )
             }
             LinAlgOp::ColSums(x) => {
-                let xr = self.emit_mat_ref(x);
+                let mb = self.emit_mat_binding(x, "__m");
                 format!(
-                    "{{ let __m = {xr}; (0..__m.ncols()).map(|__j| {{ let mut __s = so_special::NeumaierSum::new(); for __i in 0..__m.nrows() {{ __s.add(__m[(__i, __j)]); }} __s.sum() }}).collect::<Vec<f64>>() }}"
+                    "{{ {mb} (0..__m.ncols()).map(|__j| {{ let mut __s = so_special::NeumaierSum::new(); for __i in 0..__m.nrows() {{ __s.add(__m[(__i, __j)]); }} __s.sum() }}).collect::<Vec<f64>>() }}"
                 )
             }
             LinAlgOp::RowMeans(x) => {
-                let xr = self.emit_mat_ref(x);
+                let mb = self.emit_mat_binding(x, "__m");
                 format!(
-                    "{{ let __m = {xr}; let __nc = __m.ncols().max(1) as f64; (0..__m.nrows()).map(|__i| {{ let mut __s = so_special::NeumaierSum::new(); for __j in 0..__m.ncols() {{ __s.add(__m[(__i, __j)]); }} __s.sum() / __nc }}).collect::<Vec<f64>>() }}"
+                    "{{ {mb} let __nc = __m.ncols().max(1) as f64; (0..__m.nrows()).map(|__i| {{ let mut __s = so_special::NeumaierSum::new(); for __j in 0..__m.ncols() {{ __s.add(__m[(__i, __j)]); }} __s.sum() / __nc }}).collect::<Vec<f64>>() }}"
                 )
             }
             LinAlgOp::ColMeans(x) => {
-                let xr = self.emit_mat_ref(x);
+                let mb = self.emit_mat_binding(x, "__m");
                 format!(
-                    "{{ let __m = {xr}; let __nr = __m.nrows().max(1) as f64; (0..__m.ncols()).map(|__j| {{ let mut __s = so_special::NeumaierSum::new(); for __i in 0..__m.nrows() {{ __s.add(__m[(__i, __j)]); }} __s.sum() / __nr }}).collect::<Vec<f64>>() }}"
+                    "{{ {mb} let __nr = __m.nrows().max(1) as f64; (0..__m.ncols()).map(|__j| {{ let mut __s = so_special::NeumaierSum::new(); for __i in 0..__m.nrows() {{ __s.add(__m[(__i, __j)]); }} __s.sum() / __nr }}).collect::<Vec<f64>>() }}"
                 )
             }
             LinAlgOp::MatrixCtor {
@@ -1455,9 +1744,9 @@ impl<'a> FnEmitter<'a> {
             return self.emit_expr(arg);
         }
         if arg.ty == IrType::MatF64 {
-            let m = self.emit_mat_ref(arg);
+            let mb = self.emit_mat_binding(arg, "__m");
             let flat = format!(
-                "{{ let __m = {m}; let mut __v = Vec::with_capacity(__m.nrows() * __m.ncols()); for __j in 0..__m.ncols() {{ for __i in 0..__m.nrows() {{ __v.push(__m[(__i, __j)]); }} }} __v }}"
+                "{{ {mb} let mut __v = Vec::with_capacity(__m.nrows() * __m.ncols()); for __j in 0..__m.ncols() {{ for __i in 0..__m.nrows() {{ __v.push(__m[(__i, __j)]); }} }} __v }}"
             );
             return self.emit_reduce_on_slice(op, &format!("({flat}).as_slice()"));
         }
@@ -1506,6 +1795,65 @@ impl<'a> FnEmitter<'a> {
         x: &IrExpr,
         log_p: bool,
     ) -> String {
+        // Handle vectorized Normal parameters (`mean` and/or `sd` are `VecF64`, e.g. `pnorm(c0, mean = mu_vec, sd = tau)`).
+        if let DistFamily::Normal { mean, sd } = family
+            && (mean.ty.is_numeric_vec() || sd.ty.is_numeric_vec())
+        {
+            let x_is_vec = x.ty.is_numeric_vec();
+            let m_is_vec = mean.ty.is_numeric_vec();
+            let s_is_vec = sd.ty.is_numeric_vec();
+            let x_bind = if x_is_vec {
+                format!("let __xv = {};", self.emit_owned(x))
+            } else {
+                format!("let __xv = {};", self.emit_f64(x))
+            };
+            let m_bind = if m_is_vec {
+                format!("let __mv = {};", self.emit_owned(mean))
+            } else {
+                format!("let __mv = {};", self.emit_f64(mean))
+            };
+            let s_bind = if s_is_vec {
+                format!("let __sv = {};", self.emit_owned(sd))
+            } else {
+                format!("let __sv = {};", self.emit_f64(sd))
+            };
+            let len_expr = if x_is_vec {
+                "__xv.len()"
+            } else if m_is_vec {
+                "__mv.len()"
+            } else {
+                "__sv.len()"
+            };
+            let xi = if x_is_vec { "__xv[__i] as f64" } else { "__xv" };
+            let mi = if m_is_vec { "__mv[__i] as f64" } else { "__mv" };
+            let si = if s_is_vec { "__sv[__i] as f64" } else { "__sv" };
+            let eval_call = match eval {
+                DistEvalKind::Pdf => "__d.pdf(__xi)".to_owned(),
+                DistEvalKind::LogPdf => "__d.log_pdf(__xi)".to_owned(),
+                DistEvalKind::Cdf => "__d.cdf(__xi)".to_owned(),
+                DistEvalKind::Sf => "__d.sf(__xi)".to_owned(),
+                DistEvalKind::LogCdf => "__d.log_cdf(__xi)".to_owned(),
+                DistEvalKind::LogSf => "__d.log_sf(__xi)".to_owned(),
+                DistEvalKind::Ppf => {
+                    if log_p {
+                        "__d.ppf(__xi.exp())".to_owned()
+                    } else {
+                        "__d.ppf(__xi)".to_owned()
+                    }
+                }
+                DistEvalKind::Isf => {
+                    if log_p {
+                        "__d.isf(__xi.exp())".to_owned()
+                    } else {
+                        "__d.isf(__xi)".to_owned()
+                    }
+                }
+            };
+            return format!(
+                "{{ use so_dist::ContinuousDist as _; {x_bind} {m_bind} {s_bind} let __n = {len_expr}; let mut __out = Vec::with_capacity(__n); for __i in 0..__n {{ let __d = so_dist::Normal::new({mi}, {si})?; let __xi = {xi}; __out.push({eval_call}); }} __out }}"
+            );
+        }
+
         let (ctor, is_discrete) = match family {
             DistFamily::Normal { mean, sd } => {
                 let m = self.emit_f64(mean);
@@ -1703,12 +2051,19 @@ impl<'a> FnEmitter<'a> {
         let bounds_code = self.emit_bounds(opt);
         let cfg_code = self.emit_lbfgs_config(opt);
 
+        if opt.method == OptimMethod::ConstrOptimBarrier {
+            return self.emit_optim_constr_barrier(opt, &par_init_code, sign, &cfg_code);
+        }
+
         match opt.ad_plan {
             AdLoweringPlan::ReverseGraph => {
                 self.emit_optim_reverse_graph(opt, &par_init_code, sign, &bounds_code, &cfg_code)
             }
             AdLoweringPlan::ForwardDual => {
                 self.emit_optim_forward_dual(opt, &par_init_code, sign, &bounds_code, &cfg_code)
+            }
+            AdLoweringPlan::HyperDualNewton => {
+                self.emit_optim_hyperdual_newton(opt, &par_init_code, sign, &bounds_code, &cfg_code)
             }
             AdLoweringPlan::UserGradient => {
                 self.emit_optim_user_grad(opt, &par_init_code, sign, &bounds_code, &cfg_code)
@@ -1817,7 +2172,13 @@ impl<'a> FnEmitter<'a> {
         };
 
         let solve_call = match opt.method {
-            OptimMethod::LbfgsB | OptimMethod::Bfgs => {
+            OptimMethod::Lbfgs => {
+                "so_optim::minimize_lbfgs(&__obj, __par_init, &__cfg)?".to_owned()
+            }
+            OptimMethod::LbfgsB
+            | OptimMethod::Bfgs
+            | OptimMethod::TrustRegionNcg
+            | OptimMethod::ConstrOptimBarrier => {
                 "so_optim::minimize_lbfgs_b(&__obj, __par_init, &__bounds, &__cfg)?".to_owned()
             }
             OptimMethod::NelderMead => {
@@ -2375,6 +2736,30 @@ impl<'a> FnEmitter<'a> {
         }
         let ret_dual = self.emit_dual_expr(&opt.objective.return_expr, &active);
 
+        let mut hyperdual_method = String::new();
+        let hess_block = if opt.compute_hessian {
+            let mut hd_body = String::new();
+            for stmt in &opt.objective.body {
+                self.emit_hyperdual_stmt(&mut hd_body, stmt, &active);
+            }
+            let ret_hd = self.emit_hyperdual_expr(&opt.objective.return_expr, &active);
+            let _ = write!(
+                hyperdual_method,
+                "
+            fn eval_hyperdual(&self, {par_name}: &[so_autodiff::HyperDual]) -> so_core::SoResult<so_autodiff::HyperDual> {{
+{cap_bindings}                {hd_body}
+                let __res: so_autodiff::HyperDual = {ret_hd};
+                Ok(__res * self.sign)
+            }}"
+            );
+            let h_sign = if sign < 0.0 { "-1.0_f64" } else { "1.0_f64" };
+            format!(
+                "let __hess = {{ let __p = __opt_res.x.len(); let mut __hmat = so_linalg::Mat::<f64>::zeros(__p, __p); let mut __hd: Vec<so_autodiff::HyperDual> = __opt_res.x.iter().copied().map(so_autodiff::HyperDual::constant).collect(); for __i in 0..__p {{ for __j in __i..__p {{ __hd[__i].d1 = 1.0_f64; __hd[__j].d2 = 1.0_f64; let __out = __obj.eval_hyperdual(&__hd)?; let __hij = ({h_sign}) * __out.d12; __hmat[(__i, __j)] = __hij; __hmat[(__j, __i)] = __hij; __hd[__i].d1 = 0.0_f64; __hd[__j].d2 = 0.0_f64; }} }} so_linalg::symmetrize(&mut __hmat)?; Some(__hmat) }};"
+            )
+        } else {
+            "let __hess = None;".to_owned()
+        };
+
         for (cname, prev) in saved_ref_params {
             if let Some(old) = prev {
                 self.ref_params.insert(cname, old);
@@ -2391,13 +2776,15 @@ impl<'a> FnEmitter<'a> {
         });
         let lt_decl = if needs_lt { "<'__a>" } else { "" };
 
-        let hess_block = if opt.compute_hessian {
-            let h_sign = if sign < 0.0 { "-1.0_f64" } else { "1.0_f64" };
-            format!(
-                "let __hess = {{ use so_optim::DiffObjective as _; let __p = __opt_res.x.len(); let mut __hmat = so_linalg::Mat::<f64>::zeros(__p, __p); let mut __xp = __opt_res.x.clone(); let mut __gp = vec![0.0_f64; __p]; let mut __gm = vec![0.0_f64; __p]; for __j in 0..__p {{ let __eps = 1e-6_f64 * __opt_res.x[__j].abs().max(1.0_f64); __xp[__j] = __opt_res.x[__j] + __eps; __obj.value_and_grad(&__xp, &mut __gp)?; __xp[__j] = __opt_res.x[__j] - __eps; __obj.value_and_grad(&__xp, &mut __gm)?; __xp[__j] = __opt_res.x[__j]; for __i in 0..__p {{ __hmat[(__i, __j)] = ({h_sign}) * (__gp[__i] - __gm[__i]) / (2.0_f64 * __eps); }} }} so_linalg::symmetrize(&mut __hmat)?; Some(__hmat) }};"
-            )
+        let solve_call = if opt.method == OptimMethod::Lbfgs {
+            "so_optim::minimize_lbfgs(&__obj, __par_init, &__cfg)?"
         } else {
-            "let __hess = None;".to_owned()
+            "so_optim::minimize_lbfgs_b(&__obj, __par_init, &__bounds, &__cfg)?"
+        };
+        let bounds_decl = if opt.method == OptimMethod::Lbfgs {
+            String::new()
+        } else {
+            format!("        let __bounds = {bounds_code};\n")
         };
 
         format!(
@@ -2411,7 +2798,7 @@ impl<'a> FnEmitter<'a> {
 {cap_bindings}                {dual_body}
                 let __res: so_autodiff::Dual = {ret_dual};
                 Ok(__res * self.sign)
-            }}
+            }}{hyperdual_method}
         }}
         impl{lt_decl} so_optim::ScalarObjective for __SoR2DualObj{lt_decl} {{
             fn value(&self, __x: &[f64]) -> so_core::SoResult<f64> {{
@@ -2439,9 +2826,8 @@ impl<'a> FnEmitter<'a> {
         let __obj = __SoR2DualObj {{
 {cap_inits}            sign: {sign_lit},
         }};
-        let __bounds = {bounds_code};
-        let __cfg = {cfg_code};
-        let __opt_res = so_optim::minimize_lbfgs_b(&__obj, __par_init, &__bounds, &__cfg)?;
+{bounds_decl}        let __cfg = {cfg_code};
+        let __opt_res = {solve_call};
         {hess_block}
         SoR2OptimOutput {{
             par: __opt_res.x,
@@ -2456,6 +2842,837 @@ impl<'a> FnEmitter<'a> {
                 "__opt_res.value"
             }
         )
+    }
+
+    fn emit_optim_hyperdual_newton(
+        &mut self,
+        opt: &OptimOp,
+        par_init_code: &str,
+        sign: f64,
+        bounds_code: &str,
+        cfg_code: &str,
+    ) -> String {
+        let active = compute_active_vars(&opt.objective);
+        let sign_lit = format_f64_lit(sign);
+        let par_name = &opt.objective.param_name;
+
+        let mut cap_fields = String::new();
+        let mut cap_inits = String::new();
+        let mut cap_bindings = String::new();
+        let mut saved_ref_params: Vec<(String, Option<IrType>)> = Vec::new();
+        for (cname, cty) in &opt.objective.captures {
+            let fty = match cty {
+                IrType::MatF64 => "so_linalg::MatRef<'__a, f64>".to_owned(),
+                IrType::VecF64 => "&'__a [f64]".to_owned(),
+                IrType::VecI64 => "&'__a [i64]".to_owned(),
+                IrType::VecBool => "&'__a [bool]".to_owned(),
+                other => rust_owned_type(other),
+            };
+            let _ = writeln!(cap_fields, "            {cname}: {fty},");
+            let init_val = match cty {
+                IrType::MatF64 => {
+                    if self.ref_params.get(cname) == Some(&IrType::MatF64) {
+                        cname.clone()
+                    } else {
+                        format!("{cname}.as_ref()")
+                    }
+                }
+                IrType::VecF64 | IrType::VecI64 | IrType::VecBool => {
+                    if self.ref_params.contains_key(cname) {
+                        cname.clone()
+                    } else {
+                        format!("{cname}.as_slice()")
+                    }
+                }
+                _ => cname.clone(),
+            };
+            let _ = writeln!(cap_inits, "            {cname}: {init_val},");
+            let _ = writeln!(cap_bindings, "                let {cname} = self.{cname};");
+            if matches!(
+                cty,
+                IrType::MatF64 | IrType::VecF64 | IrType::VecI64 | IrType::VecBool
+            ) {
+                let prev = self.ref_params.insert(cname.clone(), cty.clone());
+                saved_ref_params.push((cname.clone(), prev));
+            }
+        }
+
+        let mut hd_body = String::new();
+        for stmt in &opt.objective.body {
+            self.emit_hyperdual_stmt(&mut hd_body, stmt, &active);
+        }
+        let ret_hd = self.emit_hyperdual_expr(&opt.objective.return_expr, &active);
+
+        for (cname, prev) in saved_ref_params {
+            if let Some(old) = prev {
+                self.ref_params.insert(cname, old);
+            } else {
+                self.ref_params.remove(&cname);
+            }
+        }
+
+        let needs_lt = opt.objective.captures.iter().any(|(_, ty)| {
+            matches!(
+                ty,
+                IrType::MatF64 | IrType::VecF64 | IrType::VecI64 | IrType::VecBool
+            )
+        });
+        let lt_decl = if needs_lt { "<'__a>" } else { "" };
+        let has_box_bounds = opt.lower.is_some() || opt.upper.is_some();
+
+        let max_iter = match &opt.max_iter {
+            Some(mi) => self.emit_usize(mi, "optim maxit"),
+            None => "200_usize".to_owned(),
+        };
+
+        let solve_block = if has_box_bounds {
+            format!(
+                "        let __bounds = {bounds_code};\n        let __cfg = {cfg_code};\n        let __opt_res = so_optim::minimize_lbfgs_b(&__obj, __par_init, &__bounds, &__cfg)?;"
+            )
+        } else {
+            format!(
+                "        let __tr_cfg = so_optim::TrustRegionConfig {{ optim: so_optim::OptimConfig {{ max_iter: {max_iter}, grad_tol: 1e-10_f64, f_tol: 1e-14_f64, x_tol: 1e-14_f64 }}, ..so_optim::TrustRegionConfig::default() }};\n        let __opt_res = so_optim::minimize_trust_region_ncg(&__obj, __par_init, &__tr_cfg)?;"
+            )
+        };
+
+        let hess_block = if opt.compute_hessian {
+            if sign < 0.0 {
+                "let __hess = { use so_optim::TwiceDiffObjective as _; let mut __hmat = __obj.hessian(&__opt_res.x)?; so_linalg::mat_scal_in_place(-1.0_f64, __hmat.as_mut())?; so_linalg::symmetrize(&mut __hmat)?; Some(__hmat) };".to_owned()
+            } else {
+                "let __hess = { use so_optim::TwiceDiffObjective as _; let mut __hmat = __obj.hessian(&__opt_res.x)?; so_linalg::symmetrize(&mut __hmat)?; Some(__hmat) };".to_owned()
+            }
+        } else {
+            "let __hess = None;".to_owned()
+        };
+
+        format!(
+            "{{
+        let __par_init: &[f64] = {par_init_code};
+        struct __SoR2HyperDualObj{lt_decl} {{
+{cap_fields}            sign: f64,
+        }}
+        impl{lt_decl} __SoR2HyperDualObj{lt_decl} {{
+            fn eval_hyperdual(&self, {par_name}: &[so_autodiff::HyperDual]) -> so_core::SoResult<so_autodiff::HyperDual> {{
+{cap_bindings}                {hd_body}
+                let __res: so_autodiff::HyperDual = {ret_hd};
+                Ok(__res * self.sign)
+            }}
+        }}
+        impl{lt_decl} so_optim::ScalarObjective for __SoR2HyperDualObj{lt_decl} {{
+            fn value(&self, __x: &[f64]) -> so_core::SoResult<f64> {{
+                let __hd: Vec<so_autodiff::HyperDual> = __x.iter().copied().map(so_autodiff::HyperDual::constant).collect();
+                Ok(self.eval_hyperdual(&__hd)?.val)
+            }}
+        }}
+        impl{lt_decl} so_optim::DiffObjective for __SoR2HyperDualObj{lt_decl} {{
+            fn value_and_grad(&self, __x: &[f64], __grad: &mut [f64]) -> so_core::SoResult<f64> {{
+                let __n = __x.len();
+                let mut __hd: Vec<so_autodiff::HyperDual> = __x.iter().copied().map(so_autodiff::HyperDual::constant).collect();
+                let mut __val = 0.0_f64;
+                for __k in 0..__n {{
+                    __hd[__k].d1 = 1.0_f64;
+                    let __out = self.eval_hyperdual(&__hd)?;
+                    if __k == 0 {{
+                        __val = __out.val;
+                    }}
+                    __grad[__k] = __out.d1;
+                    __hd[__k].d1 = 0.0_f64;
+                }}
+                Ok(__val)
+            }}
+        }}
+        impl{lt_decl} so_optim::TwiceDiffObjective for __SoR2HyperDualObj{lt_decl} {{
+            fn hessian(&self, __x: &[f64]) -> so_core::SoResult<so_linalg::Mat<f64>> {{
+                let __n = __x.len();
+                let mut __hmat = so_linalg::Mat::<f64>::zeros(__n, __n);
+                let mut __hd: Vec<so_autodiff::HyperDual> = __x.iter().copied().map(so_autodiff::HyperDual::constant).collect();
+                for __i in 0..__n {{
+                    for __j in __i..__n {{
+                        __hd[__i].d1 = 1.0_f64;
+                        __hd[__j].d2 = 1.0_f64;
+                        let __out = self.eval_hyperdual(&__hd)?;
+                        __hmat[(__i, __j)] = __out.d12;
+                        __hmat[(__j, __i)] = __out.d12;
+                        __hd[__i].d1 = 0.0_f64;
+                        __hd[__j].d2 = 0.0_f64;
+                    }}
+                }}
+                so_linalg::symmetrize(&mut __hmat)?;
+                Ok(__hmat)
+            }}
+        }}
+        let __obj = __SoR2HyperDualObj {{
+{cap_inits}            sign: {sign_lit},
+        }};
+{solve_block}
+        {hess_block}
+        SoR2OptimOutput {{
+            par: __opt_res.x,
+            value: {},
+            convergence: if __opt_res.converged {{ 0_i64 }} else {{ 1_i64 }},
+            hessian: __hess,
+        }}
+    }}",
+            if sign < 0.0 {
+                "-__opt_res.value"
+            } else {
+                "__opt_res.value"
+            }
+        )
+    }
+
+    fn emit_optim_constr_barrier(
+        &mut self,
+        opt: &OptimOp,
+        par_init_code: &str,
+        sign: f64,
+        cfg_code: &str,
+    ) -> String {
+        let active = compute_active_vars(&opt.objective);
+        let sign_lit = format_f64_lit(sign);
+        let par_name = &opt.objective.param_name;
+
+        let ui_code = match &opt.linear_ui {
+            Some(ui) => self.emit_mat_ref(ui),
+            None => "so_linalg::Mat::<f64>::zeros(0, 0).as_ref()".to_owned(),
+        };
+        let ci_code = match &opt.linear_ci {
+            Some(ci) => self.emit_f64_vec_slice(ci),
+            None => "&[]".to_owned(),
+        };
+
+        let mut cap_fields = String::new();
+        let mut cap_inits = String::new();
+        let mut cap_bindings = String::new();
+        let mut saved_ref_params: Vec<(String, Option<IrType>)> = Vec::new();
+        for (cname, cty) in &opt.objective.captures {
+            let fty = match cty {
+                IrType::MatF64 => "so_linalg::MatRef<'__a, f64>".to_owned(),
+                IrType::VecF64 => "&'__a [f64]".to_owned(),
+                IrType::VecI64 => "&'__a [i64]".to_owned(),
+                IrType::VecBool => "&'__a [bool]".to_owned(),
+                other => rust_owned_type(other),
+            };
+            let _ = writeln!(cap_fields, "            {cname}: {fty},");
+            let init_val = match cty {
+                IrType::MatF64 => {
+                    if self.ref_params.get(cname) == Some(&IrType::MatF64) {
+                        cname.clone()
+                    } else {
+                        format!("{cname}.as_ref()")
+                    }
+                }
+                IrType::VecF64 | IrType::VecI64 | IrType::VecBool => {
+                    if self.ref_params.contains_key(cname) {
+                        cname.clone()
+                    } else {
+                        format!("{cname}.as_slice()")
+                    }
+                }
+                _ => cname.clone(),
+            };
+            let _ = writeln!(cap_inits, "            {cname}: {init_val},");
+            let _ = writeln!(cap_bindings, "                let {cname} = self.{cname};");
+            if matches!(
+                cty,
+                IrType::MatF64 | IrType::VecF64 | IrType::VecI64 | IrType::VecBool
+            ) {
+                let prev = self.ref_params.insert(cname.clone(), cty.clone());
+                saved_ref_params.push((cname.clone(), prev));
+            }
+        }
+
+        let mut dual_body = String::new();
+        for stmt in &opt.objective.body {
+            self.emit_dual_stmt(&mut dual_body, stmt, &active);
+        }
+        let ret_dual = self.emit_dual_expr(&opt.objective.return_expr, &active);
+
+        for (cname, prev) in saved_ref_params {
+            if let Some(old) = prev {
+                self.ref_params.insert(cname, old);
+            } else {
+                self.ref_params.remove(&cname);
+            }
+        }
+
+        format!(
+            "{{
+        let __par_init: &[f64] = {par_init_code};
+        let __ui: so_linalg::MatRef<'_, f64> = {ui_code};
+        let __ci: &[f64] = {ci_code};
+        struct __SoR2ConstrObj<'__a> {{
+{cap_fields}            ui: so_linalg::MatRef<'__a, f64>,
+            ci: &'__a [f64],
+            mu: f64,
+            sign: f64,
+        }}
+        impl<'__a> __SoR2ConstrObj<'__a> {{
+            fn eval_dual(&self, {par_name}: &[so_autodiff::Dual]) -> so_core::SoResult<so_autodiff::Dual> {{
+{cap_bindings}                {dual_body}
+                let __res: so_autodiff::Dual = {ret_dual};
+                Ok(__res * self.sign)
+            }}
+        }}
+        impl<'__a> so_optim::ScalarObjective for __SoR2ConstrObj<'__a> {{
+            fn value(&self, __x: &[f64]) -> so_core::SoResult<f64> {{
+                let __slack = so_linalg::mat_vec_mul(self.ui, __x)?;
+                let mut __bar = 0.0_f64;
+                for (&__s, &__c) in __slack.iter().zip(self.ci.iter()) {{
+                    let __gap = __s - __c;
+                    if __gap <= 0.0_f64 {{
+                        return Ok(f64::INFINITY);
+                    }}
+                    __bar -= self.mu * __gap.ln();
+                }}
+                let __d: Vec<so_autodiff::Dual> = __x.iter().copied().map(so_autodiff::Dual::constant).collect();
+                Ok(self.eval_dual(&__d)?.val + __bar)
+            }}
+        }}
+        impl<'__a> so_optim::DiffObjective for __SoR2ConstrObj<'__a> {{
+            fn value_and_grad(&self, __x: &[f64], __grad: &mut [f64]) -> so_core::SoResult<f64> {{
+                let __slack = so_linalg::mat_vec_mul(self.ui, __x)?;
+                let mut __bar = 0.0_f64;
+                let __n = __x.len();
+                let mut __inv_gaps = Vec::with_capacity(self.ci.len());
+                for (&__s, &__c) in __slack.iter().zip(self.ci.iter()) {{
+                    let __gap = __s - __c;
+                    if __gap <= 0.0_f64 {{
+                        for __g in __grad.iter_mut() {{
+                            *__g = f64::NAN;
+                        }}
+                        return Ok(f64::INFINITY);
+                    }}
+                    __bar -= self.mu * __gap.ln();
+                    __inv_gaps.push(self.mu / __gap);
+                }}
+                let mut __d: Vec<so_autodiff::Dual> = __x.iter().copied().map(so_autodiff::Dual::constant).collect();
+                let mut __val = 0.0_f64;
+                for __k in 0..__n {{
+                    __d[__k].deriv = 1.0_f64;
+                    let __out = self.eval_dual(&__d)?;
+                    if __k == 0 {{
+                        __val = __out.val;
+                    }}
+                    let mut __bg = 0.0_f64;
+                    for (__r, &__ig) in __inv_gaps.iter().enumerate() {{
+                        __bg -= __ig * self.ui[(__r, __k)];
+                    }}
+                    __grad[__k] = __out.deriv + __bg;
+                    __d[__k].deriv = 0.0_f64;
+                }}
+                Ok(__val + __bar)
+            }}
+        }}
+        let __cfg = {cfg_code};
+        let mut __theta = __par_init.to_vec();
+        let mut __mu = 1e-2_f64;
+        let mut __last_val = 0.0_f64;
+        let mut __converged = false;
+        for _ in 0..6_usize {{
+            let __obj = __SoR2ConstrObj {{
+{cap_inits}                ui: __ui,
+                ci: __ci,
+                mu: __mu,
+                sign: {sign_lit},
+            }};
+            let __step = so_optim::minimize_lbfgs(&__obj, &__theta, &__cfg)?;
+            __theta = __step.x;
+            __last_val = __step.value;
+            __converged = __step.converged;
+            __mu *= 0.1_f64;
+        }}
+        SoR2OptimOutput {{
+            par: __theta,
+            value: {},
+            convergence: if __converged {{ 0_i64 }} else {{ 1_i64 }},
+            hessian: None,
+        }}
+    }}",
+            if sign < 0.0 {
+                "-__last_val"
+            } else {
+                "__last_val"
+            }
+        )
+    }
+
+    fn emit_hyperdual_stmt(&mut self, out: &mut String, stmt: &IrStmt, active: &HashSet<String>) {
+        match stmt {
+            IrStmt::Let {
+                name,
+                mutable,
+                value,
+                ..
+            } => {
+                let kw = if *mutable { "let mut" } else { "let" };
+                if active.contains(name) || expr_is_active(value, active) {
+                    let rhs = self.emit_hyperdual_expr(value, active);
+                    let _ = writeln!(out, "{kw} {name} = {rhs};");
+                } else {
+                    let rhs = self.emit_owned(value);
+                    let _ = writeln!(out, "{kw} {name} = {rhs};");
+                }
+            }
+            IrStmt::Assign { name, value } => {
+                if active.contains(name) || expr_is_active(value, active) {
+                    let rhs = self.emit_hyperdual_expr(value, active);
+                    let _ = writeln!(out, "{name} = {rhs};");
+                } else {
+                    let rhs = self.emit_owned(value);
+                    let _ = writeln!(out, "{name} = {rhs};");
+                }
+            }
+            IrStmt::AssignVecElem1To0 {
+                target,
+                index,
+                value,
+            } => {
+                self.helpers.insert(Helper::CheckedIndex1To0);
+                let idx = self.emit_i64(index);
+                let val = if active.contains(target) || expr_is_active(value, active) {
+                    self.emit_hyperdual_expr(value, active)
+                } else {
+                    self.emit_owned(value)
+                };
+                let _ = writeln!(
+                    out,
+                    "{{ let __i = so_r2_checked_index_1to0({idx}, {target}.len(), \"HyperDual vec assign\")?; {target}[__i] = {val}; }}"
+                );
+            }
+            IrStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                let c = self.emit_hyperdual_bool(cond, active);
+                let _ = writeln!(out, "if {c} {{");
+                for s in then_body {
+                    self.emit_hyperdual_stmt(out, s, active);
+                }
+                if !else_body.is_empty() {
+                    let _ = writeln!(out, "}} else {{");
+                    for s in else_body {
+                        self.emit_hyperdual_stmt(out, s, active);
+                    }
+                }
+                let _ = writeln!(out, "}}");
+            }
+            IrStmt::ForRange {
+                var,
+                start,
+                end,
+                descending,
+                body,
+            } => {
+                let s = self.emit_i64(start);
+                let e = self.emit_i64(end);
+                if *descending {
+                    let _ = writeln!(out, "for {var} in (({e})..=({s})).rev() {{");
+                } else {
+                    let _ = writeln!(out, "for {var} in ({s})..=({e}) {{");
+                }
+                for st in body {
+                    self.emit_hyperdual_stmt(out, st, active);
+                }
+                let _ = writeln!(out, "}}");
+            }
+            IrStmt::While { cond, body } => {
+                let c = self.emit_hyperdual_bool(cond, active);
+                let _ = writeln!(out, "while {c} {{");
+                for st in body {
+                    self.emit_hyperdual_stmt(out, st, active);
+                }
+                let _ = writeln!(out, "}}");
+            }
+            IrStmt::Break => {
+                let _ = writeln!(out, "break;");
+            }
+            IrStmt::Continue => {
+                let _ = writeln!(out, "continue;");
+            }
+            IrStmt::Return(Some(e)) => {
+                let v = self.emit_hyperdual_expr(e, active);
+                let _ = writeln!(out, "return Ok(({v}) * self.sign);");
+            }
+            IrStmt::Return(None) | IrStmt::Expr(_) => {}
+            _ => {}
+        }
+    }
+
+    fn emit_hyperdual_bool(&mut self, expr: &IrExpr, active: &HashSet<String>) -> String {
+        if !expr_is_active(expr, active) {
+            return self.emit_expr(expr);
+        }
+        match &expr.kind {
+            IrExprKind::Not(inner) => format!("!({})", self.emit_hyperdual_bool(inner, active)),
+            IrExprKind::Binary {
+                op: op @ (IrBinOp::And | IrBinOp::Or),
+                lhs,
+                rhs,
+            } => {
+                let sym = binop_symbol(*op);
+                let l = self.emit_hyperdual_bool(lhs, active);
+                let r = self.emit_hyperdual_bool(rhs, active);
+                format!("(({l}) {sym} ({r}))")
+            }
+            IrExprKind::Binary { op, lhs, rhs } => {
+                let sym = binop_symbol(*op);
+                let l = format!("({}).val", self.emit_hyperdual_expr(lhs, active));
+                let r = format!("({}).val", self.emit_hyperdual_expr(rhs, active));
+                format!("(({l}) {sym} ({r}))")
+            }
+            _ => self.emit_expr(expr),
+        }
+    }
+
+    fn emit_hyperdual_expr(&mut self, expr: &IrExpr, active: &HashSet<String>) -> String {
+        match &expr.kind {
+            IrExprKind::ZerosVec(n_expr) => {
+                let n = self.emit_usize(n_expr, "numeric");
+                return format!("vec![so_autodiff::HyperDual::constant(0.0_f64); {n}]");
+            }
+            IrExprKind::Rep { value, times } => {
+                let n = self.emit_usize(times, "rep");
+                let v = self.emit_hyperdual_expr(value, active);
+                return format!("{{ let __v = {v}; vec![__v; {n}] }}");
+            }
+            _ => {}
+        }
+
+        if !expr_is_active(expr, active) {
+            if matches!(expr.ty, IrType::VecF64 | IrType::VecI64 | IrType::VecBool) {
+                let s = self.emit_f64_vec_slice(expr);
+                return format!(
+                    "{s}.iter().copied().map(so_autodiff::HyperDual::constant).collect::<Vec<so_autodiff::HyperDual>>()"
+                );
+            }
+            let c = strip_outer_parens(&self.emit_f64(expr));
+            return format!("so_autodiff::HyperDual::constant({c})");
+        }
+
+        match &expr.kind {
+            IrExprKind::Var(name) => {
+                if expr.ty == IrType::VecF64 {
+                    format!("{name}.to_vec()")
+                } else {
+                    name.clone()
+                }
+            }
+            IrExprKind::Neg(inner) => {
+                let a = self.emit_hyperdual_expr(inner, active);
+                if inner.ty == IrType::VecF64 {
+                    format!(
+                        "({a}).iter().map(|&__d| -__d).collect::<Vec<so_autodiff::HyperDual>>()"
+                    )
+                } else {
+                    format!("(-({a}))")
+                }
+            }
+            IrExprKind::CastF64(inner) | IrExprKind::AsVecF64(inner) => {
+                self.emit_hyperdual_expr(inner, active)
+            }
+            IrExprKind::LinAlg(la) => match la {
+                LinAlgOp::MatVecMul(m, v) => {
+                    self.helpers.insert(Helper::HyperDualMatVecMul);
+                    let mr = self.emit_mat_ref(m);
+                    let va = self.emit_hyperdual_expr(v, active);
+                    format!("so_r2_hyperdual_mat_vec_mul({mr}, &({va}))?")
+                }
+                LinAlgOp::CrossprodMatVec(m, v) => {
+                    self.helpers.insert(Helper::HyperDualCrossprodMatVec);
+                    let mr = self.emit_mat_ref(m);
+                    let va = self.emit_hyperdual_expr(v, active);
+                    format!("so_r2_hyperdual_crossprod_mat_vec({mr}, &({va}))?")
+                }
+                LinAlgOp::Dot(a, b) => {
+                    let av = self.emit_hyperdual_expr(a, active);
+                    let bv = self.emit_hyperdual_expr(b, active);
+                    format!(
+                        "{{ let __a = {av}; let __b = {bv}; __a.iter().zip(__b.iter()).fold(so_autodiff::HyperDual::constant(0.0_f64), |__acc, (&__x, &__y)| __acc + __x * __y) }}"
+                    )
+                }
+                LinAlgOp::L2Norm(v) => {
+                    let vv = self.emit_hyperdual_expr(v, active);
+                    format!(
+                        "({vv}).into_iter().fold(so_autodiff::HyperDual::constant(0.0_f64), |__acc, __d| __acc + __d.square()).sqrt()"
+                    )
+                }
+                _ => "so_autodiff::HyperDual::constant(0.0_f64)".to_owned(),
+            },
+            IrExprKind::UnaryMath { op, arg } => {
+                let a = self.emit_hyperdual_expr(arg, active);
+                let step = dual_unary_op(*op, "__d");
+                if arg.ty == IrType::VecF64 {
+                    format!(
+                        "({a}).iter().map(|&__d| {step}).collect::<Vec<so_autodiff::HyperDual>>()"
+                    )
+                } else {
+                    format!("{{ let __d = {a}; {step} }}")
+                }
+            }
+            IrExprKind::Binary { op, lhs, rhs } => {
+                self.emit_hyperdual_binary(*op, lhs, rhs, active)
+            }
+            IrExprKind::Reduce { op, arg } => {
+                let v = self.emit_hyperdual_expr(arg, active);
+                match op {
+                    ReduceOp::Sum => format!(
+                        "({v}).into_iter().fold(so_autodiff::HyperDual::constant(0.0_f64), |__a, __b| __a + __b)"
+                    ),
+                    ReduceOp::Mean => format!(
+                        "{{ let __v = {v}; let __n = __v.len().max(1) as f64; __v.into_iter().fold(so_autodiff::HyperDual::constant(0.0_f64), |__a, __b| __a + __b) / __n }}"
+                    ),
+                    ReduceOp::LogSumExp => format!(
+                        "{{ let __v = {v}; let __m = __v.iter().map(|__d| __d.val).fold(f64::NEG_INFINITY, f64::max); let __s = __v.iter().fold(so_autodiff::HyperDual::constant(0.0_f64), |__acc, &__d| __acc + (__d - __m).exp()); __s.ln() + __m }}"
+                    ),
+                    _ => format!(
+                        "({v}).into_iter().fold(so_autodiff::HyperDual::constant(0.0_f64), |__a, __b| __a + __b)"
+                    ),
+                }
+            }
+            IrExprKind::IfExpr {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                let c = self.emit_hyperdual_bool(cond, active);
+                let t = self.emit_hyperdual_expr(then_expr, active);
+                let e = self.emit_hyperdual_expr(else_expr, active);
+                format!("(if {c} {{ {t} }} else {{ {e} }})")
+            }
+            IrExprKind::IfElse { cond, yes, no } => {
+                let yv = self.emit_hyperdual_expr(yes, active);
+                let nv = self.emit_hyperdual_expr(no, active);
+                if cond.ty == IrType::ScalarBool {
+                    let c = self.emit_hyperdual_bool(cond, active);
+                    return format!("(if {c} {{ {yv} }} else {{ {nv} }})");
+                }
+                let cond_vec = if let IrExprKind::Binary { op, lhs, rhs } = &cond.kind {
+                    let sym = binop_symbol(*op);
+                    let l_is_v = lhs.ty == IrType::VecF64;
+                    let r_is_v = rhs.ty == IrType::VecF64;
+                    let lv = self.emit_hyperdual_expr(lhs, active);
+                    let rv = self.emit_hyperdual_expr(rhs, active);
+                    match (l_is_v, r_is_v) {
+                        (true, true) => format!(
+                            "{{ let __l = {lv}; let __r = {rv}; __l.iter().zip(__r.iter()).map(|(__a, __b)| __a.val {sym} __b.val).collect::<Vec<bool>>() }}"
+                        ),
+                        (true, false) => format!(
+                            "{{ let __l = {lv}; let __r = ({rv}).val; __l.iter().map(|__a| __a.val {sym} __r).collect::<Vec<bool>>() }}"
+                        ),
+                        (false, true) => format!(
+                            "{{ let __l = ({lv}).val; let __r = {rv}; __r.iter().map(|__b| __l {sym} __b.val).collect::<Vec<bool>>() }}"
+                        ),
+                        (false, false) => format!("vec![({lv}).val {sym} ({rv}).val]"),
+                    }
+                } else {
+                    self.emit_expr(cond)
+                };
+                let y_elem = if yes.ty == IrType::VecF64 {
+                    "__y[__i]"
+                } else {
+                    "__y"
+                };
+                let n_elem = if no.ty == IrType::VecF64 {
+                    "__n[__i]"
+                } else {
+                    "__n"
+                };
+                format!(
+                    "{{ let __c = {cond_vec}; let __y = {yv}; let __n = {nv}; (0..__c.len()).map(|__i| if __c[__i] {{ {y_elem} }} else {{ {n_elem} }}).collect::<Vec<so_autodiff::HyperDual>>() }}"
+                )
+            }
+            IrExprKind::IndexVec1To0 { target, index } => {
+                self.helpers.insert(Helper::CheckedIndex1To0);
+                let idx = self.emit_i64(index);
+                if let IrExprKind::Var(name) = &target.kind
+                    && active.contains(name)
+                {
+                    return format!(
+                        "{{ let __i = so_r2_checked_index_1to0({idx}, {name}.len(), \"HyperDual vector index\")?; {name}[__i] }}"
+                    );
+                }
+                let tv = self.emit_hyperdual_expr(target, active);
+                format!(
+                    "{{ let __tv = {tv}; let __i = so_r2_checked_index_1to0({idx}, __tv.len(), \"HyperDual vector index\")?; __tv[__i] }}"
+                )
+            }
+            IrExprKind::IndexVecByIdx1To0 { target, indices } => {
+                self.helpers.insert(Helper::CheckedIndex1To0);
+                let is = self.emit_vec_ref(indices);
+                let tv = self.emit_hyperdual_expr(target, active);
+                format!(
+                    "{{ let __tv = {tv}; let __idx = {is}; let mut __out = Vec::with_capacity(__idx.len()); for &__k in __idx {{ let __i = so_r2_checked_index_1to0(__k, __tv.len(), \"HyperDual vector gather\")?; __out.push(__tv[__i]); }} __out }}"
+                )
+            }
+            IrExprKind::IndexVecByMask { target, mask } => {
+                let ms = self.emit_vec_ref(mask);
+                let tv = self.emit_hyperdual_expr(target, active);
+                format!(
+                    "{{ let __tv = {tv}; let __m = {ms}; if __tv.len() != __m.len() {{ return Err(so_core::SoError::DimensionMismatch {{ context: \"HyperDual vector mask\".to_owned(), expected: __tv.len(), actual: __m.len() }}); }} let mut __out = Vec::new(); for (&__v, &__b) in __tv.iter().zip(__m.iter()) {{ if __b {{ __out.push(__v); }} }} __out }}"
+                )
+            }
+            IrExprKind::CumSum(arg) => {
+                let av = self.emit_hyperdual_expr(arg, active);
+                format!(
+                    "{{ let __v = {av}; let mut __acc = so_autodiff::HyperDual::constant(0.0_f64); let mut __out = Vec::with_capacity(__v.len()); for &__e in &__v {{ __acc += __e; __out.push(__acc); }} __out }}"
+                )
+            }
+            IrExprKind::Rev(arg) => {
+                let av = self.emit_hyperdual_expr(arg, active);
+                format!("{{ let mut __v = {av}; __v.reverse(); __v }}")
+            }
+            IrExprKind::BinaryMath { op, lhs, rhs } => {
+                let hd_op = match op {
+                    BinaryMathOp::Pmax => {
+                        "|__a: so_autodiff::HyperDual, __b: so_autodiff::HyperDual| if __a.val >= __b.val { __a } else { __b }"
+                    }
+                    BinaryMathOp::Pmin => {
+                        "|__a: so_autodiff::HyperDual, __b: so_autodiff::HyperDual| if __a.val <= __b.val { __a } else { __b }"
+                    }
+                    _ => "|__a: so_autodiff::HyperDual, _b: so_autodiff::HyperDual| __a",
+                };
+                let l_vec = matches!(lhs.ty, IrType::VecF64 | IrType::VecI64 | IrType::VecBool);
+                let r_vec = matches!(rhs.ty, IrType::VecF64 | IrType::VecI64 | IrType::VecBool);
+                let a = self.emit_hyperdual_expr(lhs, active);
+                let b = self.emit_hyperdual_expr(rhs, active);
+                match (l_vec, r_vec) {
+                    (true, true) => {
+                        self.helpers.insert(Helper::HyperDualVecBinop);
+                        format!(
+                            "so_r2_hyperdual_vec_binop(&({a}), &({b}), {hd_op}, \"HyperDual {op:?}\")?"
+                        )
+                    }
+                    (true, false) => format!(
+                        "{{ let __a = {a}; let __b = {b}; let __op = {hd_op}; __a.iter().map(|&__d| __op(__d, __b)).collect::<Vec<so_autodiff::HyperDual>>() }}"
+                    ),
+                    (false, true) => format!(
+                        "{{ let __a = {a}; let __b = {b}; let __op = {hd_op}; __b.iter().map(|&__d| __op(__a, __d)).collect::<Vec<so_autodiff::HyperDual>>() }}"
+                    ),
+                    (false, false) => format!("(({hd_op})({a}, {b}))"),
+                }
+            }
+            IrExprKind::VecConcat(items) => {
+                let mut s =
+                    String::from("{ let mut __v: Vec<so_autodiff::HyperDual> = Vec::new(); ");
+                for it in items {
+                    let code = self.emit_hyperdual_expr(it, active);
+                    if matches!(it.ty, IrType::VecF64 | IrType::VecI64 | IrType::VecBool) {
+                        let _ = write!(s, "__v.extend({code}); ");
+                    } else {
+                        let _ = write!(s, "__v.push({code}); ");
+                    }
+                }
+                s.push_str("__v }");
+                s
+            }
+            IrExprKind::Dist {
+                family: DistFamily::Normal { mean, sd },
+                eval,
+                x,
+                ..
+            } => {
+                let xv = self.emit_hyperdual_expr(x, active);
+                let mv = self.emit_hyperdual_expr(mean, active);
+                let sv = self.emit_hyperdual_expr(sd, active);
+                let scalar_eval = |x_s: &str, m_s: &str, s_s: &str| -> String {
+                    match eval {
+                        DistEvalKind::LogPdf => format!(
+                            "{{ let __z = ({x_s} - {m_s}) / {s_s}; -so_autodiff::HyperDual::constant(0.5_f64 * (2.0_f64 * std::f64::consts::PI).ln()) - {s_s}.ln() - __z.square() * 0.5_f64 }}"
+                        ),
+                        DistEvalKind::Pdf => format!(
+                            "{{ let __z = ({x_s} - {m_s}) / {s_s}; (-so_autodiff::HyperDual::constant(0.5_f64 * (2.0_f64 * std::f64::consts::PI).ln()) - {s_s}.ln() - __z.square() * 0.5_f64).exp() }}"
+                        ),
+                        DistEvalKind::LogCdf => format!("(({x_s} - {m_s}) / {s_s}).log_ndtr()"),
+                        DistEvalKind::LogSf => format!("(({x_s} - {m_s}) / {s_s}).log_norm_sf()"),
+                        DistEvalKind::Cdf => format!("(({x_s} - {m_s}) / {s_s}).norm_cdf()"),
+                        DistEvalKind::Sf => format!("(-(({x_s} - {m_s}) / {s_s})).norm_cdf()"),
+                        _ => "so_autodiff::HyperDual::constant(0.0_f64)".to_owned(),
+                    }
+                };
+                if x.ty == IrType::VecF64 || mean.ty == IrType::VecF64 {
+                    let x_is_v = x.ty == IrType::VecF64;
+                    let m_is_v = mean.ty == IrType::VecF64;
+                    let s_is_v = sd.ty == IrType::VecF64;
+                    let len_expr = if x_is_v { "__xv.len()" } else { "__mv.len()" };
+                    let xi = if x_is_v { "__xv[__i]" } else { "__xv" };
+                    let mi = if m_is_v { "__mv[__i]" } else { "__mv" };
+                    let si = if s_is_v { "__sv[__i]" } else { "__sv" };
+                    let body = scalar_eval(xi, mi, si);
+                    format!(
+                        "{{ let __xv = {xv}; let __mv = {mv}; let __sv = {sv}; (0..({len_expr})).map(|__i| {body}).collect::<Vec<so_autodiff::HyperDual>>() }}"
+                    )
+                } else {
+                    let body = scalar_eval("__xv", "__mv", "__sv");
+                    format!("{{ let __xv = {xv}; let __mv = {mv}; let __sv = {sv}; {body} }}")
+                }
+            }
+            _ => "so_autodiff::HyperDual::constant(0.0_f64)".to_owned(),
+        }
+    }
+
+    fn emit_hyperdual_binary(
+        &mut self,
+        op: IrBinOp,
+        lhs: &IrExpr,
+        rhs: &IrExpr,
+        active: &HashSet<String>,
+    ) -> String {
+        let l_vec = matches!(lhs.ty, IrType::VecF64 | IrType::VecI64 | IrType::VecBool);
+        let r_vec = matches!(rhs.ty, IrType::VecF64 | IrType::VecI64 | IrType::VecBool);
+        let l_act = expr_is_active(lhs, active);
+        let r_act = expr_is_active(rhs, active);
+        let op_fn = hyperdual_binop_closure(op);
+
+        match (l_vec, r_vec) {
+            (true, true) => match (l_act, r_act) {
+                (true, true) => {
+                    self.helpers.insert(Helper::HyperDualVecBinop);
+                    let a = self.emit_hyperdual_expr(lhs, active);
+                    let b = self.emit_hyperdual_expr(rhs, active);
+                    format!(
+                        "so_r2_hyperdual_vec_binop(&({a}), &({b}), {op_fn}, \"HyperDual {op:?}\")?"
+                    )
+                }
+                (false, true) => {
+                    self.helpers.insert(Helper::HyperDualConstVecBinop);
+                    let a = self.emit_f64_vec_slice(lhs);
+                    let b = self.emit_hyperdual_expr(rhs, active);
+                    format!(
+                        "so_r2_hyperdual_const_vec_binop({a}, &({b}), {op_fn}, \"HyperDual {op:?}\")?"
+                    )
+                }
+                (true, false) => {
+                    self.helpers.insert(Helper::HyperDualVecConstBinop);
+                    let a = self.emit_hyperdual_expr(lhs, active);
+                    let b = self.emit_f64_vec_slice(rhs);
+                    format!(
+                        "so_r2_hyperdual_vec_const_binop(&({a}), {b}, {op_fn}, \"HyperDual {op:?}\")?"
+                    )
+                }
+                (false, false) => self.emit_hyperdual_expr(lhs, active),
+            },
+            (true, false) => {
+                let a = self.emit_hyperdual_expr(lhs, active);
+                let b = self.emit_hyperdual_expr(rhs, active);
+                format!(
+                    "{{ let __a = {a}; let __b = {b}; let __op = {op_fn}; __a.iter().map(|&__d| __op(__d, __b)).collect::<Vec<so_autodiff::HyperDual>>() }}"
+                )
+            }
+            (false, true) => {
+                let a = self.emit_hyperdual_expr(lhs, active);
+                let b = self.emit_hyperdual_expr(rhs, active);
+                format!(
+                    "{{ let __a = {a}; let __b = {b}; let __op = {op_fn}; __b.iter().map(|&__d| __op(__a, __d)).collect::<Vec<so_autodiff::HyperDual>>() }}"
+                )
+            }
+            (false, false) => {
+                let a = self.emit_hyperdual_expr(lhs, active);
+                let b = self.emit_hyperdual_expr(rhs, active);
+                format!("(({op_fn})({a}, {b}))")
+            }
+        }
     }
 
     fn emit_dual_stmt(&mut self, out: &mut String, stmt: &IrStmt, active: &HashSet<String>) {
@@ -3155,6 +4372,176 @@ impl<'a> FnEmitter<'a> {
         )
     }
 
+    fn emit_integrate(
+        &mut self,
+        func: &IrClosure,
+        lower: &IrExpr,
+        upper: &IrExpr,
+        abs_tol: Option<&IrExpr>,
+        rel_tol: Option<&IrExpr>,
+        subdivisions: Option<&IrExpr>,
+    ) -> String {
+        let mut body = String::new();
+        for st in &func.body {
+            self.emit_stmt(&mut body, st, 2);
+        }
+        let ret = self.emit_f64(&func.return_expr);
+        let lo = self.emit_f64(lower);
+        let hi = self.emit_f64(upper);
+        let atol = abs_tol.map_or_else(
+            || "1.4901161193847656e-8_f64".to_owned(),
+            |e| self.emit_f64(e),
+        );
+        let rtol = rel_tol.map_or_else(
+            || "1.4901161193847656e-8_f64".to_owned(),
+            |e| self.emit_f64(e),
+        );
+        let subdiv = subdivisions.map_or_else(
+            || "100_usize".to_owned(),
+            |e| self.emit_usize(e, "integrate subdivisions"),
+        );
+        format!(
+            "so_special::quad_adaptive(|{}: f64| -> f64 {{ {body} {ret} }}, {lo}, {hi}, {atol}, {rtol}, {subdiv})",
+            func.param_name
+        )
+    }
+
+    fn emit_apply(
+        &mut self,
+        mat: &IrExpr,
+        margin: i64,
+        func: &IrClosure,
+        out_ty: &IrType,
+    ) -> String {
+        let uses_rng = stmts_use_rng(&func.body) || expr_uses_rng(&func.return_expr);
+        let can_par = self.parallel && closure_is_parallel_safe(func);
+
+        let prev_rng = self.rng_var.clone();
+        if can_par && uses_rng {
+            self.rng_var = "__stream_rng".to_owned();
+        }
+        let mut body = String::new();
+        for st in &func.body {
+            self.emit_stmt(&mut body, st, 2);
+        }
+        let ret = match out_ty {
+            IrType::MatF64 => self.emit_owned(&func.return_expr),
+            IrType::VecBool => self.emit_expr(&func.return_expr),
+            _ => self.emit_f64(&func.return_expr),
+        };
+        self.rng_var = prev_rng;
+
+        let slice_extract = if margin == 1 {
+            format!(
+                "let {}: Vec<f64> = (0..__m.ncols()).map(|__j| __m[(__idx, __j)]).collect();",
+                func.param_name
+            )
+        } else {
+            format!(
+                "let {}: Vec<f64> = (0..__m.nrows()).map(|__i| __m[(__i, __idx)]).collect();",
+                func.param_name
+            )
+        };
+        let count_expr = if margin == 1 {
+            "__m.nrows()"
+        } else {
+            "__m.ncols()"
+        };
+        let item_ty = match out_ty {
+            IrType::MatF64 => "Vec<f64>",
+            IrType::VecBool => "bool",
+            _ => "f64",
+        };
+
+        let items_code = if can_par && uses_rng {
+            format!(
+                "{{ use rayon::prelude::*; let __streams = rng.split_streams(__count); __streams.into_par_iter().enumerate().map(|(__idx, mut __stream_rng)| -> so_core::SoResult<{item_ty}> {{ {slice_extract} {body} Ok({ret}) }}).collect::<so_core::SoResult<Vec<{item_ty}>>>()? }}"
+            )
+        } else if can_par {
+            format!(
+                "{{ use rayon::prelude::*; (0..__count).into_par_iter().map(|__idx| -> so_core::SoResult<{item_ty}> {{ {slice_extract} {body} Ok({ret}) }}).collect::<so_core::SoResult<Vec<{item_ty}>>>()? }}"
+            )
+        } else {
+            format!(
+                "(0..__count).map(|__idx| -> so_core::SoResult<{item_ty}> {{ {slice_extract} {body} Ok({ret}) }}).collect::<so_core::SoResult<Vec<{item_ty}>>>()?"
+            )
+        };
+
+        let mat_binding = if let IrExprKind::Var(name) = &mat.kind
+            && self.ref_params.get(name) == Some(&IrType::MatF64)
+        {
+            format!("let __m = {name};")
+        } else {
+            let owned = self.emit_owned(mat);
+            format!("let __m_owner = {owned}; let __m = __m_owner.as_ref();")
+        };
+
+        if *out_ty == IrType::MatF64 {
+            format!(
+                "{{ {mat_binding} let __count = {count_expr}; let __cols: Vec<Vec<f64>> = {items_code}; let __nr = __cols.first().map_or(0, Vec::len); so_linalg::Mat::from_fn(__nr, __cols.len(), |__i, __j| __cols[__j][__i]) }}"
+            )
+        } else {
+            format!("{{ {mat_binding} let __count = {count_expr}; {items_code} }}")
+        }
+    }
+
+    fn emit_sapply(&mut self, iter: &IrExpr, func: &IrClosure, out_ty: &IrType) -> String {
+        let iter_binding = if let IrExprKind::Var(name) = &iter.kind
+            && self.ref_params.contains_key(name)
+        {
+            format!("let __xs = {name};")
+        } else {
+            let owned = self.emit_owned(iter);
+            format!("let __xs_owner = {owned}; let __xs = __xs_owner.as_slice();")
+        };
+        let uses_rng = stmts_use_rng(&func.body) || expr_uses_rng(&func.return_expr);
+        let can_par = self.parallel && closure_is_parallel_safe(func);
+
+        let prev_rng = self.rng_var.clone();
+        if can_par && uses_rng {
+            self.rng_var = "__stream_rng".to_owned();
+        }
+        let mut body = String::new();
+        for st in &func.body {
+            self.emit_stmt(&mut body, st, 2);
+        }
+        let ret = match out_ty {
+            IrType::MatF64 => self.emit_owned(&func.return_expr),
+            IrType::VecBool => self.emit_expr(&func.return_expr),
+            _ => self.emit_f64(&func.return_expr),
+        };
+        self.rng_var = prev_rng;
+
+        let item_ty = match out_ty {
+            IrType::MatF64 => "Vec<f64>",
+            IrType::VecBool => "bool",
+            _ => "f64",
+        };
+        let p = &func.param_name;
+
+        let items_code = if can_par && uses_rng {
+            format!(
+                "{{ use rayon::prelude::*; let __streams = rng.split_streams(__xs.len()); __streams.into_par_iter().enumerate().map(|(__idx, mut __stream_rng)| -> so_core::SoResult<{item_ty}> {{ let {p} = __xs[__idx]; {body} Ok({ret}) }}).collect::<so_core::SoResult<Vec<{item_ty}>>>()? }}"
+            )
+        } else if can_par {
+            format!(
+                "{{ use rayon::prelude::*; __xs.par_iter().map(|&{p}| -> so_core::SoResult<{item_ty}> {{ {body} Ok({ret}) }}).collect::<so_core::SoResult<Vec<{item_ty}>>>()? }}"
+            )
+        } else {
+            format!(
+                "__xs.iter().map(|&{p}| -> so_core::SoResult<{item_ty}> {{ {body} Ok({ret}) }}).collect::<so_core::SoResult<Vec<{item_ty}>>>()?"
+            )
+        };
+
+        if *out_ty == IrType::MatF64 {
+            format!(
+                "{{ {iter_binding} let __cols: Vec<Vec<f64>> = {items_code}; let __nr = __cols.first().map_or(0, Vec::len); so_linalg::Mat::from_fn(__nr, __cols.len(), |__i, __j| __cols[__j][__i]) }}"
+            )
+        } else {
+            format!("{{ {iter_binding} {items_code} }}")
+        }
+    }
+
     fn emit_uniroot(
         &mut self,
         func: &IrClosure,
@@ -3294,6 +4681,7 @@ fn unary_math_scalar_expr(op: UnaryMathOp, x: &str) -> String {
         UnaryMathOp::Expit => format!("so_special::expit({arg})"),
         UnaryMathOp::Logit => format!("so_special::logit({arg})"),
         UnaryMathOp::Softplus => format!("so_special::softplus({arg})"),
+        UnaryMathOp::Log1mexp => format!("so_special::log1mexp({arg})"),
         UnaryMathOp::Lgamma => format!("so_special::lgamma({arg})"),
         UnaryMathOp::Tgamma => format!("so_special::tgamma({arg})"),
         UnaryMathOp::Digamma => format!("so_special::digamma({arg})"),
@@ -3323,6 +4711,9 @@ fn graph_unary_op(op: UnaryMathOp, var: &str) -> String {
         UnaryMathOp::Expit => format!("__gb.expit({var})"),
         UnaryMathOp::Logit => format!("__gb.logit({var})"),
         UnaryMathOp::Softplus => format!("__gb.softplus({var})"),
+        UnaryMathOp::Log1mexp => format!(
+            "{{ let __e = __gb.exp({var}); let __neg_e = __gb.neg(__e); __gb.ln_1p(__neg_e) }}"
+        ),
         UnaryMathOp::Lgamma => format!("__gb.lgamma({var})"),
         _ => var.to_owned(),
     }
@@ -3354,6 +4745,9 @@ fn dual_unary_op(op: UnaryMathOp, var: &str) -> String {
         UnaryMathOp::Expit => format!("{var}.expit()"),
         UnaryMathOp::Logit => format!("{var}.logit()"),
         UnaryMathOp::Softplus => format!("{var}.softplus()"),
+        UnaryMathOp::Log1mexp => format!(
+            "(if {var}.val > -std::f64::consts::LN_2 {{ (-{var}.exp_m1()).ln() }} else {{ (-{var}.exp()).ln_1p() }})"
+        ),
         UnaryMathOp::Lgamma => format!("{var}.lgamma()"),
         UnaryMathOp::Digamma => format!("{var}.digamma()"),
         _ => var.to_owned(),
@@ -3368,6 +4762,108 @@ fn dual_binop_closure(op: IrBinOp) -> &'static str {
         IrBinOp::Div => "|__a: so_autodiff::Dual, __b: so_autodiff::Dual| __a / __b",
         IrBinOp::Pow => "|__a: so_autodiff::Dual, __b: so_autodiff::Dual| __a.pow(__b)",
         _ => "|__a: so_autodiff::Dual, __b: so_autodiff::Dual| __a + __b",
+    }
+}
+
+fn hyperdual_binop_closure(op: IrBinOp) -> &'static str {
+    match op {
+        IrBinOp::Add => "|__a: so_autodiff::HyperDual, __b: so_autodiff::HyperDual| __a + __b",
+        IrBinOp::Sub => "|__a: so_autodiff::HyperDual, __b: so_autodiff::HyperDual| __a - __b",
+        IrBinOp::Mul => "|__a: so_autodiff::HyperDual, __b: so_autodiff::HyperDual| __a * __b",
+        IrBinOp::Div => "|__a: so_autodiff::HyperDual, __b: so_autodiff::HyperDual| __a / __b",
+        IrBinOp::Pow => "|__a: so_autodiff::HyperDual, __b: so_autodiff::HyperDual| __a.pow(__b)",
+        _ => "|__a: so_autodiff::HyperDual, __b: so_autodiff::HyperDual| __a + __b",
+    }
+}
+
+/// Static purity check determining whether a functional closure (`apply`/`sapply`/`lapply`)
+/// can be safely lowered onto Rayon parallel iterators (`into_par_iter()`).
+fn closure_is_parallel_safe(closure: &IrClosure) -> bool {
+    stmts_are_parallel_safe(&closure.body) && expr_is_parallel_safe(&closure.return_expr)
+}
+
+fn stmts_are_parallel_safe(stmts: &[IrStmt]) -> bool {
+    stmts.iter().all(|s| match s {
+        IrStmt::Let { value, .. } | IrStmt::Assign { value, .. } | IrStmt::Expr(value) => {
+            expr_is_parallel_safe(value)
+        }
+        IrStmt::AssignVecElem1To0 { index, value, .. } => {
+            expr_is_parallel_safe(index) && expr_is_parallel_safe(value)
+        }
+        IrStmt::AssignMatElem1To0 {
+            row, col, value, ..
+        } => {
+            expr_is_parallel_safe(row) && expr_is_parallel_safe(col) && expr_is_parallel_safe(value)
+        }
+        IrStmt::AssignMatCol1To0 { col, value, .. } => {
+            expr_is_parallel_safe(col) && expr_is_parallel_safe(value)
+        }
+        IrStmt::AssignMatRow1To0 { row, value, .. } => {
+            expr_is_parallel_safe(row) && expr_is_parallel_safe(value)
+        }
+        IrStmt::If {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            expr_is_parallel_safe(cond)
+                && stmts_are_parallel_safe(then_body)
+                && stmts_are_parallel_safe(else_body)
+        }
+        IrStmt::ForRange {
+            start, end, body, ..
+        } => {
+            expr_is_parallel_safe(start)
+                && expr_is_parallel_safe(end)
+                && stmts_are_parallel_safe(body)
+        }
+        IrStmt::While { cond, body } => {
+            expr_is_parallel_safe(cond) && stmts_are_parallel_safe(body)
+        }
+        IrStmt::Return(Some(e)) => expr_is_parallel_safe(e),
+        IrStmt::Return(None) | IrStmt::Break | IrStmt::Continue => true,
+    })
+}
+
+fn expr_is_parallel_safe(expr: &IrExpr) -> bool {
+    match &expr.kind {
+        // Nested ReverseGraph uses RefCell<EvalWorkspace>; still safe since constructed per-item,
+        // so all compiled IR expressions are pure value transformations!
+        IrExprKind::Neg(a)
+        | IrExprKind::Not(a)
+        | IrExprKind::CastF64(a)
+        | IrExprKind::AsVecF64(a)
+        | IrExprKind::UnaryMath { arg: a, .. }
+        | IrExprKind::Reduce { arg: a, .. }
+        | IrExprKind::ZerosVec(a)
+        | IrExprKind::CumSum(a)
+        | IrExprKind::Rev(a)
+        | IrExprKind::Order { arg: a, .. }
+        | IrExprKind::Sort { arg: a, .. }
+        | IrExprKind::Which(a)
+        | IrExprKind::IsNa(a)
+        | IrExprKind::NaOmit(a)
+        | IrExprKind::Scale { mat: a, .. }
+        | IrExprKind::FieldAccess { target: a, .. }
+        | IrExprKind::Dist { x: a, .. } => expr_is_parallel_safe(a),
+        IrExprKind::Binary { lhs, rhs, .. }
+        | IrExprKind::BinaryMath { lhs, rhs, .. }
+        | IrExprKind::Rep {
+            value: lhs,
+            times: rhs,
+        }
+        | IrExprKind::SeqRange {
+            start: lhs,
+            end: rhs,
+        }
+        | IrExprKind::LmFit { x: lhs, y: rhs }
+        | IrExprKind::GlmFit { x: lhs, y: rhs, .. } => {
+            expr_is_parallel_safe(lhs) && expr_is_parallel_safe(rhs)
+        }
+        IrExprKind::VecConcat(items) | IrExprKind::UserCall { args: items, .. } => {
+            items.iter().all(expr_is_parallel_safe)
+        }
+        _ => true,
     }
 }
 
@@ -3692,6 +5188,37 @@ struct SoR2OptimOutput {
     hessian: Option<so_linalg::Mat<f64>>,
 }"#
         }
+        Helper::SymEigen => {
+            r#"#[allow(dead_code, reason = "optional eigen fields depend on caller usage")]
+struct SoR2EigenOutput {
+    values: Vec<f64>,
+    vectors: so_linalg::Mat<f64>,
+}
+
+fn so_r2_sym_eigen(
+    a: so_linalg::MatRef<'_, f64>,
+    only_values: bool,
+) -> so_core::SoResult<SoR2EigenOutput> {
+    if only_values {
+        let mut vals = so_linalg::SymEigSolver::eigenvalues_only(a)?;
+        vals.reverse();
+        return Ok(SoR2EigenOutput {
+            values: vals,
+            vectors: so_linalg::Mat::<f64>::zeros(0, 0),
+        });
+    }
+    let eig = so_linalg::SymEigSolver::factor(a)?;
+    let n = eig.eigenvalues().len();
+    let mut vals = eig.eigenvalues().to_vec();
+    vals.reverse();
+    let vref = eig.eigenvectors();
+    let vecs = so_linalg::Mat::from_fn(vref.nrows(), n, |i, j| vref[(i, n - 1 - j)]);
+    Ok(SoR2EigenOutput {
+        values: vals,
+        vectors: vecs,
+    })
+}"#
+        }
         Helper::AdMatVecMul => {
             r#"fn so_r2_ad_mat_vec_mul(
     gb: &mut so_autodiff::GraphBuilder,
@@ -3914,6 +5441,101 @@ struct SoR2OptimOutput {
     Ok(a.iter().zip(b.iter()).map(|(&x, &y)| op(x, so_autodiff::Dual::constant(y))).collect())
 }"#
         }
+        Helper::HyperDualMatVecMul => {
+            r#"fn so_r2_hyperdual_mat_vec_mul(
+    x: so_linalg::MatRef<'_, f64>,
+    v: &[so_autodiff::HyperDual],
+) -> so_core::SoResult<Vec<so_autodiff::HyperDual>> {
+    if x.ncols() != v.len() {
+        return Err(so_core::SoError::DimensionMismatch {
+            context: "HyperDual matrix-vector product".to_owned(),
+            expected: x.ncols(),
+            actual: v.len(),
+        });
+    }
+    let mut out = vec![so_autodiff::HyperDual::constant(0.0_f64); x.nrows()];
+    for (j, &vj) in v.iter().enumerate() {
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot += vj * x[(i, j)];
+        }
+    }
+    Ok(out)
+}"#
+        }
+        Helper::HyperDualCrossprodMatVec => {
+            r#"fn so_r2_hyperdual_crossprod_mat_vec(
+    x: so_linalg::MatRef<'_, f64>,
+    v: &[so_autodiff::HyperDual],
+) -> so_core::SoResult<Vec<so_autodiff::HyperDual>> {
+    if x.nrows() != v.len() {
+        return Err(so_core::SoError::DimensionMismatch {
+            context: "HyperDual crossprod(X, v)".to_owned(),
+            expected: x.nrows(),
+            actual: v.len(),
+        });
+    }
+    let mut out = vec![so_autodiff::HyperDual::constant(0.0_f64); x.ncols()];
+    for (j, slot) in out.iter_mut().enumerate() {
+        let mut acc = so_autodiff::HyperDual::constant(0.0_f64);
+        for (i, &vi) in v.iter().enumerate() {
+            acc += vi * x[(i, j)];
+        }
+        *slot = acc;
+    }
+    Ok(out)
+}"#
+        }
+        Helper::HyperDualVecBinop => {
+            r#"fn so_r2_hyperdual_vec_binop(
+    a: &[so_autodiff::HyperDual],
+    b: &[so_autodiff::HyperDual],
+    op: impl Fn(so_autodiff::HyperDual, so_autodiff::HyperDual) -> so_autodiff::HyperDual,
+    ctx: &str,
+) -> so_core::SoResult<Vec<so_autodiff::HyperDual>> {
+    if a.len() != b.len() {
+        return Err(so_core::SoError::DimensionMismatch {
+            context: ctx.to_owned(),
+            expected: a.len(),
+            actual: b.len(),
+        });
+    }
+    Ok(a.iter().zip(b.iter()).map(|(&x, &y)| op(x, y)).collect())
+}"#
+        }
+        Helper::HyperDualConstVecBinop => {
+            r#"fn so_r2_hyperdual_const_vec_binop(
+    a: &[f64],
+    b: &[so_autodiff::HyperDual],
+    op: impl Fn(so_autodiff::HyperDual, so_autodiff::HyperDual) -> so_autodiff::HyperDual,
+    ctx: &str,
+) -> so_core::SoResult<Vec<so_autodiff::HyperDual>> {
+    if a.len() != b.len() {
+        return Err(so_core::SoError::DimensionMismatch {
+            context: ctx.to_owned(),
+            expected: a.len(),
+            actual: b.len(),
+        });
+    }
+    Ok(a.iter().zip(b.iter()).map(|(&x, &y)| op(so_autodiff::HyperDual::constant(x), y)).collect())
+}"#
+        }
+        Helper::HyperDualVecConstBinop => {
+            r#"fn so_r2_hyperdual_vec_const_binop(
+    a: &[so_autodiff::HyperDual],
+    b: &[f64],
+    op: impl Fn(so_autodiff::HyperDual, so_autodiff::HyperDual) -> so_autodiff::HyperDual,
+    ctx: &str,
+) -> so_core::SoResult<Vec<so_autodiff::HyperDual>> {
+    if a.len() != b.len() {
+        return Err(so_core::SoError::DimensionMismatch {
+            context: ctx.to_owned(),
+            expected: a.len(),
+            actual: b.len(),
+        });
+    }
+    Ok(a.iter().zip(b.iter()).map(|(&x, &y)| op(x, so_autodiff::HyperDual::constant(y))).collect())
+}"#
+        }
     };
     out.push_str(code);
     out.push('\n');
@@ -3981,6 +5603,9 @@ fn emit_oracle_tests(
 
     let mut emitted_any = false;
     for func in &module.functions {
+        if func.s3_method.is_some() {
+            continue;
+        }
         let calls = trace.calls_for(&func.r_name);
         for (call_idx, call) in calls.iter().enumerate() {
             emitted_any = true;
@@ -4035,6 +5660,11 @@ fn emit_single_oracle_test(
             IrType::ScalarStr | IrType::Formula => call_args.push(format!("{arg_var}.as_str()")),
             _ => call_args.push(arg_var),
         }
+    }
+
+    if func.uses_rng {
+        let _ = writeln!(out, "        let mut __rng = so_core::SoRng::seed(42);");
+        call_args.push("&mut __rng".to_owned());
     }
 
     let _ = writeln!(

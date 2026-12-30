@@ -3646,8 +3646,151 @@ fn sample_mclmc(
 }
 
 // ============================================================================
-// High-Level Bayesian Presets
+// High-Level Bayesian Presets & Frozen Rich Result Handles
 // ============================================================================
+
+/// Frozen rich result handle returned by high-level Bayesian fits
+/// (`bayesian_linear_regression`, `bayesian_logistic_regression`,
+/// `fit_hierarchical_normal`, `fit_bayes_formula`).
+#[pyclass(frozen, mapping, name = "BayesFitResult", module = "statoxide.bayes")]
+struct PyBayesFitResult {
+    data: Py<PyDict>,
+}
+
+crate::impl_frozen_dict_handle!(PyBayesFitResult, "BayesFitResult");
+
+/// Frozen rich result handle returned by `psis_loo`.
+#[pyclass(frozen, mapping, name = "PsisLooResult", module = "statoxide.bayes")]
+struct PyPsisLooResult {
+    data: Py<PyDict>,
+}
+
+crate::impl_frozen_dict_handle!(PyPsisLooResult, "PsisLooResult");
+
+/// Frozen rich result handle returned by `psis_smooth_log_weights`.
+#[pyclass(frozen, mapping, name = "PsisSmoothResult", module = "statoxide.bayes")]
+struct PyPsisSmoothResult {
+    data: Py<PyDict>,
+}
+
+crate::impl_frozen_dict_handle!(PyPsisSmoothResult, "PsisSmoothResult");
+
+/// Frozen rich result handle returned by `waic`.
+#[pyclass(frozen, mapping, name = "WaicResult", module = "statoxide.bayes")]
+struct PyWaicResult {
+    data: Py<PyDict>,
+}
+
+crate::impl_frozen_dict_handle!(PyWaicResult, "WaicResult");
+
+/// Frozen rich result handle returned by `compare_models`.
+#[pyclass(
+    frozen,
+    mapping,
+    name = "ModelComparisonResult",
+    module = "statoxide.bayes"
+)]
+struct PyModelComparisonResult {
+    data: Py<PyDict>,
+}
+
+crate::impl_frozen_dict_handle!(PyModelComparisonResult, "ModelComparisonResult");
+
+/// Frozen rich result handle returned by `bayes_factor`.
+#[pyclass(
+    frozen,
+    mapping,
+    name = "BayesFactorResult",
+    module = "statoxide.bayes"
+)]
+struct PyBayesFactorResult {
+    data: Py<PyDict>,
+}
+
+crate::impl_frozen_dict_handle!(PyBayesFactorResult, "BayesFactorResult");
+
+/// Frozen rich result handle returned by `savage_dickey_bf`.
+#[pyclass(
+    frozen,
+    mapping,
+    name = "SavageDickeyResult",
+    module = "statoxide.bayes"
+)]
+struct PySavageDickeyResult {
+    data: Py<PyDict>,
+}
+
+crate::impl_frozen_dict_handle!(PySavageDickeyResult, "SavageDickeyResult");
+
+/// Frozen rich result handle returned by `eval_marginal_laplace`.
+#[pyclass(
+    frozen,
+    mapping,
+    name = "MarginalLaplaceEvalResult",
+    module = "statoxide.bayes"
+)]
+struct PyMarginalLaplaceEvalResult {
+    data: Py<PyDict>,
+}
+
+crate::impl_frozen_dict_handle!(PyMarginalLaplaceEvalResult, "MarginalLaplaceEvalResult");
+
+/// Frozen rich result handle returned by `fit_marginal_laplace`.
+#[pyclass(
+    frozen,
+    mapping,
+    name = "MarginalLaplaceResult",
+    module = "statoxide.bayes"
+)]
+struct PyMarginalLaplaceResult {
+    data: Py<PyDict>,
+}
+
+crate::impl_frozen_dict_handle!(PyMarginalLaplaceResult, "MarginalLaplaceResult");
+
+/// Frozen rich result handle returned by `sbc_from_ranks` and `sbc_from_draws`.
+#[pyclass(frozen, mapping, name = "SbcResult", module = "statoxide.bayes")]
+struct PySbcResult {
+    data: Py<PyDict>,
+}
+
+crate::impl_frozen_dict_handle!(PySbcResult, "SbcResult");
+
+/// Frozen rich result handle returned by `loo_pit`, `loo_pit_continuous`,
+/// `loo_pit_discrete`, and `loo_pit_discrete_cdf`.
+#[pyclass(frozen, mapping, name = "LooPitResult", module = "statoxide.bayes")]
+struct PyLooPitResult {
+    data: Py<PyDict>,
+}
+
+crate::impl_frozen_dict_handle!(PyLooPitResult, "LooPitResult");
+
+/// Frozen rich result handle returned by `ess_adjusted_bh_test`.
+#[pyclass(
+    frozen,
+    mapping,
+    name = "BhCalibrationResult",
+    module = "statoxide.bayes"
+)]
+struct PyBhCalibrationResult {
+    data: Py<PyDict>,
+}
+
+crate::impl_frozen_dict_handle!(PyBhCalibrationResult, "BhCalibrationResult");
+
+/// Frozen rich result handle returned by GP objective/LML-and-gradient evaluators
+/// (`exact_gp_lml_and_grad`, `quasiseparable_gp1d_lml_and_grad`, `sparse_gp_objective_and_grad`).
+#[pyclass(
+    frozen,
+    mapping,
+    name = "GpObjectiveGradResult",
+    module = "statoxide.bayes"
+)]
+struct PyGpObjectiveGradResult {
+    data: Py<PyDict>,
+}
+
+crate::impl_frozen_dict_handle!(PyGpObjectiveGradResult, "GpObjectiveGradResult");
 
 /// Fit Bayesian linear-Gaussian regression with fused `so-autodiff` likelihood and NUTS.
 #[pyfunction]
@@ -3691,7 +3834,7 @@ fn bayesian_linear_regression<'py>(
     #[pyo3(from_py_with = extract_f64_no_bool_py)] hdi_prob: f64,
     #[pyo3(from_py_with = extract_u64_no_bool_py)] seed: u64,
     #[pyo3(from_py_with = extract_opt_usize_no_bool_py)] max_rank: Option<usize>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyBayesFitResult> {
     let xh = extract_design_2d(x)?;
     let xref = xh.as_mat_ref()?;
     let yh = Array1F64::extract(y)?;
@@ -3717,7 +3860,7 @@ fn bayesian_linear_regression<'py>(
     let res = py
         .detach(|| so_bayes::bayesian_linear_regression(xref, ys, &cfg))
         .map_err(so_err_to_py)?;
-    preset_result_to_dict(py, res)
+    Ok(PyBayesFitResult::from_dict(preset_result_to_dict(py, res)?))
 }
 
 /// Fit Bayesian logistic regression with fused `so-autodiff` likelihood and NUTS.
@@ -3758,7 +3901,7 @@ fn bayesian_logistic_regression<'py>(
     #[pyo3(from_py_with = extract_f64_no_bool_py)] hdi_prob: f64,
     #[pyo3(from_py_with = extract_u64_no_bool_py)] seed: u64,
     #[pyo3(from_py_with = extract_opt_usize_no_bool_py)] max_rank: Option<usize>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyBayesFitResult> {
     let xh = extract_design_2d(x)?;
     let xref = xh.as_mat_ref()?;
     let yh = Array1F64::extract(y)?;
@@ -3783,7 +3926,7 @@ fn bayesian_logistic_regression<'py>(
     let res = py
         .detach(|| so_bayes::bayesian_logistic_regression(xref, ys, &cfg))
         .map_err(so_err_to_py)?;
-    preset_result_to_dict(py, res)
+    Ok(PyBayesFitResult::from_dict(preset_result_to_dict(py, res)?))
 }
 
 /// Fit the canonical hierarchical Normal-Normal shrinkage model (Eight Schools)
@@ -3827,7 +3970,7 @@ fn fit_hierarchical_normal<'py>(
     mass_matrix: &str,
     #[pyo3(from_py_with = extract_f64_no_bool_py)] hdi_prob: f64,
     #[pyo3(from_py_with = extract_opt_usize_no_bool_py)] max_rank: Option<usize>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyBayesFitResult> {
     let yh = Array1F64::extract(y)?;
     let ys = yh.as_slice()?;
     let sh = Array1F64::extract(sigma)?;
@@ -3853,7 +3996,7 @@ fn fit_hierarchical_normal<'py>(
     let res = py
         .detach(|| so_bayes::fit_hierarchical_normal(ys, ss, &cfg))
         .map_err(so_err_to_py)?;
-    preset_result_to_dict(py, res)
+    Ok(PyBayesFitResult::from_dict(preset_result_to_dict(py, res)?))
 }
 
 /// Build the compiled hierarchical Normal-Normal shrinkage model (Eight Schools)
@@ -3984,23 +4127,23 @@ fn bfmi<'py>(
 /// Compute PSIS-LOO cross-validation directly on a 3D log-likelihood array `(n_chains, n_draws, n_obs)`.
 #[pyfunction]
 #[pyo3(signature = (log_lik_3d,))]
-fn psis_loo<'py>(py: Python<'py>, log_lik_3d: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyDict>> {
+fn psis_loo<'py>(py: Python<'py>, log_lik_3d: &Bound<'py, PyAny>) -> PyResult<PyPsisLooResult> {
     let ll = extract_3d_f64(log_lik_3d)?;
     let res = py
         .detach(|| so_bayes::psis_loo(&ll))
         .map_err(so_err_to_py)?;
-    psis_loo_to_dict(py, res)
+    Ok(PyPsisLooResult::from_dict(psis_loo_to_dict(py, res)?))
 }
 
 /// Apply Pareto-Smoothed Importance Sampling (PSIS) tail smoothing to raw 1D log
-/// importance weights, returning `{"smoothed_log_weights", "pareto_k"}`.
+/// importance weights, returning a frozen `PsisSmoothResult` (`smoothed_log_weights`, `pareto_k`).
 #[pyfunction]
 #[pyo3(signature = (log_weights, r_eff = 1.0))]
 fn psis_smooth_log_weights<'py>(
     py: Python<'py>,
     log_weights: &Bound<'py, PyAny>,
     r_eff: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyPsisSmoothResult> {
     let lh = Array1F64::extract(log_weights)?;
     let ls = lh.as_slice()?;
     let (smoothed, pareto_k) = py
@@ -4009,16 +4152,16 @@ fn psis_smooth_log_weights<'py>(
     let out = PyDict::new(py);
     out.set_item("smoothed_log_weights", vec_f64_to_pyarray1(py, smoothed))?;
     out.set_item("pareto_k", pareto_k)?;
-    Ok(out)
+    Ok(PyPsisSmoothResult::from_dict(out))
 }
 
 /// Compute WAIC directly on a 3D log-likelihood array `(n_chains, n_draws, n_obs)`.
 #[pyfunction]
 #[pyo3(signature = (log_lik_3d,))]
-fn waic<'py>(py: Python<'py>, log_lik_3d: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyDict>> {
+fn waic<'py>(py: Python<'py>, log_lik_3d: &Bound<'py, PyAny>) -> PyResult<PyWaicResult> {
     let ll = extract_3d_f64(log_lik_3d)?;
     let res = py.detach(|| so_bayes::waic(&ll)).map_err(so_err_to_py)?;
-    waic_to_dict(py, res)
+    Ok(PyWaicResult::from_dict(waic_to_dict(py, res)?))
 }
 
 /// Compare candidate Bayesian models via PSIS-LOO and compute optimal model weights
@@ -4034,7 +4177,7 @@ fn compare_models<'py>(
     method: &str,
     n_boot: usize,
     seed: u64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyModelComparisonResult> {
     let w_method = parse_weight_method(method, n_boot, seed)?;
     let mut entries: Vec<(String, Vec<Vec<Vec<f64>>>)> = Vec::new();
 
@@ -4112,20 +4255,20 @@ fn compare_models<'py>(
     let out = PyDict::new(py);
     out.set_item("method", weight_method_label(cmp.method))?;
     out.set_item("rows", rows)?;
-    Ok(out)
+    Ok(PyModelComparisonResult::from_dict(out))
 }
 
 /// Compute the Bayes factor $\text{BF}_{10} = Z_1 / Z_0$ from two log marginal likelihoods.
 #[pyfunction]
 #[pyo3(signature = (log_z_1, log_z_0))]
-fn bayes_factor<'py>(py: Python<'py>, log_z_1: f64, log_z_0: f64) -> PyResult<Bound<'py, PyDict>> {
+fn bayes_factor<'py>(py: Python<'py>, log_z_1: f64, log_z_0: f64) -> PyResult<PyBayesFactorResult> {
     let res: BayesFactorResult = so_bayes::bayes_factor(log_z_1, log_z_0).map_err(so_err_to_py)?;
     let out = PyDict::new(py);
     out.set_item("log_bf_10", res.log_bf_10)?;
     out.set_item("bf_10", res.bf_10)?;
     out.set_item("bf_01", res.bf_01)?;
     out.set_item("evidence", res.evidence)?;
-    Ok(out)
+    Ok(PyBayesFactorResult::from_dict(out))
 }
 
 /// Compute the Savage–Dickey density ratio Bayes factor comparing $H_0: \theta = \theta_0$.
@@ -4136,7 +4279,7 @@ fn savage_dickey_bf<'py>(
     posterior_1d: &Bound<'py, PyAny>,
     prior_density_at_null: f64,
     null_value: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PySavageDickeyResult> {
     let ph = Array1F64::extract(posterior_1d)?;
     let ps = ph.as_slice()?;
     let res: SavageDickeyResult = py
@@ -4151,7 +4294,7 @@ fn savage_dickey_bf<'py>(
     out.set_item("bf_10", res.bf_10)?;
     out.set_item("bf_01", res.bf_01)?;
     out.set_item("log_bf_10", res.log_bf_10)?;
-    Ok(out)
+    Ok(PySavageDickeyResult::from_dict(out))
 }
 
 // ============================================================================
@@ -4834,9 +4977,9 @@ fn eval_marginal_laplace<'py>(
     #[pyo3(from_py_with = extract_usize_no_bool_py)] inner_max_iter: usize,
     #[pyo3(from_py_with = extract_f64_no_bool_py)] inner_grad_tol: f64,
     #[pyo3(from_py_with = extract_f64_no_bool_py)] max_lm_damping: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyMarginalLaplaceEvalResult> {
     if let Ok(fm) = model.cast::<PyBayesFormulaModel>() {
-        return fm.get().eval_marginal_laplace(
+        let out = fm.get().eval_marginal_laplace(
             py,
             theta,
             theta_indices,
@@ -4845,7 +4988,8 @@ fn eval_marginal_laplace<'py>(
             inner_max_iter,
             inner_grad_tol,
             max_lm_damping,
-        );
+        )?;
+        return Ok(PyMarginalLaplaceEvalResult::from_dict(out));
     }
     if let Ok(cm) = model.cast::<PyCompiledModel>() {
         let t_obj = theta_indices.filter(|o| !o.is_none()).ok_or_else(|| {
@@ -4858,7 +5002,7 @@ fn eval_marginal_laplace<'py>(
                 "latent_indices is required when calling eval_marginal_laplace on CompiledModel",
             )
         })?;
-        return cm.get().eval_marginal_laplace(
+        let out = cm.get().eval_marginal_laplace(
             py,
             theta,
             t_obj,
@@ -4867,7 +5011,8 @@ fn eval_marginal_laplace<'py>(
             inner_max_iter,
             inner_grad_tol,
             max_lm_damping,
-        );
+        )?;
+        return Ok(PyMarginalLaplaceEvalResult::from_dict(out));
     }
     Err(PyTypeError::new_err(
         "model must be a CompiledModel or BayesFormulaModel",
@@ -4909,9 +5054,9 @@ fn fit_marginal_laplace<'py>(
     #[pyo3(from_py_with = extract_strict_bool_py)] compute_outer_hessian: bool,
     #[pyo3(from_py_with = extract_f64_no_bool_py)] fd_step: f64,
     #[pyo3(from_py_with = extract_f64_no_bool_py)] max_lm_damping: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyMarginalLaplaceResult> {
     if let Ok(fm) = model.cast::<PyBayesFormulaModel>() {
-        return fm.get().fit_marginal_laplace(
+        let out = fm.get().fit_marginal_laplace(
             py,
             theta_indices,
             latent_indices,
@@ -4924,7 +5069,8 @@ fn fit_marginal_laplace<'py>(
             compute_outer_hessian,
             fd_step,
             max_lm_damping,
-        );
+        )?;
+        return Ok(PyMarginalLaplaceResult::from_dict(out));
     }
     if let Ok(cm) = model.cast::<PyCompiledModel>() {
         let t_obj = theta_indices.filter(|o| !o.is_none()).ok_or_else(|| {
@@ -4937,7 +5083,7 @@ fn fit_marginal_laplace<'py>(
                 "latent_indices is required when calling fit_marginal_laplace on CompiledModel",
             )
         })?;
-        return cm.get().fit_marginal_laplace(
+        let out = cm.get().fit_marginal_laplace(
             py,
             t_obj,
             u_obj,
@@ -4950,7 +5096,8 @@ fn fit_marginal_laplace<'py>(
             compute_outer_hessian,
             fd_step,
             max_lm_damping,
-        );
+        )?;
+        return Ok(PyMarginalLaplaceResult::from_dict(out));
     }
     Err(PyTypeError::new_err(
         "model must be a CompiledModel or BayesFormulaModel",
@@ -5009,7 +5156,7 @@ fn fit_bayes_formula<'py>(
     #[pyo3(from_py_with = extract_f64_no_bool_py)] hdi_prob: f64,
     #[pyo3(from_py_with = extract_u64_no_bool_py)] seed: u64,
     #[pyo3(from_py_with = extract_opt_usize_no_bool_py)] max_rank: Option<usize>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyBayesFitResult> {
     let parsed_mass_matrix = parse_mass_matrix(mass_matrix, max_rank)?;
     if !hdi_prob.is_finite() || !(0.0 < hdi_prob && hdi_prob < 1.0) {
         return Err(PyValueError::new_err(format!(
@@ -5114,7 +5261,7 @@ fn fit_bayes_formula<'py>(
                 .map_err(so_err_to_py)?;
             let d = laplace_result_to_dict(py, res)?;
             d.set_item("model", Py::new(py, fm)?)?;
-            return Ok(d);
+            return Ok(PyBayesFitResult::from_dict(d));
         }
         "marginal_laplace" | "sparse_laplace" => {
             let t_idx = fm.inner.theta_indices().to_vec();
@@ -5132,7 +5279,7 @@ fn fit_bayes_formula<'py>(
                 .map_err(so_err_to_py)?;
             let d = sparse_laplace_result_to_dict(py, res)?;
             d.set_item("model", Py::new(py, fm)?)?;
-            return Ok(d);
+            return Ok(PyBayesFitResult::from_dict(d));
         }
         "advi" => {
             let cfg = AdviConfig {
@@ -5145,7 +5292,7 @@ fn fit_bayes_formula<'py>(
                 .map_err(so_err_to_py)?;
             let d = advi_result_to_dict(py, res)?;
             d.set_item("model", Py::new(py, fm)?)?;
-            return Ok(d);
+            return Ok(PyBayesFitResult::from_dict(d));
         }
         "pathfinder" => {
             let cfg = PathfinderConfig {
@@ -5158,7 +5305,7 @@ fn fit_bayes_formula<'py>(
                 .map_err(so_err_to_py)?;
             let d = pathfinder_result_to_dict(py, res)?;
             d.set_item("model", Py::new(py, fm)?)?;
-            return Ok(d);
+            return Ok(PyBayesFitResult::from_dict(d));
         }
         other => {
             return Err(PyValueError::new_err(format!(
@@ -5166,7 +5313,7 @@ fn fit_bayes_formula<'py>(
             )));
         }
     }
-    Ok(out)
+    Ok(PyBayesFitResult::from_dict(out))
 }
 
 /// Evaluate Simulation-Based Calibration directly from precomputed ranks `(n_sims, n_params)`.
@@ -5179,7 +5326,7 @@ fn sbc_from_ranks<'py>(
     param_names: Option<Vec<String>>,
     #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha: f64,
     #[pyo3(from_py_with = extract_usize_no_bool_py)] max_eval_bins: usize,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PySbcResult> {
     let ranks_2d = extract_2d_usize_no_bool(ranks, "ranks")?;
     let cfg = SbcConfig {
         alpha,
@@ -5189,7 +5336,7 @@ fn sbc_from_ranks<'py>(
     let res = py
         .detach(|| so_bayes::sbc_from_ranks(&ranks_2d, max_rank, param_names, &cfg))
         .map_err(so_err_to_py)?;
-    sbc_result_to_dict(py, res)
+    Ok(PySbcResult::from_dict(sbc_result_to_dict(py, res)?))
 }
 
 /// Evaluate Simulation-Based Calibration from prior draws `(n_sims, n_params)` and
@@ -5217,7 +5364,7 @@ fn sbc_from_draws<'py>(
     #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha: f64,
     #[pyo3(from_py_with = extract_usize_no_bool_py)] max_eval_bins: usize,
     #[pyo3(from_py_with = extract_u64_no_bool_py)] seed: u64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PySbcResult> {
     let prior_2d = extract_2d_f64_no_bool(prior_draws, "prior_draws")?;
     let post_3d = extract_3d_f64_no_bool(posterior_draws, "posterior_draws", true)?;
     let cfg = SbcConfig {
@@ -5230,7 +5377,7 @@ fn sbc_from_draws<'py>(
     let res = py
         .detach(|| so_bayes::sbc_from_draws(&prior_2d, &post_3d, param_names, &cfg))
         .map_err(so_err_to_py)?;
-    sbc_result_to_dict(py, res)
+    Ok(PySbcResult::from_dict(sbc_result_to_dict(py, res)?))
 }
 
 /// Compute PSIS-LOO Probability Integral Transform diagnostics (continuous or randomized discrete).
@@ -5257,7 +5404,7 @@ fn loo_pit<'py>(
     #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha: f64,
     #[pyo3(from_py_with = extract_usize_no_bool_py)] max_eval_bins: usize,
     #[pyo3(from_py_with = extract_u64_no_bool_py)] seed: u64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyLooPitResult> {
     let y_vec = extract_f64_vec_no_bool(y, "y")?;
     let y_rep_3d = extract_3d_f64_no_bool(y_rep, "y_rep", false)?;
     let ll_3d = extract_3d_f64_no_bool(log_lik, "log_lik", false)?;
@@ -5270,7 +5417,7 @@ fn loo_pit<'py>(
     let res = py
         .detach(|| so_bayes::loo_pit(&y_vec, &y_rep_3d, &ll_3d, &cfg))
         .map_err(so_err_to_py)?;
-    loo_pit_result_to_dict(py, res)
+    Ok(PyLooPitResult::from_dict(loo_pit_result_to_dict(py, res)?))
 }
 
 /// Compute continuous-outcome PSIS-LOO PIT diagnostics (Gabry et al. 2019).
@@ -5282,14 +5429,14 @@ fn loo_pit_continuous<'py>(
     y_rep: &Bound<'py, PyAny>,
     log_lik: &Bound<'py, PyAny>,
     #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyLooPitResult> {
     let y_vec = extract_f64_vec_no_bool(y, "y")?;
     let y_rep_3d = extract_3d_f64_no_bool(y_rep, "y_rep", false)?;
     let ll_3d = extract_3d_f64_no_bool(log_lik, "log_lik", false)?;
     let res = py
         .detach(|| so_bayes::loo_pit_continuous(&y_vec, &y_rep_3d, &ll_3d, alpha))
         .map_err(so_err_to_py)?;
-    loo_pit_result_to_dict(py, res)
+    Ok(PyLooPitResult::from_dict(loo_pit_result_to_dict(py, res)?))
 }
 
 /// Compute randomized discrete-outcome PSIS-LOO PIT diagnostics (Czado–Gneiting–Held 2009).
@@ -5302,14 +5449,14 @@ fn loo_pit_discrete<'py>(
     log_lik: &Bound<'py, PyAny>,
     #[pyo3(from_py_with = extract_u64_no_bool_py)] seed: u64,
     #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyLooPitResult> {
     let y_vec = extract_f64_vec_no_bool(y, "y")?;
     let y_rep_3d = extract_3d_f64_no_bool(y_rep, "y_rep", false)?;
     let ll_3d = extract_3d_f64_no_bool(log_lik, "log_lik", false)?;
     let res = py
         .detach(|| so_bayes::loo_pit_discrete(&y_vec, &y_rep_3d, &ll_3d, seed, alpha))
         .map_err(so_err_to_py)?;
-    loo_pit_result_to_dict(py, res)
+    Ok(PyLooPitResult::from_dict(loo_pit_result_to_dict(py, res)?))
 }
 
 /// Compute exact analytical-CDF randomized discrete PSIS-LOO PIT diagnostics.
@@ -5322,14 +5469,14 @@ fn loo_pit_discrete_cdf<'py>(
     log_lik: &Bound<'py, PyAny>,
     #[pyo3(from_py_with = extract_u64_no_bool_py)] seed: u64,
     #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyLooPitResult> {
     let lo_3d = extract_3d_f64_no_bool(cdf_lower, "cdf_lower", false)?;
     let hi_3d = extract_3d_f64_no_bool(cdf_upper, "cdf_upper", false)?;
     let ll_3d = extract_3d_f64_no_bool(log_lik, "log_lik", false)?;
     let res = py
         .detach(|| so_bayes::loo_pit_discrete_cdf(&lo_3d, &hi_3d, &ll_3d, seed, alpha))
         .map_err(so_err_to_py)?;
-    loo_pit_result_to_dict(py, res)
+    Ok(PyLooPitResult::from_dict(loo_pit_result_to_dict(py, res)?))
 }
 
 fn extract_reference_moments_entry(
@@ -5401,7 +5548,7 @@ fn ess_adjusted_bh_test<'py>(
     #[pyo3(from_py_with = extract_f64_no_bool_py)] max_r_hat: f64,
     #[pyo3(from_py_with = extract_f64_no_bool_py)] min_ess: f64,
     param_names: Option<Vec<String>>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyBhCalibrationResult> {
     let cfg = BhCalibrationConfig {
         q,
         max_r_hat,
@@ -5423,7 +5570,9 @@ fn ess_adjusted_bh_test<'py>(
                 )
             })
             .map_err(so_err_to_py)?;
-        return bh_calibration_result_to_dict(py, res);
+        return Ok(PyBhCalibrationResult::from_dict(
+            bh_calibration_result_to_dict(py, res)?,
+        ));
     }
 
     let mut refs = Vec::new();
@@ -5465,7 +5614,9 @@ fn ess_adjusted_bh_test<'py>(
     let res = py
         .detach(|| so_bayes::ess_adjusted_bh_test(cand, &refs, &cfg))
         .map_err(so_err_to_py)?;
-    bh_calibration_result_to_dict(py, res)
+    Ok(PyBhCalibrationResult::from_dict(
+        bh_calibration_result_to_dict(py, res)?,
+    ))
 }
 
 // ============================================================================
@@ -6250,7 +6401,7 @@ fn exact_gp_lml_and_grad<'py>(
     kernel: &PyGpKernel,
     #[pyo3(from_py_with = extract_f64_no_bool_py)] noise_variance: f64,
     #[pyo3(from_py_with = extract_f64_no_bool_py)] jitter: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyGpObjectiveGradResult> {
     let xh = extract_design_2d_no_bool(x, "x")?;
     let xr = xh.as_mat_ref()?;
     let ys = extract_f64_vec_no_bool(y, "y")?;
@@ -6262,7 +6413,7 @@ fn exact_gp_lml_and_grad<'py>(
     out.set_item("log_marginal_likelihood", lml)?;
     out.set_item("grad_log_kernel", vec_f64_to_pyarray1(py, g_k))?;
     out.set_item("grad_log_noise", g_n)?;
-    Ok(out)
+    Ok(PyGpObjectiveGradResult::from_dict(out))
 }
 
 const HSGP_RESULT_KEYS: &[&str] = &[
@@ -6994,7 +7145,7 @@ fn quasiseparable_gp1d_lml_and_grad<'py>(
     y: &Bound<'py, PyAny>,
     kernel: &Bound<'py, PyAny>,
     #[pyo3(from_py_with = extract_f64_no_bool_py)] noise_variance: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyGpObjectiveGradResult> {
     let ts = extract_1d_time_coords(t, "t")?;
     let ys = extract_f64_vec_no_bool(y, "y")?;
     let mk = extract_markov_kernel_opt(Some(kernel))?;
@@ -7007,7 +7158,7 @@ fn quasiseparable_gp1d_lml_and_grad<'py>(
     out.set_item("log_marginal_likelihood", lml)?;
     out.set_item("grad_log_kernel", vec_f64_to_pyarray1(py, g_k))?;
     out.set_item("grad_log_noise", g_n)?;
-    Ok(out)
+    Ok(PyGpObjectiveGradResult::from_dict(out))
 }
 
 const SPARSE_GP_RESULT_KEYS: &[&str] = &[
@@ -7333,7 +7484,7 @@ fn sparse_gp_objective_and_grad<'py>(
     #[pyo3(from_py_with = extract_f64_no_bool_py)] noise_variance: f64,
     method: &str,
     #[pyo3(from_py_with = extract_f64_no_bool_py)] jitter: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyGpObjectiveGradResult> {
     let xh = extract_design_2d_no_bool(x, "x")?;
     let zh = extract_design_2d_no_bool(z, "z")?;
     let xr = xh.as_mat_ref()?;
@@ -7355,7 +7506,7 @@ fn sparse_gp_objective_and_grad<'py>(
         "grad_inducing",
         mat_to_pyarray2(py, res.grad_inducing.as_ref())?,
     )?;
-    Ok(out)
+    Ok(PyGpObjectiveGradResult::from_dict(out))
 }
 
 // ============================================================================
@@ -10065,6 +10216,20 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_class::<PyOdeAdjointResult>()?;
     // Track 4 Slice 4D-2 BART classes
     sub.add_class::<PyBartResult>()?;
+    // Track 5C frozen rich result handles
+    sub.add_class::<PyBayesFitResult>()?;
+    sub.add_class::<PyPsisLooResult>()?;
+    sub.add_class::<PyPsisSmoothResult>()?;
+    sub.add_class::<PyWaicResult>()?;
+    sub.add_class::<PyModelComparisonResult>()?;
+    sub.add_class::<PyBayesFactorResult>()?;
+    sub.add_class::<PySavageDickeyResult>()?;
+    sub.add_class::<PyMarginalLaplaceEvalResult>()?;
+    sub.add_class::<PyMarginalLaplaceResult>()?;
+    sub.add_class::<PySbcResult>()?;
+    sub.add_class::<PyLooPitResult>()?;
+    sub.add_class::<PyBhCalibrationResult>()?;
+    sub.add_class::<PyGpObjectiveGradResult>()?;
     // Module-level MCMC, Sparse Laplace & Formula PPL entrypoints
     sub.add_function(wrap_pyfunction!(sample_walnuts, &sub)?)?;
     sub.add_function(wrap_pyfunction!(sample_mclmc, &sub)?)?;

@@ -140,6 +140,7 @@ fn rlib_fingerprint(rlib_path: &Path, krate: &str, profile_dir: &Path) -> Option
 /// Locate exact `.rlib` paths and all `dependency` search directories matching the
 /// running test binary across both classic (`target/<profile>/deps`) and per-unit
 /// (`target/<profile>/build/<pkg>/<hash>/out`) Cargo layouts.
+#[allow(clippy::expect_used, reason = "test harness helper")]
 pub(crate) fn discover_kernel_rlibs() -> (Vec<PathBuf>, HashMap<String, PathBuf>) {
     ensure_kernel_crates_linked();
     let exe = std::env::current_exe().expect("current test executable path");

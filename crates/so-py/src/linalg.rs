@@ -27,6 +27,61 @@ use crate::result_common::{
 };
 use crate::so_err_to_py;
 
+/// Frozen rich result handle returned by `col_piv_qr_ls`.
+#[pyclass(frozen, mapping, name = "QrLsResult", module = "statoxide.linalg")]
+struct PyQrLsResult {
+    data: Py<PyDict>,
+}
+
+crate::impl_frozen_dict_handle!(PyQrLsResult, "QrLsResult");
+
+/// Frozen rich result handle returned by `factor_equilibrated_qr_mat`.
+#[pyclass(
+    frozen,
+    mapping,
+    name = "EquilibratedQrResult",
+    module = "statoxide.linalg"
+)]
+struct PyEquilibratedQrResult {
+    data: Py<PyDict>,
+}
+
+crate::impl_frozen_dict_handle!(PyEquilibratedQrResult, "EquilibratedQrResult");
+
+/// Frozen rich result handle returned by `cholesky_with_jitter`.
+#[pyclass(
+    frozen,
+    mapping,
+    name = "CholeskyJitterResult",
+    module = "statoxide.linalg"
+)]
+struct PyCholeskyJitterResult {
+    data: Py<PyDict>,
+}
+
+crate::impl_frozen_dict_handle!(PyCholeskyJitterResult, "CholeskyJitterResult");
+
+/// Frozen rich result handle returned by `svd`.
+#[pyclass(frozen, mapping, name = "SvdResult", module = "statoxide.linalg")]
+struct PySvdResult {
+    data: Py<PyDict>,
+}
+
+crate::impl_frozen_dict_handle!(PySvdResult, "SvdResult");
+
+/// Frozen rich result handle returned by `hdfe_demean`.
+#[pyclass(
+    frozen,
+    mapping,
+    name = "HdfeDemeanResult",
+    module = "statoxide.linalg"
+)]
+struct PyHdfeDemeanResult {
+    data: Py<PyDict>,
+}
+
+crate::impl_frozen_dict_handle!(PyHdfeDemeanResult, "HdfeDemeanResult");
+
 /// Column-pivoted QR least-squares solve returning `beta`, `rank`, `hat_diag`,
 /// `xtx_pinv`, and `pivot_order`.
 #[pyfunction]
@@ -36,7 +91,7 @@ fn col_piv_qr_ls<'py>(
     x: &Bound<'py, PyAny>,
     y: &Bound<'py, PyAny>,
     tol: Option<f64>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyQrLsResult> {
     let x_holder = Array2F64::extract(x)?;
     let y_holder = Array1F64::extract(y)?;
     let x_ref = x_holder.as_mat_ref()?;
@@ -60,7 +115,7 @@ fn col_piv_qr_ls<'py>(
     out.set_item("hat_diag", vec_f64_to_pyarray1(py, hat_diag))?;
     out.set_item("xtx_pinv", mat_to_pyarray2(py, xtx_pinv.as_ref())?)?;
     out.set_item("pivot_order", pivot_order)?;
-    Ok(out)
+    Ok(PyQrLsResult::from_dict(out))
 }
 
 /// Moore-Penrose pseudoinverse via thin SVD.
@@ -192,7 +247,7 @@ fn hdfe_demean<'py>(
     drop_singletons: bool,
     tol: f64,
     max_iter: usize,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyHdfeDemeanResult> {
     let col_vecs: Vec<Vec<f64>> =
         if cols.is_instance_of::<PyList>() || cols.is_instance_of::<PyTuple>() {
             let mut list = Vec::new();
@@ -279,7 +334,7 @@ fn hdfe_demean<'py>(
     out.set_item("group_counts", result.info.group_counts)?;
     out.set_item("iterations", result.iterations)?;
     out.set_item("max_residual", result.max_residual)?;
-    Ok(out)
+    Ok(PyHdfeDemeanResult::from_dict(out))
 }
 
 /// Solve a square linear system $A x = b$ (1D or 2D RHS) via partial-pivoting LU factorization.
@@ -381,9 +436,9 @@ fn cholesky_inverse<'py>(
     mat_to_pyarray2(py, inv.as_ref())
 }
 
-/// Thin Singular Value Decomposition returning `{"u": U, "s": s, "vt": V^T}`.
+/// Thin Singular Value Decomposition returning a frozen `SvdResult` (`u`, `s`, `vt`).
 #[pyfunction]
-fn svd<'py>(py: Python<'py>, a: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyDict>> {
+fn svd<'py>(py: Python<'py>, a: &Bound<'py, PyAny>) -> PyResult<PySvdResult> {
     let a_holder = Array2F64::extract(a)?;
     let a_ref = a_holder.as_mat_ref()?;
     let factor = py
@@ -396,7 +451,7 @@ fn svd<'py>(py: Python<'py>, a: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyDic
         vec_f64_to_pyarray1(py, factor.singular_values().to_vec()),
     )?;
     out.set_item("vt", mat_to_pyarray2(py, factor.v().transpose())?)?;
-    Ok(out)
+    Ok(PySvdResult::from_dict(out))
 }
 
 /// Minimum-norm least-squares solution $x = A^+ b$ via thin SVD.
@@ -909,14 +964,14 @@ fn low_rank_plus_diag_quad_form(
 }
 
 /// Cholesky factorization with adaptive diagonal jitter (`1e-12` through `1e-6` of the max
-/// diagonal, floored by `scale_floor`), returning `{"lower": L, "log_det": ln|A + jitter*I|}`.
+/// diagonal, floored by `scale_floor`), returning a frozen `CholeskyJitterResult` (`lower`, `log_det`).
 #[pyfunction]
 #[pyo3(signature = (a, scale_floor = 0.0))]
 fn cholesky_with_jitter<'py>(
     py: Python<'py>,
     a: &Bound<'py, PyAny>,
     scale_floor: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyCholeskyJitterResult> {
     let a_holder = Array2F64::extract(a)?;
     let a_ref = a_holder.as_mat_ref()?;
     let chol = py
@@ -925,7 +980,7 @@ fn cholesky_with_jitter<'py>(
     let out = PyDict::new(py);
     out.set_item("lower", mat_to_pyarray2(py, chol.lower_factor())?)?;
     out.set_item("log_det", chol.log_det())?;
-    Ok(out)
+    Ok(PyCholeskyJitterResult::from_dict(out))
 }
 
 /// Column-equilibrated QR factorization returning `rank`, `pivot_order`, power-of-two
@@ -936,7 +991,7 @@ fn factor_equilibrated_qr_mat<'py>(
     py: Python<'py>,
     a: &Bound<'py, PyAny>,
     rel_tol_rows: Option<usize>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyEquilibratedQrResult> {
     let a_holder = Array2F64::extract(a)?;
     let a_ref = a_holder.as_mat_ref()?;
     let tol_rows = rel_tol_rows.unwrap_or_else(|| a_ref.nrows());
@@ -949,7 +1004,7 @@ fn factor_equilibrated_qr_mat<'py>(
     out.set_item("scales", vec_f64_to_pyarray1(py, scales))?;
     out.set_item("is_zero", vec_bool_to_pyarray1(py, is_zero))?;
     out.set_item("a_equilibrated", mat_to_pyarray2(py, a_eq.as_ref())?)?;
-    Ok(out)
+    Ok(PyEquilibratedQrResult::from_dict(out))
 }
 
 /// Compute the symmetric Gram matrix $X^\top X$.
@@ -1157,6 +1212,11 @@ fn psd_pinv<'py>(
 /// Register the `linalg` submodule on `parent`.
 pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult<()> {
     let sub = PyModule::new(py, "linalg")?;
+    sub.add_class::<PyQrLsResult>()?;
+    sub.add_class::<PyEquilibratedQrResult>()?;
+    sub.add_class::<PyCholeskyJitterResult>()?;
+    sub.add_class::<PySvdResult>()?;
+    sub.add_class::<PyHdfeDemeanResult>()?;
     sub.add_function(wrap_pyfunction!(col_piv_qr_ls, &sub)?)?;
     sub.add_function(wrap_pyfunction!(factor_equilibrated_qr_mat, &sub)?)?;
     sub.add_function(wrap_pyfunction!(lu_solve, &sub)?)?;

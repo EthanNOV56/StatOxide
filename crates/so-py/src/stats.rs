@@ -55,12 +55,12 @@ use crate::numpy_bridge::{
     vec_i64_to_pyarray1, vec_usize_to_pyarray1,
 };
 use crate::result_common::{
-    PyReadonlyMapping, PySummaryTable, extract_array1_f64_no_bool, extract_design_2d_no_bool,
-    extract_f64_no_bool_py, extract_f64_vec_no_bool, extract_opt_f64_no_bool_py,
-    extract_opt_usize_no_bool_py, extract_strict_bool_py, extract_u64_no_bool_py,
-    extract_usize_no_bool_py, extract_usize_vec_no_bool, is_py_or_np_bool, mapping_contains,
-    mapping_get, mapping_getitem, mapping_items, mapping_iter, mapping_keys, mapping_len,
-    mapping_values,
+    PyHypothesisTestResult, PyReadonlyMapping, PySummaryTable, define_frozen_mapping_handle,
+    extract_array1_f64_no_bool, extract_design_2d_no_bool, extract_f64_no_bool_py,
+    extract_f64_vec_no_bool, extract_opt_f64_no_bool_py, extract_opt_usize_no_bool_py,
+    extract_strict_bool_py, extract_u64_no_bool_py, extract_usize_no_bool_py,
+    extract_usize_vec_no_bool, is_py_or_np_bool, mapping_contains, mapping_get, mapping_getitem,
+    mapping_items, mapping_iter, mapping_keys, mapping_len, mapping_values,
 };
 use crate::{conf_int_to_dict, conf_ints_to_pylist, hypothesis_test_to_dict, so_err_to_py};
 
@@ -829,12 +829,176 @@ fn resolve_one_sample_cdf(
 }
 
 // ============================================================================
+// 0. Frozen read-only Mapping rich handles for legacy stats endpoints (Track 5C)
+// ============================================================================
+
+define_frozen_mapping_handle!(
+    PyDescribeResult,
+    name = "DescribeResult",
+    module = "statoxide.stats",
+    doc = "Frozen rich result handle returned by `describe`.",
+);
+
+define_frozen_mapping_handle!(
+    PyChi2ContingencyResult,
+    name = "Chi2ContingencyResult",
+    module = "statoxide.stats",
+    doc = "Frozen rich result handle returned by `chi2_contingency`.",
+);
+
+define_frozen_mapping_handle!(
+    PyMultipleTestingResult,
+    name = "MultipleTestingResult",
+    module = "statoxide.stats",
+    doc = "Frozen rich result handle returned by `adjust_pvalues`.",
+);
+
+define_frozen_mapping_handle!(
+    PyKdeResult,
+    name = "KdeResult",
+    module = "statoxide.stats",
+    doc = "Frozen rich result handle returned by `kde1d_eval` and `kde_nd_eval`.",
+);
+
+define_frozen_mapping_handle!(
+    PyBootstrapResult,
+    name = "BootstrapResult",
+    module = "statoxide.stats",
+    doc = "Frozen rich result handle returned by `bootstrap_mean_ci`.",
+);
+
+define_frozen_mapping_handle!(
+    PyJackknifeResult,
+    name = "JackknifeResult",
+    module = "statoxide.stats",
+    doc = "Frozen rich result handle returned by `jackknife_mean`.",
+);
+
+define_frozen_mapping_handle!(
+    PyCupedResult,
+    name = "CupedResult",
+    module = "statoxide.stats",
+    doc = "Frozen rich result handle returned by `cuped_ab_test` and `cupac_lin_ab_test`.",
+);
+
+define_frozen_mapping_handle!(
+    PyRatioMetricResult,
+    name = "RatioMetricResult",
+    module = "statoxide.stats",
+    doc = "Frozen rich result handle returned by `ratio_metric_ab_test`.",
+);
+
+define_frozen_mapping_handle!(
+    PyMsprtResult,
+    name = "MsprtResult",
+    module = "statoxide.stats",
+    doc = "Frozen rich result handle returned by `msprt_normal`.",
+);
+
+define_frozen_mapping_handle!(
+    PyConformalIntervalsResult,
+    name = "ConformalIntervalsResult",
+    module = "statoxide.stats",
+    doc = "Frozen rich result handle returned by conformal regression interval endpoints.",
+);
+
+define_frozen_mapping_handle!(
+    PyApsResult,
+    name = "ApsResult",
+    module = "statoxide.stats",
+    doc = "Frozen rich result handle returned by `adaptive_prediction_sets` and `raps_prediction_sets`.",
+);
+
+define_frozen_mapping_handle!(
+    PyEcdfResult,
+    name = "EcdfResult",
+    module = "statoxide.stats",
+    doc = "Frozen rich result handle returned by `ecdf`.",
+);
+
+define_frozen_mapping_handle!(
+    PyLogRankSampleSizeResult,
+    name = "LogRankSampleSizeResult",
+    module = "statoxide.stats",
+    doc = "Frozen rich result handle returned by `sample_size_log_rank`.",
+);
+
+define_frozen_mapping_handle!(
+    PyAndersonKsampResult,
+    name = "AndersonKsampResult",
+    module = "statoxide.stats",
+    doc = "Frozen rich result handle returned by `anderson_ksamp`.",
+);
+
+define_frozen_mapping_handle!(
+    PyDunnettTestResult,
+    name = "DunnettTestResult",
+    module = "statoxide.stats",
+    doc = "Frozen rich result handle returned by `dunnett_test`.",
+);
+
+define_frozen_mapping_handle!(
+    PyPowerTransformResult,
+    name = "PowerTransformResult",
+    module = "statoxide.stats",
+    doc = "Frozen rich result handle returned by `boxcox_transform` and `yeojohnson_transform`.",
+);
+
+define_frozen_mapping_handle!(
+    PyOddsRatioResult,
+    name = "OddsRatioResult",
+    module = "statoxide.stats",
+    doc = "Frozen rich result handle returned by `odds_ratio_2x2`.",
+);
+
+define_frozen_mapping_handle!(
+    PyRelativeRiskResult,
+    name = "RelativeRiskResult",
+    module = "statoxide.stats",
+    doc = "Frozen rich result handle returned by `relative_risk_2x2`.",
+);
+
+define_frozen_mapping_handle!(
+    PyConfIntResult,
+    name = "ConfIntResult",
+    module = "statoxide.stats",
+    doc = "Frozen rich result handle returned by `proportion_confint`.",
+);
+
+define_frozen_mapping_handle!(
+    PyTostResult,
+    name = "TostResult",
+    module = "statoxide.stats",
+    doc = "Frozen rich result handle returned by TOST equivalence testing endpoints.",
+);
+
+define_frozen_mapping_handle!(
+    PyKappaResult,
+    name = "KappaResult",
+    module = "statoxide.stats",
+    doc = "Frozen rich result handle returned by `cohens_kappa` and `fleiss_kappa`.",
+);
+
+define_frozen_mapping_handle!(
+    PyMetaAnalysisResult,
+    name = "MetaAnalysisResult",
+    module = "statoxide.stats",
+    doc = "Frozen rich result handle returned by `meta_analysis`.",
+);
+
+define_frozen_mapping_handle!(
+    PyOls1dResult,
+    name = "Ols1dResult",
+    module = "statoxide.stats",
+    doc = "Frozen rich result handle returned by `ols_1d` and `wls_1d`.",
+);
+// ============================================================================
 // 1. Descriptive & robust statistics
 // ============================================================================
 
 /// Compute comprehensive univariate descriptive summary statistics.
 #[pyfunction]
-fn describe<'py>(py: Python<'py>, x: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyDict>> {
+fn describe(py: Python<'_>, x: &Bound<'_, PyAny>) -> PyResult<PyDescribeResult> {
     let x_holder = Array1F64::extract(x)?;
     let x_slice = x_holder.as_slice()?;
     let res = py
@@ -854,7 +1018,7 @@ fn describe<'py>(py: Python<'py>, x: &Bound<'py, PyAny>) -> PyResult<Bound<'py, 
     out.set_item("mad", res.mad)?;
     out.set_item("skewness", res.skewness)?;
     out.set_item("kurtosis", res.kurtosis)?;
-    Ok(out)
+    Ok(PyDescribeResult::from_dict(out))
 }
 
 /// Compute Hyndman-Fan sample quantile(s) (`r1`..`r9`) for scalar or 1D array `q`.
@@ -948,12 +1112,12 @@ fn huber_location(
 /// Pearson product-moment correlation test with exact Student-t p-value and Fisher-z 95% CI.
 #[pyfunction]
 #[pyo3(signature = (x, y, alternative = "two-sided"))]
-fn pearson_r<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    y: &Bound<'py, PyAny>,
+fn pearson_r(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
     alternative: &str,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyHypothesisTestResult> {
     let xh = Array1F64::extract(x)?;
     let yh = Array1F64::extract(y)?;
     let xs = xh.as_slice()?;
@@ -962,18 +1126,18 @@ fn pearson_r<'py>(
     let res = py
         .detach(|| so_stats::pearson_r(xs, ys, alt))
         .map_err(so_err_to_py)?;
-    hypothesis_test_to_dict(py, res)
+    Ok(PyHypothesisTestResult::new(res))
 }
 
 /// Spearman rank correlation test with average-tie ranking.
 #[pyfunction]
 #[pyo3(signature = (x, y, alternative = "two-sided"))]
-fn spearman_r<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    y: &Bound<'py, PyAny>,
+fn spearman_r(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
     alternative: &str,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyHypothesisTestResult> {
     let xh = Array1F64::extract(x)?;
     let yh = Array1F64::extract(y)?;
     let xs = xh.as_slice()?;
@@ -982,19 +1146,19 @@ fn spearman_r<'py>(
     let res = py
         .detach(|| so_stats::spearman_r(xs, ys, alt))
         .map_err(so_err_to_py)?;
-    hypothesis_test_to_dict(py, res)
+    Ok(PyHypothesisTestResult::new(res))
 }
 
 /// Knight's O(n log n) Kendall tau correlation test (`a`, `b`, or `c`).
 #[pyfunction]
 #[pyo3(signature = (x, y, variant = "b", alternative = "two-sided"))]
-fn kendall_tau<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    y: &Bound<'py, PyAny>,
+fn kendall_tau(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
     variant: &str,
     alternative: &str,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyHypothesisTestResult> {
     let xh = Array1F64::extract(x)?;
     let yh = Array1F64::extract(y)?;
     let xs = xh.as_slice()?;
@@ -1004,7 +1168,7 @@ fn kendall_tau<'py>(
     let res = py
         .detach(|| so_stats::kendall_tau(xs, ys, kv, alt))
         .map_err(so_err_to_py)?;
-    hypothesis_test_to_dict(py, res)
+    Ok(PyHypothesisTestResult::new(res))
 }
 
 /// Szekely-Rizzo biased sample distance correlation.
@@ -1062,31 +1226,31 @@ fn hsic(
 /// One-sample Student's t-test.
 #[pyfunction]
 #[pyo3(signature = (x, popmean = 0.0, alternative = "two-sided"))]
-fn t_test_1samp<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
+fn t_test_1samp(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
     popmean: f64,
     alternative: &str,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyHypothesisTestResult> {
     let xh = Array1F64::extract(x)?;
     let xs = xh.as_slice()?;
     let alt = parse_alternative(alternative)?;
     let res = py
         .detach(|| so_stats::t_test_1samp(xs, popmean, alt))
         .map_err(so_err_to_py)?;
-    hypothesis_test_to_dict(py, res)
+    Ok(PyHypothesisTestResult::new(res))
 }
 
 /// Two-sample independent t-test (Student if `equal_var=True`, Welch if `False`).
 #[pyfunction]
 #[pyo3(signature = (x, y, equal_var = true, alternative = "two-sided"))]
-fn t_test_ind<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    y: &Bound<'py, PyAny>,
+fn t_test_ind(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
     equal_var: bool,
     alternative: &str,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyHypothesisTestResult> {
     let xh = Array1F64::extract(x)?;
     let yh = Array1F64::extract(y)?;
     let xs = xh.as_slice()?;
@@ -1095,18 +1259,18 @@ fn t_test_ind<'py>(
     let res = py
         .detach(|| so_stats::t_test_ind(xs, ys, equal_var, alt))
         .map_err(so_err_to_py)?;
-    hypothesis_test_to_dict(py, res)
+    Ok(PyHypothesisTestResult::new(res))
 }
 
 /// Paired-sample Student's t-test.
 #[pyfunction]
 #[pyo3(signature = (x, y, alternative = "two-sided"))]
-fn t_test_rel<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    y: &Bound<'py, PyAny>,
+fn t_test_rel(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
     alternative: &str,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyHypothesisTestResult> {
     let xh = Array1F64::extract(x)?;
     let yh = Array1F64::extract(y)?;
     let xs = xh.as_slice()?;
@@ -1115,18 +1279,18 @@ fn t_test_rel<'py>(
     let res = py
         .detach(|| so_stats::t_test_rel(xs, ys, alt))
         .map_err(so_err_to_py)?;
-    hypothesis_test_to_dict(py, res)
+    Ok(PyHypothesisTestResult::new(res))
 }
 
 /// Levene / Brown-Forsythe test for homogeneity of variances.
 #[pyfunction]
 #[pyo3(signature = (groups, center = "median", proportiontocut = 0.05))]
-fn levene_test<'py>(
-    py: Python<'py>,
-    groups: &Bound<'py, PyAny>,
+fn levene_test(
+    py: Python<'_>,
+    groups: &Bound<'_, PyAny>,
     center: &str,
     proportiontocut: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyHypothesisTestResult> {
     let holders = extract_groups(groups)?;
     let slices: Vec<&[f64]> = holders
         .iter()
@@ -1136,12 +1300,12 @@ fn levene_test<'py>(
     let res = py
         .detach(|| so_stats::levene_test(&slices, lc))
         .map_err(so_err_to_py)?;
-    hypothesis_test_to_dict(py, res)
+    Ok(PyHypothesisTestResult::new(res))
 }
 
 /// Bartlett's test for homogeneity of variances across groups.
 #[pyfunction]
-fn bartlett_test<'py>(py: Python<'py>, groups: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyDict>> {
+fn bartlett_test(py: Python<'_>, groups: &Bound<'_, PyAny>) -> PyResult<PyHypothesisTestResult> {
     let holders = extract_groups(groups)?;
     let slices: Vec<&[f64]> = holders
         .iter()
@@ -1150,66 +1314,66 @@ fn bartlett_test<'py>(py: Python<'py>, groups: &Bound<'py, PyAny>) -> PyResult<B
     let res = py
         .detach(|| so_stats::bartlett_test(&slices))
         .map_err(so_err_to_py)?;
-    hypothesis_test_to_dict(py, res)
+    Ok(PyHypothesisTestResult::new(res))
 }
 
 /// Royston AS R94 Shapiro-Wilk normality test (`3 <= n <= 5000`).
 #[pyfunction]
-fn shapiro_wilk<'py>(py: Python<'py>, x: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyDict>> {
+fn shapiro_wilk(py: Python<'_>, x: &Bound<'_, PyAny>) -> PyResult<PyHypothesisTestResult> {
     let xh = Array1F64::extract(x)?;
     let xs = xh.as_slice()?;
     let res = py
         .detach(|| so_stats::shapiro_wilk(xs))
         .map_err(so_err_to_py)?;
-    hypothesis_test_to_dict(py, res)
+    Ok(PyHypothesisTestResult::new(res))
 }
 
 /// Jarque-Bera goodness-of-fit test for normality.
 #[pyfunction]
-fn jarque_bera<'py>(py: Python<'py>, x: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyDict>> {
+fn jarque_bera(py: Python<'_>, x: &Bound<'_, PyAny>) -> PyResult<PyHypothesisTestResult> {
     let xh = Array1F64::extract(x)?;
     let xs = xh.as_slice()?;
     let res = py
         .detach(|| so_stats::jarque_bera(xs))
         .map_err(so_err_to_py)?;
-    hypothesis_test_to_dict(py, res)
+    Ok(PyHypothesisTestResult::new(res))
 }
 
 /// D'Agostino-Pearson omnibus K^2 normality test.
 #[pyfunction]
-fn dagostino_pearson<'py>(py: Python<'py>, x: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyDict>> {
+fn dagostino_pearson(py: Python<'_>, x: &Bound<'_, PyAny>) -> PyResult<PyHypothesisTestResult> {
     let xh = Array1F64::extract(x)?;
     let xs = xh.as_slice()?;
     let res = py
         .detach(|| so_stats::dagostino_pearson(xs))
         .map_err(so_err_to_py)?;
-    hypothesis_test_to_dict(py, res)
+    Ok(PyHypothesisTestResult::new(res))
 }
 
 /// Stephens Anderson-Darling test for composite normality.
 #[pyfunction]
-fn anderson_darling_normal<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-) -> PyResult<Bound<'py, PyDict>> {
+fn anderson_darling_normal(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+) -> PyResult<PyHypothesisTestResult> {
     let xh = Array1F64::extract(x)?;
     let xs = xh.as_slice()?;
     let res = py
         .detach(|| so_stats::anderson_darling_normal(xs))
         .map_err(so_err_to_py)?;
-    hypothesis_test_to_dict(py, res)
+    Ok(PyHypothesisTestResult::new(res))
 }
 
 /// One-sample Kolmogorov-Smirnov test against Normal(mu, sigma).
 #[pyfunction]
 #[pyo3(signature = (x, mu = 0.0, sigma = 1.0, alternative = "two-sided"))]
-fn ks_1samp_normal<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
+fn ks_1samp_normal(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
     mu: f64,
     sigma: f64,
     alternative: &str,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyHypothesisTestResult> {
     let xh = Array1F64::extract(x)?;
     let xs = xh.as_slice()?;
     let alt = parse_alternative(alternative)?;
@@ -1217,18 +1381,18 @@ fn ks_1samp_normal<'py>(
     let res = py
         .detach(|| so_stats::ks_1samp(xs, |v| norm.cdf(v), alt))
         .map_err(so_err_to_py)?;
-    hypothesis_test_to_dict(py, res)
+    Ok(PyHypothesisTestResult::new(res))
 }
 
 /// Two-sample Kolmogorov-Smirnov test.
 #[pyfunction]
 #[pyo3(signature = (x, y, alternative = "two-sided"))]
-fn ks_2samp<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    y: &Bound<'py, PyAny>,
+fn ks_2samp(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
     alternative: &str,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyHypothesisTestResult> {
     let xh = Array1F64::extract(x)?;
     let yh = Array1F64::extract(y)?;
     let xs = xh.as_slice()?;
@@ -1237,16 +1401,16 @@ fn ks_2samp<'py>(
     let res = py
         .detach(|| so_stats::ks_2samp(xs, ys, alt))
         .map_err(so_err_to_py)?;
-    hypothesis_test_to_dict(py, res)
+    Ok(PyHypothesisTestResult::new(res))
 }
 
 /// Two-sample Cramer-von Mises goodness-of-fit test.
 #[pyfunction]
-fn cramer_von_mises_2samp<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    y: &Bound<'py, PyAny>,
-) -> PyResult<Bound<'py, PyDict>> {
+fn cramer_von_mises_2samp(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
+) -> PyResult<PyHypothesisTestResult> {
     let xh = Array1F64::extract(x)?;
     let yh = Array1F64::extract(y)?;
     let xs = xh.as_slice()?;
@@ -1254,12 +1418,12 @@ fn cramer_von_mises_2samp<'py>(
     let res = py
         .detach(|| so_stats::cramer_von_mises_2samp(xs, ys))
         .map_err(so_err_to_py)?;
-    hypothesis_test_to_dict(py, res)
+    Ok(PyHypothesisTestResult::new(res))
 }
 
 /// One-way classical ANOVA F-test.
 #[pyfunction]
-fn anova_oneway<'py>(py: Python<'py>, groups: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyDict>> {
+fn anova_oneway(py: Python<'_>, groups: &Bound<'_, PyAny>) -> PyResult<PyHypothesisTestResult> {
     let holders = extract_groups(groups)?;
     let slices: Vec<&[f64]> = holders
         .iter()
@@ -1268,12 +1432,12 @@ fn anova_oneway<'py>(py: Python<'py>, groups: &Bound<'py, PyAny>) -> PyResult<Bo
     let res = py
         .detach(|| so_stats::anova_oneway(&slices))
         .map_err(so_err_to_py)?;
-    hypothesis_test_to_dict(py, res)
+    Ok(PyHypothesisTestResult::new(res))
 }
 
 /// Welch's unequal-variance one-way ANOVA test.
 #[pyfunction]
-fn welch_anova<'py>(py: Python<'py>, groups: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyDict>> {
+fn welch_anova(py: Python<'_>, groups: &Bound<'_, PyAny>) -> PyResult<PyHypothesisTestResult> {
     let holders = extract_groups(groups)?;
     let slices: Vec<&[f64]> = holders
         .iter()
@@ -1282,7 +1446,7 @@ fn welch_anova<'py>(py: Python<'py>, groups: &Bound<'py, PyAny>) -> PyResult<Bou
     let res = py
         .detach(|| so_stats::welch_anova(&slices))
         .map_err(so_err_to_py)?;
-    hypothesis_test_to_dict(py, res)
+    Ok(PyHypothesisTestResult::new(res))
 }
 
 /// Tukey-Kramer Honestly Significant Difference (HSD) pairwise post-hoc comparisons.
@@ -1330,13 +1494,13 @@ fn games_howell<'py>(
 /// Mann-Whitney U (Wilcoxon rank-sum) two-sample test.
 #[pyfunction]
 #[pyo3(signature = (x, y, alternative = "two-sided", continuity = true))]
-fn mann_whitney_u<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    y: &Bound<'py, PyAny>,
+fn mann_whitney_u(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
     alternative: &str,
     continuity: bool,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyHypothesisTestResult> {
     let xh = Array1F64::extract(x)?;
     let yh = Array1F64::extract(y)?;
     let xs = xh.as_slice()?;
@@ -1345,20 +1509,20 @@ fn mann_whitney_u<'py>(
     let res = py
         .detach(|| so_stats::mann_whitney_u(xs, ys, alt, continuity))
         .map_err(so_err_to_py)?;
-    hypothesis_test_to_dict(py, res)
+    Ok(PyHypothesisTestResult::new(res))
 }
 
 /// Wilcoxon signed-rank test (`wilcox` or `pratt` zero handling).
 #[pyfunction]
 #[pyo3(signature = (x, y = None, alternative = "two-sided", zero_method = "wilcox", continuity = false))]
-fn wilcoxon_signed_rank<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    y: Option<&Bound<'py, PyAny>>,
+fn wilcoxon_signed_rank(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: Option<&Bound<'_, PyAny>>,
     alternative: &str,
     zero_method: &str,
     continuity: bool,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyHypothesisTestResult> {
     let xh = Array1F64::extract(x)?;
     let yh = match y {
         Some(yv) => Some(Array1F64::extract(yv)?),
@@ -1374,15 +1538,12 @@ fn wilcoxon_signed_rank<'py>(
     let res = py
         .detach(|| so_stats::wilcoxon_signed_rank(xs, ys, alt, zm, continuity))
         .map_err(so_err_to_py)?;
-    hypothesis_test_to_dict(py, res)
+    Ok(PyHypothesisTestResult::new(res))
 }
 
 /// Kruskal-Wallis H-test across two or more independent groups.
 #[pyfunction]
-fn kruskal_wallis<'py>(
-    py: Python<'py>,
-    groups: &Bound<'py, PyAny>,
-) -> PyResult<Bound<'py, PyDict>> {
+fn kruskal_wallis(py: Python<'_>, groups: &Bound<'_, PyAny>) -> PyResult<PyHypothesisTestResult> {
     let holders = extract_groups(groups)?;
     let slices: Vec<&[f64]> = holders
         .iter()
@@ -1391,29 +1552,29 @@ fn kruskal_wallis<'py>(
     let res = py
         .detach(|| so_stats::kruskal_wallis(&slices))
         .map_err(so_err_to_py)?;
-    hypothesis_test_to_dict(py, res)
+    Ok(PyHypothesisTestResult::new(res))
 }
 
 /// Friedman chi-squared test for repeated measures (`blocks` has shape `(n_blocks, n_treatments)`).
 #[pyfunction]
-fn friedman_test<'py>(py: Python<'py>, blocks: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyDict>> {
+fn friedman_test(py: Python<'_>, blocks: &Bound<'_, PyAny>) -> PyResult<PyHypothesisTestResult> {
     let bh = Array2F64::extract(blocks)?;
     let bref = bh.as_mat_ref()?;
     let res = py
         .detach(|| so_stats::friedman_test(bref))
         .map_err(so_err_to_py)?;
-    hypothesis_test_to_dict(py, res)
+    Ok(PyHypothesisTestResult::new(res))
 }
 
 /// Brunner-Munzel nonparametric stochastic-equality test.
 #[pyfunction]
 #[pyo3(signature = (x, y, alternative = "two-sided"))]
-fn brunner_munzel<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    y: &Bound<'py, PyAny>,
+fn brunner_munzel(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
     alternative: &str,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyHypothesisTestResult> {
     let xh = Array1F64::extract(x)?;
     let yh = Array1F64::extract(y)?;
     let xs = xh.as_slice()?;
@@ -1422,18 +1583,18 @@ fn brunner_munzel<'py>(
     let res = py
         .detach(|| so_stats::brunner_munzel(xs, ys, alt))
         .map_err(so_err_to_py)?;
-    hypothesis_test_to_dict(py, res)
+    Ok(PyHypothesisTestResult::new(res))
 }
 
 /// Pearson chi-squared goodness-of-fit test.
 #[pyfunction]
 #[pyo3(signature = (observed, expected = None, ddof = 0))]
-fn chi2_gof<'py>(
-    py: Python<'py>,
-    observed: &Bound<'py, PyAny>,
-    expected: Option<&Bound<'py, PyAny>>,
+fn chi2_gof(
+    py: Python<'_>,
+    observed: &Bound<'_, PyAny>,
+    expected: Option<&Bound<'_, PyAny>>,
     ddof: usize,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyHypothesisTestResult> {
     let oh = Array1F64::extract(observed)?;
     let eh = match expected {
         Some(ev) => Some(Array1F64::extract(ev)?),
@@ -1447,17 +1608,17 @@ fn chi2_gof<'py>(
     let res = py
         .detach(|| so_stats::chi2_gof(os, es, ddof))
         .map_err(so_err_to_py)?;
-    hypothesis_test_to_dict(py, res)
+    Ok(PyHypothesisTestResult::new(res))
 }
 
 /// Contingency-table chi-squared test (Pearson + optional Yates + G-test + Cramer's V).
 #[pyfunction]
 #[pyo3(signature = (table, correction = true))]
-fn chi2_contingency<'py>(
-    py: Python<'py>,
-    table: &Bound<'py, PyAny>,
+fn chi2_contingency(
+    py: Python<'_>,
+    table: &Bound<'_, PyAny>,
     correction: bool,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyChi2ContingencyResult> {
     let th = Array2F64::extract(table)?;
     let tref = th.as_mat_ref()?;
     let res = py
@@ -1469,56 +1630,56 @@ fn chi2_contingency<'py>(
     out.set_item("g_test", hypothesis_test_to_dict(py, res.g_test)?)?;
     out.set_item("expected", exp_arr)?;
     out.set_item("cramers_v", res.cramers_v)?;
-    Ok(out)
+    Ok(PyChi2ContingencyResult::from_dict(out))
 }
 
 /// Fisher's exact test for a 2x2 contingency table.
 #[pyfunction]
 #[pyo3(signature = (table, alternative = "two-sided"))]
-fn fisher_exact_2x2<'py>(
-    py: Python<'py>,
-    table: &Bound<'py, PyAny>,
+fn fisher_exact_2x2(
+    py: Python<'_>,
+    table: &Bound<'_, PyAny>,
     alternative: &str,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyHypothesisTestResult> {
     let tab = extract_2x2_u64(table)?;
     let alt = parse_alternative(alternative)?;
     let res = py
         .detach(|| so_stats::fisher_exact_2x2(tab, alt))
         .map_err(so_err_to_py)?;
-    hypothesis_test_to_dict(py, res)
+    Ok(PyHypothesisTestResult::new(res))
 }
 
 /// McNemar's test for paired nominal 2x2 data.
 #[pyfunction]
 #[pyo3(signature = (table, exact = true, continuity = true))]
-fn mcnemar_test<'py>(
-    py: Python<'py>,
-    table: &Bound<'py, PyAny>,
+fn mcnemar_test(
+    py: Python<'_>,
+    table: &Bound<'_, PyAny>,
     exact: bool,
     continuity: bool,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyHypothesisTestResult> {
     let tab = extract_2x2_u64(table)?;
     let res = py
         .detach(|| so_stats::mcnemar_test(tab, exact, continuity))
         .map_err(so_err_to_py)?;
-    hypothesis_test_to_dict(py, res)
+    Ok(PyHypothesisTestResult::new(res))
 }
 
 /// Exact two-sided or one-sided binomial test with Clopper-Pearson confidence interval.
 #[pyfunction]
 #[pyo3(signature = (k, n, p0 = 0.5, alternative = "two-sided"))]
-fn binomial_test<'py>(
-    py: Python<'py>,
+fn binomial_test(
+    py: Python<'_>,
     k: u64,
     n: u64,
     p0: f64,
     alternative: &str,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyHypothesisTestResult> {
     let alt = parse_alternative(alternative)?;
     let res = py
         .detach(|| so_stats::binomial_test(k, n, p0, alt))
         .map_err(so_err_to_py)?;
-    hypothesis_test_to_dict(py, res)
+    Ok(PyHypothesisTestResult::new(res))
 }
 
 // ============================================================================
@@ -1529,13 +1690,13 @@ fn binomial_test<'py>(
 /// Hochberg, Hommel, BH, BY, Storey q-values).
 #[pyfunction]
 #[pyo3(signature = (pvalues, alpha = 0.05, method = "bh", lam = 0.5))]
-fn adjust_pvalues<'py>(
-    py: Python<'py>,
-    pvalues: &Bound<'py, PyAny>,
+fn adjust_pvalues(
+    py: Python<'_>,
+    pvalues: &Bound<'_, PyAny>,
     alpha: f64,
     method: &str,
     lam: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyMultipleTestingResult> {
     let ph = Array1F64::extract(pvalues)?;
     let ps = ph.as_slice()?;
     let mt = parse_mt_method(method, lam)?;
@@ -1550,7 +1711,7 @@ fn adjust_pvalues<'py>(
     )?;
     out.set_item("rejected", vec_bool_to_pyarray1(py, res.rejected))?;
     out.set_item("pi0_hat", res.pi0_hat)?;
-    Ok(out)
+    Ok(PyMultipleTestingResult::from_dict(out))
 }
 
 /// Romano-Wolf stepdown FWER-adjusted p-values from bootstrap/permutation statistics.
@@ -1581,17 +1742,17 @@ fn romano_wolf_stepdown<'py>(
     clippy::too_many_arguments,
     reason = "matches unified 1D KDE exact/FFT evaluation surface"
 )]
-fn kde1d_eval<'py>(
-    py: Python<'py>,
-    data: &Bound<'py, PyAny>,
-    grid: Option<&Bound<'py, PyAny>>,
+fn kde1d_eval(
+    py: Python<'_>,
+    data: &Bound<'_, PyAny>,
+    grid: Option<&Bound<'_, PyAny>>,
     kernel: &str,
-    bw: Option<&Bound<'py, PyAny>>,
+    bw: Option<&Bound<'_, PyAny>>,
     method: &str,
     grid_min: Option<f64>,
     grid_max: Option<f64>,
     n_grid: usize,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyKdeResult> {
     let dh = Array1F64::extract(data)?;
     let ds = dh.as_slice()?;
     let gh = match grid {
@@ -1678,7 +1839,7 @@ fn kde1d_eval<'py>(
     out.set_item("bandwidth", bandwidth)?;
     out.set_item("grid", vec_f64_to_pyarray1(py, out_grid))?;
     out.set_item("density", vec_f64_to_pyarray1(py, density))?;
-    Ok(out)
+    Ok(PyKdeResult::from_dict(out))
 }
 
 // ============================================================================
@@ -1688,14 +1849,14 @@ fn kde1d_eval<'py>(
 /// Deterministic Rayon-parallel bootstrap confidence interval for the sample mean.
 #[pyfunction]
 #[pyo3(signature = (data, n_boot = 2000, confidence_level = 0.95, method = "bca", seed = 42))]
-fn bootstrap_mean_ci<'py>(
-    py: Python<'py>,
-    data: &Bound<'py, PyAny>,
+fn bootstrap_mean_ci(
+    py: Python<'_>,
+    data: &Bound<'_, PyAny>,
     n_boot: usize,
     confidence_level: f64,
     method: &str,
     seed: u64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyBootstrapResult> {
     let dh = Array1F64::extract(data)?;
     let ds = dh.as_slice()?;
     let bm = parse_bootstrap_method(method)?;
@@ -1718,21 +1879,21 @@ fn bootstrap_mean_ci<'py>(
     out.set_item("conf_int", conf_int_to_dict(py, res.conf_int)?)?;
     out.set_item("n_boot", res.n_boot)?;
     out.set_item("replicates", vec_f64_to_pyarray1(py, res.replicates))?;
-    Ok(out)
+    Ok(PyBootstrapResult::from_dict(out))
 }
 
 /// Deterministic Rayon-parallel two-sample (or paired / correlation) permutation test.
 #[pyfunction]
 #[pyo3(signature = (x, y, kind = "two_sample", alternative = "two-sided", n_perm = 1000, seed = 42))]
-fn permutation_test_two_sample<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    y: &Bound<'py, PyAny>,
+fn permutation_test_two_sample(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
     kind: &str,
     alternative: &str,
     n_perm: usize,
     seed: u64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyHypothesisTestResult> {
     let xh = Array1F64::extract(x)?;
     let yh = Array1F64::extract(y)?;
     let xs = xh.as_slice()?;
@@ -1742,7 +1903,7 @@ fn permutation_test_two_sample<'py>(
     let res = py
         .detach(|| so_stats::permutation_test(xs, ys, pk, alt, n_perm, seed))
         .map_err(so_err_to_py)?;
-    hypothesis_test_to_dict(py, res)
+    Ok(PyHypothesisTestResult::new(res))
 }
 
 // ============================================================================
@@ -1784,14 +1945,14 @@ fn sample_size_two_sample_mean(
 /// CUPED (Controlled-experiment Using Pre-Experiment Data) variance-reduced A/B test.
 #[pyfunction]
 #[pyo3(signature = (y_ctrl, x_ctrl, y_trt, x_trt, alpha = 0.05))]
-fn cuped_ab_test<'py>(
-    py: Python<'py>,
-    y_ctrl: &Bound<'py, PyAny>,
-    x_ctrl: &Bound<'py, PyAny>,
-    y_trt: &Bound<'py, PyAny>,
-    x_trt: &Bound<'py, PyAny>,
+fn cuped_ab_test(
+    py: Python<'_>,
+    y_ctrl: &Bound<'_, PyAny>,
+    x_ctrl: &Bound<'_, PyAny>,
+    y_trt: &Bound<'_, PyAny>,
+    x_trt: &Bound<'_, PyAny>,
     alpha: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyCupedResult> {
     let yc = Array1F64::extract(y_ctrl)?;
     let xc = Array1F64::extract(x_ctrl)?;
     let yt = Array1F64::extract(y_trt)?;
@@ -1803,19 +1964,19 @@ fn cuped_ab_test<'py>(
     let res = py
         .detach(|| so_stats::cuped_ab_test(ycs, xcs, yts, xts, alpha))
         .map_err(so_err_to_py)?;
-    cuped_to_dict(py, res)
+    Ok(PyCupedResult::from_dict(cuped_to_dict(py, res)?))
 }
 
 /// Lin (2013) interacted multivariate CUPAC regression-adjusted A/B test with HC2 SEs.
 #[pyfunction]
 #[pyo3(signature = (y, treat, covariates, alpha = 0.05))]
-fn cupac_lin_ab_test<'py>(
-    py: Python<'py>,
-    y: &Bound<'py, PyAny>,
-    treat: &Bound<'py, PyAny>,
-    covariates: &Bound<'py, PyAny>,
+fn cupac_lin_ab_test(
+    py: Python<'_>,
+    y: &Bound<'_, PyAny>,
+    treat: &Bound<'_, PyAny>,
+    covariates: &Bound<'_, PyAny>,
     alpha: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyCupedResult> {
     let yh = Array1F64::extract(y)?;
     let tr = extract_bool_vec(treat)?;
     let ch = Array2F64::extract(covariates)?;
@@ -1824,24 +1985,24 @@ fn cupac_lin_ab_test<'py>(
     let res = py
         .detach(|| so_stats::cupac_lin_ab_test(ys, &tr, cref, alpha))
         .map_err(so_err_to_py)?;
-    cuped_to_dict(py, res)
+    Ok(PyCupedResult::from_dict(cuped_to_dict(py, res)?))
 }
 
 /// Johari et al. (2017) always-valid mixture Sequential Probability Ratio Test (mSPRT).
 #[pyfunction]
 #[pyo3(signature = (diff_mean, diff_var, n, tau_sq, alpha = 0.05))]
-fn msprt_normal<'py>(
-    py: Python<'py>,
+fn msprt_normal(
+    py: Python<'_>,
     diff_mean: f64,
     diff_var: f64,
     n: usize,
     tau_sq: f64,
     alpha: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyMsprtResult> {
     let res = py
         .detach(|| so_stats::msprt_normal(diff_mean, diff_var, n, tau_sq, alpha))
         .map_err(so_err_to_py)?;
-    msprt_to_dict(py, res)
+    Ok(PyMsprtResult::from_dict(msprt_to_dict(py, res)?))
 }
 
 /// Lan-DeMets group-sequential stopping boundaries (O'Brien-Fleming or Pocock).
@@ -1876,13 +2037,13 @@ fn group_sequential_bounds<'py>(
 /// Split conformal regression intervals with exact finite-sample marginal coverage.
 #[pyfunction]
 #[pyo3(signature = (cal_y, cal_pred, test_pred, alpha = 0.1))]
-fn split_conformal_regression<'py>(
-    py: Python<'py>,
-    cal_y: &Bound<'py, PyAny>,
-    cal_pred: &Bound<'py, PyAny>,
-    test_pred: &Bound<'py, PyAny>,
+fn split_conformal_regression(
+    py: Python<'_>,
+    cal_y: &Bound<'_, PyAny>,
+    cal_pred: &Bound<'_, PyAny>,
+    test_pred: &Bound<'_, PyAny>,
     alpha: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyConformalIntervalsResult> {
     let cy = Array1F64::extract(cal_y)?;
     let cp = Array1F64::extract(cal_pred)?;
     let tp = Array1F64::extract(test_pred)?;
@@ -1892,21 +2053,23 @@ fn split_conformal_regression<'py>(
     let res = py
         .detach(|| so_stats::split_conformal_regression(cys, cps, tps, alpha))
         .map_err(so_err_to_py)?;
-    conformal_to_dict(py, res)
+    Ok(PyConformalIntervalsResult::from_dict(conformal_to_dict(
+        py, res,
+    )?))
 }
 
 /// Conformalized Quantile Regression (CQR) heteroskedastic prediction intervals.
 #[pyfunction]
 #[pyo3(signature = (cal_y, cal_q_lo, cal_q_hi, test_q_lo, test_q_hi, alpha = 0.1))]
-fn cqr_intervals<'py>(
-    py: Python<'py>,
-    cal_y: &Bound<'py, PyAny>,
-    cal_q_lo: &Bound<'py, PyAny>,
-    cal_q_hi: &Bound<'py, PyAny>,
-    test_q_lo: &Bound<'py, PyAny>,
-    test_q_hi: &Bound<'py, PyAny>,
+fn cqr_intervals(
+    py: Python<'_>,
+    cal_y: &Bound<'_, PyAny>,
+    cal_q_lo: &Bound<'_, PyAny>,
+    cal_q_hi: &Bound<'_, PyAny>,
+    test_q_lo: &Bound<'_, PyAny>,
+    test_q_hi: &Bound<'_, PyAny>,
     alpha: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyConformalIntervalsResult> {
     let cy = Array1F64::extract(cal_y)?;
     let clo = Array1F64::extract(cal_q_lo)?;
     let chi = Array1F64::extract(cal_q_hi)?;
@@ -1920,7 +2083,9 @@ fn cqr_intervals<'py>(
     let res = py
         .detach(|| so_stats::cqr_intervals(cys, clos, chis, tlos, this, alpha))
         .map_err(so_err_to_py)?;
-    conformal_to_dict(py, res)
+    Ok(PyConformalIntervalsResult::from_dict(conformal_to_dict(
+        py, res,
+    )?))
 }
 
 // ============================================================================
@@ -1931,13 +2096,13 @@ fn cqr_intervals<'py>(
 /// Python callable CDF, or precomputed `cdf_values`.
 #[pyfunction]
 #[pyo3(signature = (x, dist = None, params = None, cdf_values = None))]
-fn cramer_von_mises_1samp<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    dist: Option<&Bound<'py, PyAny>>,
-    params: Option<&Bound<'py, PyAny>>,
-    cdf_values: Option<&Bound<'py, PyAny>>,
-) -> PyResult<Bound<'py, PyDict>> {
+fn cramer_von_mises_1samp(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    dist: Option<&Bound<'_, PyAny>>,
+    params: Option<&Bound<'_, PyAny>>,
+    cdf_values: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PyHypothesisTestResult> {
     let xh = Array1F64::extract(x)?;
     let xs = xh.as_slice()?;
     let cdf = resolve_one_sample_cdf(py, x, xs, dist, params, cdf_values)?;
@@ -1947,21 +2112,21 @@ fn cramer_von_mises_1samp<'py>(
             OneSampleCdf::Precomputed(u) => so_stats::cramer_von_mises_1samp(&u, |v| v),
         })
         .map_err(so_err_to_py)?;
-    hypothesis_test_to_dict(py, res)
+    Ok(PyHypothesisTestResult::new(res))
 }
 
 /// One-sample Kolmogorov-Smirnov goodness-of-fit test against a named `so-dist` CDF,
 /// Python callable CDF, or precomputed `cdf_values`.
 #[pyfunction]
 #[pyo3(signature = (x, dist = None, params = None, alternative = "two-sided", cdf_values = None))]
-fn ks_1samp<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    dist: Option<&Bound<'py, PyAny>>,
-    params: Option<&Bound<'py, PyAny>>,
+fn ks_1samp(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    dist: Option<&Bound<'_, PyAny>>,
+    params: Option<&Bound<'_, PyAny>>,
     alternative: &str,
-    cdf_values: Option<&Bound<'py, PyAny>>,
-) -> PyResult<Bound<'py, PyDict>> {
+    cdf_values: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PyHypothesisTestResult> {
     let xh = Array1F64::extract(x)?;
     let xs = xh.as_slice()?;
     let alt = parse_alternative(alternative)?;
@@ -1972,17 +2137,17 @@ fn ks_1samp<'py>(
             OneSampleCdf::Precomputed(u) => so_stats::ks_1samp(&u, |v| v, alt),
         })
         .map_err(so_err_to_py)?;
-    hypothesis_test_to_dict(py, res)
+    Ok(PyHypothesisTestResult::new(res))
 }
 
 /// Fligner-Killeen nonparametric k-sample test for homogeneity of variances (median-centered).
 #[pyfunction]
 #[pyo3(signature = (groups, center = "median"))]
-fn fligner_killeen_test<'py>(
-    py: Python<'py>,
-    groups: &Bound<'py, PyAny>,
+fn fligner_killeen_test(
+    py: Python<'_>,
+    groups: &Bound<'_, PyAny>,
     center: &str,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyHypothesisTestResult> {
     if !center.eq_ignore_ascii_case("median") {
         return Err(PyValueError::new_err(format!(
             "fligner_killeen_test only supports center='median', got `{center}`"
@@ -1996,18 +2161,18 @@ fn fligner_killeen_test<'py>(
     let res = py
         .detach(|| so_stats::fligner_killeen_test(&slices))
         .map_err(so_err_to_py)?;
-    hypothesis_test_to_dict(py, res)
+    Ok(PyHypothesisTestResult::new(res))
 }
 
 /// Classical two-sample F-test for equality of variances.
 #[pyfunction]
 #[pyo3(signature = (x, y, alternative = "two-sided"))]
-fn f_test_var<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    y: &Bound<'py, PyAny>,
+fn f_test_var(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
     alternative: &str,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyHypothesisTestResult> {
     let xh = Array1F64::extract(x)?;
     let yh = Array1F64::extract(y)?;
     let xs = xh.as_slice()?;
@@ -2016,40 +2181,40 @@ fn f_test_var<'py>(
     let res = py
         .detach(|| so_stats::f_test_var(xs, ys, alt))
         .map_err(so_err_to_py)?;
-    hypothesis_test_to_dict(py, res)
+    Ok(PyHypothesisTestResult::new(res))
 }
 
 /// One-sample Z-test for a population mean with known population standard deviation `sigma`.
 #[pyfunction]
 #[pyo3(signature = (x, popmean, sigma, alternative = "two-sided"))]
-fn z_test_1samp<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
+fn z_test_1samp(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
     popmean: f64,
     sigma: f64,
     alternative: &str,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyHypothesisTestResult> {
     let xh = Array1F64::extract(x)?;
     let xs = xh.as_slice()?;
     let alt = parse_alternative(alternative)?;
     let res = py
         .detach(|| so_stats::z_test_1samp(xs, popmean, sigma, alt))
         .map_err(so_err_to_py)?;
-    hypothesis_test_to_dict(py, res)
+    Ok(PyHypothesisTestResult::new(res))
 }
 
 /// Two-sample Z-test for difference in population means with known standard deviations.
 #[pyfunction]
 #[pyo3(signature = (x, y, sigma_x, sigma_y, diff = 0.0, alternative = "two-sided"))]
-fn z_test_2samp<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    y: &Bound<'py, PyAny>,
+fn z_test_2samp(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
     sigma_x: f64,
     sigma_y: f64,
     diff: f64,
     alternative: &str,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyHypothesisTestResult> {
     if !diff.is_finite() {
         return Err(PyValueError::new_err(format!(
             "z_test_2samp requires finite diff, got {diff}"
@@ -2075,7 +2240,7 @@ fn z_test_2samp<'py>(
             Ok(r)
         })
         .map_err(so_err_to_py)?;
-    hypothesis_test_to_dict(py, res)
+    Ok(PyHypothesisTestResult::new(res))
 }
 
 /// Upper-tail survival function P(Q >= q) of the Studentized range distribution.
@@ -2087,10 +2252,7 @@ fn studentized_range_sf(py: Python<'_>, q: f64, k: usize, df: f64) -> PyResult<f
 
 /// Mood's k-sample median test (chi-squared contingency test around the grand median).
 #[pyfunction]
-fn mood_median_test<'py>(
-    py: Python<'py>,
-    groups: &Bound<'py, PyAny>,
-) -> PyResult<Bound<'py, PyDict>> {
+fn mood_median_test(py: Python<'_>, groups: &Bound<'_, PyAny>) -> PyResult<PyHypothesisTestResult> {
     let holders = extract_groups(groups)?;
     let mut slices = Vec::with_capacity(holders.len());
     for h in &holders {
@@ -2099,28 +2261,28 @@ fn mood_median_test<'py>(
     let res = py
         .detach(|| so_stats::mood_median_test(&slices))
         .map_err(so_err_to_py)?;
-    hypothesis_test_to_dict(py, res)
+    Ok(PyHypothesisTestResult::new(res))
 }
 
 /// Cochran's Q test for k >= 2 matched binary (0/1) treatments across n blocks.
 #[pyfunction]
-fn cochran_q<'py>(py: Python<'py>, table: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyDict>> {
+fn cochran_q(py: Python<'_>, table: &Bound<'_, PyAny>) -> PyResult<PyHypothesisTestResult> {
     let mh = Array2F64::extract(table)?;
     let mref = mh.as_mat_ref()?;
     let res = py
         .detach(|| so_stats::cochran_q(mref))
         .map_err(so_err_to_py)?;
-    hypothesis_test_to_dict(py, res)
+    Ok(PyHypothesisTestResult::new(res))
 }
 
 /// Wald-Wolfowitz runs test for randomness above/below the sample median.
 #[pyfunction]
 #[pyo3(signature = (x, cutoff = "median"))]
-fn runs_test<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
+fn runs_test(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
     cutoff: &str,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyHypothesisTestResult> {
     if !cutoff.eq_ignore_ascii_case("median") {
         return Err(PyValueError::new_err(format!(
             "runs_test only supports cutoff='median', got `{cutoff}`"
@@ -2131,19 +2293,19 @@ fn runs_test<'py>(
     let res = py
         .detach(|| so_stats::runs_test(xs))
         .map_err(so_err_to_py)?;
-    hypothesis_test_to_dict(py, res)
+    Ok(PyHypothesisTestResult::new(res))
 }
 
 /// Exact binomial one-sample or paired sign test for the median.
 #[pyfunction]
 #[pyo3(signature = (x, y = None, m0 = 0.0, alternative = "two-sided"))]
-fn sign_test<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    y: Option<&Bound<'py, PyAny>>,
+fn sign_test(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: Option<&Bound<'_, PyAny>>,
     m0: f64,
     alternative: &str,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyHypothesisTestResult> {
     let xh = Array1F64::extract(x)?;
     let xs = xh.as_slice()?;
     let yh = match y {
@@ -2178,7 +2340,7 @@ fn sign_test<'py>(
             None => so_stats::sign_test(xs, m0, alt),
         })
         .map_err(so_err_to_py)?;
-    hypothesis_test_to_dict(py, res)
+    Ok(PyHypothesisTestResult::new(res))
 }
 
 /// Compute the symmetric Pearson correlation matrix across columns of `x`.
@@ -2207,13 +2369,13 @@ fn cov_matrix<'py>(py: Python<'py>, x: &Bound<'py, PyAny>, ddof: usize) -> PyRes
 /// Partial Pearson correlation between `x` and `y` controlling for covariates `controls`.
 #[pyfunction]
 #[pyo3(signature = (x, y, controls, alternative = "two-sided"))]
-fn partial_correlation<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    y: &Bound<'py, PyAny>,
-    controls: &Bound<'py, PyAny>,
+fn partial_correlation(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
+    controls: &Bound<'_, PyAny>,
     alternative: &str,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyHypothesisTestResult> {
     let xh = Array1F64::extract(x)?;
     let yh = Array1F64::extract(y)?;
     let ch = extract_design_2d(controls)?;
@@ -2224,19 +2386,19 @@ fn partial_correlation<'py>(
     let res = py
         .detach(|| so_stats::partial_correlation(xs, ys, cref, alt))
         .map_err(so_err_to_py)?;
-    hypothesis_test_to_dict(py, res)
+    Ok(PyHypothesisTestResult::new(res))
 }
 
 /// Compute the right-continuous empirical cumulative distribution function (ECDF).
 #[pyfunction]
-fn ecdf<'py>(py: Python<'py>, x: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyDict>> {
+fn ecdf(py: Python<'_>, x: &Bound<'_, PyAny>) -> PyResult<PyEcdfResult> {
     let xh = Array1F64::extract(x)?;
     let xs = xh.as_slice()?;
     let (values, probs) = py.detach(|| so_stats::ecdf(xs)).map_err(so_err_to_py)?;
     let out = PyDict::new(py);
     out.set_item("values", vec_f64_to_pyarray1(py, values))?;
     out.set_item("cdf", vec_f64_to_pyarray1(py, probs))?;
-    Ok(out)
+    Ok(PyEcdfResult::from_dict(out))
 }
 
 /// Assign 1-based ranks to `x` using tie-breaking rule `method`.
@@ -2325,12 +2487,12 @@ fn weighted_variance(
 /// Multivariate Gaussian KDE evaluation using full Cholesky-factored covariance bandwidth.
 #[pyfunction]
 #[pyo3(signature = (data, eval_points, bw_method = None))]
-fn kde_nd_eval<'py>(
-    py: Python<'py>,
-    data: &Bound<'py, PyAny>,
-    eval_points: &Bound<'py, PyAny>,
-    bw_method: Option<&Bound<'py, PyAny>>,
-) -> PyResult<Bound<'py, PyDict>> {
+fn kde_nd_eval(
+    py: Python<'_>,
+    data: &Bound<'_, PyAny>,
+    eval_points: &Bound<'_, PyAny>,
+    bw_method: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PyKdeResult> {
     let dh = extract_design_2d(data)?;
     let eh = extract_design_2d(eval_points)?;
     let dref = dh.as_mat_ref()?;
@@ -2350,17 +2512,13 @@ fn kde_nd_eval<'py>(
     out.set_item("density", vec_f64_to_pyarray1(py, density))?;
     out.set_item("bandwidth_factor", bw_factor)?;
     out.set_item("dim", dim)?;
-    Ok(out)
+    Ok(PyKdeResult::from_dict(out))
 }
 
 /// Delete-1 Quenouille-Tukey jackknife bias, standard error, pseudo-values, and CI for the sample mean.
 #[pyfunction]
 #[pyo3(signature = (x, alpha = 0.05))]
-fn jackknife_mean<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    alpha: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+fn jackknife_mean(py: Python<'_>, x: &Bound<'_, PyAny>, alpha: f64) -> PyResult<PyJackknifeResult> {
     if !alpha.is_finite() || alpha <= 0.0 || alpha >= 1.0 {
         return Err(PyValueError::new_err(format!(
             "jackknife_mean requires alpha in (0, 1), got {alpha}"
@@ -2387,7 +2545,7 @@ fn jackknife_mean<'py>(
     out.set_item("leave_one_out", vec_f64_to_pyarray1(py, res.leave_one_out))?;
     out.set_item("pseudo_values", vec_f64_to_pyarray1(py, res.pseudo_values))?;
     out.set_item("conf_int", conf_int_to_dict(py, ci)?)?;
-    Ok(out)
+    Ok(PyJackknifeResult::from_dict(out))
 }
 
 /// Asymptotic power for a two-proportion Z-test (equal arm sizes `n1`, `n2 == n1`).
@@ -2439,14 +2597,14 @@ fn sample_size_two_proportions(
 /// Schoenfeld (1983) required event count and total sample size for a two-arm log-rank test.
 #[pyfunction]
 #[pyo3(signature = (hazard_ratio, power = 0.8, alpha = 0.05, prob_event = 1.0, ratio = 1.0))]
-fn sample_size_log_rank<'py>(
-    py: Python<'py>,
+fn sample_size_log_rank(
+    py: Python<'_>,
     hazard_ratio: f64,
     power: f64,
     alpha: f64,
     prob_event: f64,
     ratio: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyLogRankSampleSizeResult> {
     let res = py
         .detach(|| so_stats::sample_size_log_rank(hazard_ratio, alpha, power, ratio, prob_event))
         .map_err(so_err_to_py)?;
@@ -2455,20 +2613,20 @@ fn sample_size_log_rank<'py>(
     out.set_item("total_sample_size", res.total_sample_size)?;
     out.set_item("n_treatment", res.n_treatment)?;
     out.set_item("n_control", res.n_control)?;
-    Ok(out)
+    Ok(PyLogRankSampleSizeResult::from_dict(out))
 }
 
 /// Delta-method A/B test for cluster/user-level ratio metrics (e.g., CTR, revenue per session).
 #[pyfunction]
 #[pyo3(signature = (num_c, den_c, num_t, den_t, alpha = 0.05))]
-fn ratio_metric_ab_test<'py>(
-    py: Python<'py>,
-    num_c: &Bound<'py, PyAny>,
-    den_c: &Bound<'py, PyAny>,
-    num_t: &Bound<'py, PyAny>,
-    den_t: &Bound<'py, PyAny>,
+fn ratio_metric_ab_test(
+    py: Python<'_>,
+    num_c: &Bound<'_, PyAny>,
+    den_c: &Bound<'_, PyAny>,
+    num_t: &Bound<'_, PyAny>,
+    den_t: &Bound<'_, PyAny>,
     alpha: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyRatioMetricResult> {
     let nch = Array1F64::extract(num_c)?;
     let dch = Array1F64::extract(den_c)?;
     let nth = Array1F64::extract(num_t)?;
@@ -2487,7 +2645,7 @@ fn ratio_metric_ab_test<'py>(
     out.set_item("rel_lift", res.rel_lift)?;
     out.set_item("std_error", res.std_error)?;
     out.set_item("test", hypothesis_test_to_dict(py, res.test)?)?;
-    Ok(out)
+    Ok(PyRatioMetricResult::from_dict(out))
 }
 
 /// Sequential Johari et al. (2017/2022) Gaussian mSPRT across a stream of difference observations.
@@ -2515,12 +2673,12 @@ fn msprt_stream<'py>(
 /// Barber et al. (2021) Jackknife+ distribution-free conformal prediction intervals.
 #[pyfunction]
 #[pyo3(signature = (resid_loo, pred_loo, alpha = 0.1))]
-fn jackknife_plus_intervals<'py>(
-    py: Python<'py>,
-    resid_loo: &Bound<'py, PyAny>,
-    pred_loo: &Bound<'py, PyAny>,
+fn jackknife_plus_intervals(
+    py: Python<'_>,
+    resid_loo: &Bound<'_, PyAny>,
+    pred_loo: &Bound<'_, PyAny>,
     alpha: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyConformalIntervalsResult> {
     let rh = Array1F64::extract(resid_loo)?;
     let ph = Array2F64::extract(pred_loo)?;
     let rs = rh.as_slice()?;
@@ -2528,21 +2686,23 @@ fn jackknife_plus_intervals<'py>(
     let res = py
         .detach(|| so_stats::jackknife_plus_intervals(rs, pref, alpha))
         .map_err(so_err_to_py)?;
-    conformal_to_dict(py, res)
+    Ok(PyConformalIntervalsResult::from_dict(conformal_to_dict(
+        py, res,
+    )?))
 }
 
 /// Romano-Sesia-Candes (2020) Adaptive Prediction Sets (APS) conformal multi-class sets.
 #[pyfunction]
 #[pyo3(signature = (cal_probs, cal_labels, test_probs, alpha = 0.1, randomized = true, seed = 42))]
-fn adaptive_prediction_sets<'py>(
-    py: Python<'py>,
-    cal_probs: &Bound<'py, PyAny>,
-    cal_labels: &Bound<'py, PyAny>,
-    test_probs: &Bound<'py, PyAny>,
+fn adaptive_prediction_sets(
+    py: Python<'_>,
+    cal_probs: &Bound<'_, PyAny>,
+    cal_labels: &Bound<'_, PyAny>,
+    test_probs: &Bound<'_, PyAny>,
     alpha: f64,
     randomized: bool,
     seed: u64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyApsResult> {
     let cph = Array2F64::extract(cal_probs)?;
     let cl = extract_usize_vec(cal_labels)?;
     let tph = Array2F64::extract(test_probs)?;
@@ -2562,18 +2722,18 @@ fn adaptive_prediction_sets<'py>(
     out.set_item("alpha", res.alpha)?;
     out.set_item("randomized", res.randomized)?;
     out.set_item("mean_set_size", mean_set_size)?;
-    Ok(out)
+    Ok(PyApsResult::from_dict(out))
 }
 
 /// Ansari-Bradley two-sample rank test for equal scale parameters.
 #[pyfunction]
 #[pyo3(signature = (x, y, alternative = "two-sided"))]
-fn ansari_bradley_test<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    y: &Bound<'py, PyAny>,
+fn ansari_bradley_test(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
     alternative: &str,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyHypothesisTestResult> {
     let xh = Array1F64::extract(x)?;
     let yh = Array1F64::extract(y)?;
     let xs = xh.as_slice()?;
@@ -2582,18 +2742,18 @@ fn ansari_bradley_test<'py>(
     let res = py
         .detach(|| so_stats::ansari_bradley_test(xs, ys, alt))
         .map_err(so_err_to_py)?;
-    hypothesis_test_to_dict(py, res)
+    Ok(PyHypothesisTestResult::new(res))
 }
 
 /// Mood's two-sample rank test for equal scale parameters.
 #[pyfunction]
 #[pyo3(signature = (x, y, alternative = "two-sided"))]
-fn mood_scale_test<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    y: &Bound<'py, PyAny>,
+fn mood_scale_test(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
     alternative: &str,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyHypothesisTestResult> {
     let xh = Array1F64::extract(x)?;
     let yh = Array1F64::extract(y)?;
     let xs = xh.as_slice()?;
@@ -2602,18 +2762,18 @@ fn mood_scale_test<'py>(
     let res = py
         .detach(|| so_stats::mood_scale_test(xs, ys, alt))
         .map_err(so_err_to_py)?;
-    hypothesis_test_to_dict(py, res)
+    Ok(PyHypothesisTestResult::new(res))
 }
 
 /// Epps-Singleton two-sample empirical characteristic function test.
 #[pyfunction]
 #[pyo3(signature = (x, y, t = None))]
-fn epps_singleton_2samp<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    y: &Bound<'py, PyAny>,
-    t: Option<&Bound<'py, PyAny>>,
-) -> PyResult<Bound<'py, PyDict>> {
+fn epps_singleton_2samp(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
+    t: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PyHypothesisTestResult> {
     let xh = Array1F64::extract(x)?;
     let yh = Array1F64::extract(y)?;
     let th = match t {
@@ -2629,20 +2789,20 @@ fn epps_singleton_2samp<'py>(
     let res = py
         .detach(|| so_stats::epps_singleton_2samp(xs, ys, ts))
         .map_err(so_err_to_py)?;
-    hypothesis_test_to_dict(py, res)
+    Ok(PyHypothesisTestResult::new(res))
 }
 
 /// Baumgartner-Weiss-Schindler (1998) two-sample permutation test.
 #[pyfunction]
 #[pyo3(signature = (x, y, alternative = "two-sided", n_resamples = None, seed = 42))]
-fn bws_test<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    y: &Bound<'py, PyAny>,
+fn bws_test(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
     alternative: &str,
     n_resamples: Option<usize>,
     seed: u64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyHypothesisTestResult> {
     let xh = Array1F64::extract(x)?;
     let yh = Array1F64::extract(y)?;
     let xs = xh.as_slice()?;
@@ -2651,17 +2811,17 @@ fn bws_test<'py>(
     let res = py
         .detach(|| so_stats::bws_test(xs, ys, alt, n_resamples, seed))
         .map_err(so_err_to_py)?;
-    hypothesis_test_to_dict(py, res)
+    Ok(PyHypothesisTestResult::new(res))
 }
 
 /// Scholz-Stephens (1987) k-sample Anderson-Darling test.
 #[pyfunction]
 #[pyo3(signature = (groups, midrank = true))]
-fn anderson_ksamp<'py>(
-    py: Python<'py>,
-    groups: &Bound<'py, PyAny>,
+fn anderson_ksamp(
+    py: Python<'_>,
+    groups: &Bound<'_, PyAny>,
     midrank: bool,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyAndersonKsampResult> {
     let holders = extract_groups(groups)?;
     let mut slices = Vec::with_capacity(holders.len());
     for h in &holders {
@@ -2682,52 +2842,52 @@ fn anderson_ksamp<'py>(
         vec_f64_to_pyarray1(py, res.significance_levels.to_vec()),
     )?;
     out.set_item("p_value", res.p_value)?;
-    Ok(out)
+    Ok(PyAndersonKsampResult::from_dict(out))
 }
 
 /// Composite Anderson-Darling goodness-of-fit test (`normal`, `expon`, `logistic`, `gumbel_r`, `gumbel_l`).
 #[pyfunction]
 #[pyo3(signature = (x, dist = "normal"))]
-fn anderson_darling_test<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
+fn anderson_darling_test(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
     dist: &str,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyHypothesisTestResult> {
     let xh = Array1F64::extract(x)?;
     let xs = xh.as_slice()?;
     let ad_dist = parse_ad_distribution(dist)?;
     let res = py
         .detach(|| so_stats::anderson_darling_test(xs, ad_dist))
         .map_err(so_err_to_py)?;
-    hypothesis_test_to_dict(py, res)
+    Ok(PyHypothesisTestResult::new(res))
 }
 
 /// Lilliefors composite Kolmogorov-Smirnov test for normality or exponentiality.
 #[pyfunction]
 #[pyo3(signature = (x, dist = "normal"))]
-fn lilliefors_test<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
+fn lilliefors_test(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
     dist: &str,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyHypothesisTestResult> {
     let xh = Array1F64::extract(x)?;
     let xs = xh.as_slice()?;
     let ld = parse_lilliefors_dist(dist)?;
     let res = py
         .detach(|| so_stats::lilliefors_test(xs, ld))
         .map_err(so_err_to_py)?;
-    hypothesis_test_to_dict(py, res)
+    Ok(PyHypothesisTestResult::new(res))
 }
 
 /// Dunnett's exact many-to-one multiple comparisons test against a shared control group.
 #[pyfunction]
 #[pyo3(signature = (samples, control, alternative = "two-sided"))]
-fn dunnett_test<'py>(
-    py: Python<'py>,
-    samples: &Bound<'py, PyAny>,
-    control: &Bound<'py, PyAny>,
+fn dunnett_test(
+    py: Python<'_>,
+    samples: &Bound<'_, PyAny>,
+    control: &Bound<'_, PyAny>,
     alternative: &str,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyDunnettTestResult> {
     let holders = extract_groups(samples)?;
     let ch = Array1F64::extract(control)?;
     let mut slices = Vec::with_capacity(holders.len());
@@ -2751,18 +2911,18 @@ fn dunnett_test<'py>(
     out.set_item("mean_diffs", vec_f64_to_pyarray1(py, res.mean_diffs))?;
     out.set_item("pooled_std", res.pooled_std)?;
     out.set_item("alternative", alt_str)?;
-    Ok(out)
+    Ok(PyDunnettTestResult::from_dict(out))
 }
 
 /// Asymmetric Somers' D ordinal association statistic D(Y | X).
 #[pyfunction]
 #[pyo3(signature = (x, y, alternative = "two-sided"))]
-fn somers_d<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    y: &Bound<'py, PyAny>,
+fn somers_d(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
     alternative: &str,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyHypothesisTestResult> {
     let xh = Array1F64::extract(x)?;
     let yh = Array1F64::extract(y)?;
     let xs = xh.as_slice()?;
@@ -2771,16 +2931,16 @@ fn somers_d<'py>(
     let res = py
         .detach(|| so_stats::somers_d(xs, ys, alt))
         .map_err(so_err_to_py)?;
-    hypothesis_test_to_dict(py, res)
+    Ok(PyHypothesisTestResult::new(res))
 }
 
 /// Chatterjee (2021) rank correlation coefficient xi_n(X, Y) with asymptotic one-sided p-value.
 #[pyfunction]
-fn chatterjee_xi<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    y: &Bound<'py, PyAny>,
-) -> PyResult<Bound<'py, PyDict>> {
+fn chatterjee_xi(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
+) -> PyResult<PyHypothesisTestResult> {
     let xh = Array1F64::extract(x)?;
     let yh = Array1F64::extract(y)?;
     let xs = xh.as_slice()?;
@@ -2788,7 +2948,7 @@ fn chatterjee_xi<'py>(
     let res = py
         .detach(|| so_stats::chatterjee_xi(xs, ys))
         .map_err(so_err_to_py)?;
-    hypothesis_test_to_dict(py, res)
+    Ok(PyHypothesisTestResult::new(res))
 }
 
 /// Box-Cox profile log-likelihood evaluated at power exponent `lmbda`.
@@ -2803,18 +2963,18 @@ fn boxcox_llf(py: Python<'_>, x: &Bound<'_, PyAny>, lmbda: f64) -> PyResult<f64>
 /// Box-Cox power transformation with optional MLE exponent estimation and profile-likelihood CI.
 #[pyfunction]
 #[pyo3(signature = (x, lmbda = None, alpha = None))]
-fn boxcox_transform<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
+fn boxcox_transform(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
     lmbda: Option<f64>,
     alpha: Option<f64>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyPowerTransformResult> {
     let xh = Array1F64::extract(x)?;
     let xs = xh.as_slice()?;
     let res = py
         .detach(|| so_stats::boxcox_transform(xs, lmbda, alpha))
         .map_err(so_err_to_py)?;
-    boxcox_to_dict(py, res)
+    Ok(PyPowerTransformResult::from_dict(boxcox_to_dict(py, res)?))
 }
 
 /// Yeo-Johnson profile log-likelihood evaluated at power exponent `lmbda`.
@@ -2829,27 +2989,27 @@ fn yeojohnson_llf(py: Python<'_>, x: &Bound<'_, PyAny>, lmbda: f64) -> PyResult<
 /// Yeo-Johnson power transformation (handles negative, zero, and positive observations).
 #[pyfunction]
 #[pyo3(signature = (x, lmbda = None))]
-fn yeojohnson_transform<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
+fn yeojohnson_transform(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
     lmbda: Option<f64>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyPowerTransformResult> {
     let xh = Array1F64::extract(x)?;
     let xs = xh.as_slice()?;
     let res = py
         .detach(|| so_stats::yeojohnson_transform(xs, lmbda))
         .map_err(so_err_to_py)?;
-    boxcox_to_dict(py, res)
+    Ok(PyPowerTransformResult::from_dict(boxcox_to_dict(py, res)?))
 }
 
 /// Sample odds ratio and Woolf confidence interval for a 2x2 contingency table.
 #[pyfunction]
 #[pyo3(signature = (table, alpha = 0.05))]
-fn odds_ratio_2x2<'py>(
-    py: Python<'py>,
-    table: &Bound<'py, PyAny>,
+fn odds_ratio_2x2(
+    py: Python<'_>,
+    table: &Bound<'_, PyAny>,
     alpha: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyOddsRatioResult> {
     let mat = extract_2x2_u64(table)?;
     let res = py
         .detach(|| so_stats::odds_ratio_2x2(mat, alpha))
@@ -2861,20 +3021,20 @@ fn odds_ratio_2x2<'py>(
     out.set_item("z_stat", res.z_stat)?;
     out.set_item("p_value", res.p_value)?;
     out.set_item("conf_int", conf_int_to_dict(py, res.conf_int)?)?;
-    Ok(out)
+    Ok(PyOddsRatioResult::from_dict(out))
 }
 
 /// Sample relative risk and Katz confidence interval for two independent binomial proportions.
 #[pyfunction]
 #[pyo3(signature = (exposed_cases, exposed_total, control_cases, control_total, alpha = 0.05))]
-fn relative_risk_2x2<'py>(
-    py: Python<'py>,
+fn relative_risk_2x2(
+    py: Python<'_>,
     exposed_cases: u64,
     exposed_total: u64,
     control_cases: u64,
     control_total: u64,
     alpha: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyRelativeRiskResult> {
     let res = py
         .detach(|| {
             so_stats::relative_risk_2x2(
@@ -2894,56 +3054,56 @@ fn relative_risk_2x2<'py>(
     out.set_item("z_stat", res.z_stat)?;
     out.set_item("p_value", res.p_value)?;
     out.set_item("conf_int", conf_int_to_dict(py, res.conf_int)?)?;
-    Ok(out)
+    Ok(PyRelativeRiskResult::from_dict(out))
 }
 
 /// Binomial proportion confidence interval (`normal`, `wilson`, `agresti_coull`, `beta`, `jeffreys`).
 #[pyfunction]
 #[pyo3(signature = (count, nobs, alpha = 0.05, method = "wilson"))]
-fn proportion_confint<'py>(
-    py: Python<'py>,
+fn proportion_confint(
+    py: Python<'_>,
     count: u64,
     nobs: u64,
     alpha: f64,
     method: &str,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyConfIntResult> {
     let pm = parse_prop_ci_method(method)?;
     let ci = py
         .detach(|| so_stats::proportion_confint(count, nobs, alpha, pm))
         .map_err(so_err_to_py)?;
-    conf_int_to_dict(py, ci)
+    Ok(PyConfIntResult::from_dict(conf_int_to_dict(py, ci)?))
 }
 
 /// One-sample or two-sample Z-test for binomial proportions (accepts scalar or 1D count/nobs).
 #[pyfunction]
 #[pyo3(signature = (count, nobs, value = None, alternative = "two-sided"))]
-fn proportions_ztest<'py>(
-    py: Python<'py>,
-    count: &Bound<'py, PyAny>,
-    nobs: &Bound<'py, PyAny>,
+fn proportions_ztest(
+    py: Python<'_>,
+    count: &Bound<'_, PyAny>,
+    nobs: &Bound<'_, PyAny>,
     value: Option<f64>,
     alternative: &str,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyHypothesisTestResult> {
     let counts = extract_u64_scalar_or_vec(count, "count")?;
     let totals = extract_u64_scalar_or_vec(nobs, "nobs")?;
     let alt = parse_alternative(alternative)?;
     let res = py
         .detach(|| so_stats::proportions_ztest(&counts, &totals, value, alt))
         .map_err(so_err_to_py)?;
-    hypothesis_test_to_dict(py, res)
+    Ok(PyHypothesisTestResult::new(res))
 }
 
 /// Two One-Sided Tests (TOST) for independent two-sample equivalence within `[low, high]`.
 #[pyfunction]
 #[pyo3(signature = (x, y, low, high, equal_var = true))]
-fn tost_ind<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    y: &Bound<'py, PyAny>,
+fn tost_ind(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
     low: f64,
     high: f64,
     equal_var: bool,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyTostResult> {
     let xh = Array1F64::extract(x)?;
     let yh = Array1F64::extract(y)?;
     let xs = xh.as_slice()?;
@@ -2958,7 +3118,7 @@ fn tost_ind<'py>(
     out.set_item("mean_diff", res.mean_diff)?;
     out.set_item("low", res.low)?;
     out.set_item("high", res.high)?;
-    Ok(out)
+    Ok(PyTostResult::from_dict(out))
 }
 
 /// Discrete Shannon entropy H(P) or Kullback-Leibler divergence D_KL(P || Q).
@@ -3004,41 +3164,41 @@ fn differential_entropy(
 /// Cohen's kappa inter-rater agreement for a square k x k contingency table.
 #[pyfunction]
 #[pyo3(signature = (table, weights = "unweighted"))]
-fn cohens_kappa<'py>(
-    py: Python<'py>,
-    table: &Bound<'py, PyAny>,
+fn cohens_kappa(
+    py: Python<'_>,
+    table: &Bound<'_, PyAny>,
     weights: &str,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyKappaResult> {
     let mh = Array2F64::extract(table)?;
     let mref = mh.as_mat_ref()?;
     let kw = parse_kappa_weights(weights)?;
     let res = py
         .detach(|| so_stats::cohens_kappa(mref, kw))
         .map_err(so_err_to_py)?;
-    kappa_to_dict(py, res)
+    Ok(PyKappaResult::from_dict(kappa_to_dict(py, res)?))
 }
 
 /// Fleiss' kappa multi-rater agreement for an N x k matrix of subject-by-category counts.
 #[pyfunction]
-fn fleiss_kappa<'py>(py: Python<'py>, table: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyDict>> {
+fn fleiss_kappa(py: Python<'_>, table: &Bound<'_, PyAny>) -> PyResult<PyKappaResult> {
     let mh = Array2F64::extract(table)?;
     let mref = mh.as_mat_ref()?;
     let res = py
         .detach(|| so_stats::fleiss_kappa(mref))
         .map_err(so_err_to_py)?;
-    kappa_to_dict(py, res)
+    Ok(PyKappaResult::from_dict(kappa_to_dict(py, res)?))
 }
 
 /// Fixed-effect or random-effects inverse-variance meta-analysis (`fixed`, `dl`, `pm`, `reml`).
 #[pyfunction]
 #[pyo3(signature = (effects, variances, method = "dl", alpha = 0.05))]
-fn meta_analysis<'py>(
-    py: Python<'py>,
-    effects: &Bound<'py, PyAny>,
-    variances: &Bound<'py, PyAny>,
+fn meta_analysis(
+    py: Python<'_>,
+    effects: &Bound<'_, PyAny>,
+    variances: &Bound<'_, PyAny>,
     method: &str,
     alpha: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyMetaAnalysisResult> {
     let eh = Array1F64::extract(effects)?;
     let vh = Array1F64::extract(variances)?;
     let es = eh.as_slice()?;
@@ -3061,7 +3221,7 @@ fn meta_analysis<'py>(
     out.set_item("h2", res.h2)?;
     out.set_item("weights", vec_f64_to_pyarray1(py, res.weights))?;
     out.set_item("method", meta_method_name(res.method))?;
-    Ok(out)
+    Ok(PyMetaAnalysisResult::from_dict(out))
 }
 
 // ============================================================================
@@ -3237,11 +3397,7 @@ fn covariance(
 
 /// Closed-form scale- and shift-invariant 1D simple ordinary least squares (`y = intercept + slope * x`).
 #[pyfunction]
-fn ols_1d<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    y: &Bound<'py, PyAny>,
-) -> PyResult<Bound<'py, PyDict>> {
+fn ols_1d(py: Python<'_>, x: &Bound<'_, PyAny>, y: &Bound<'_, PyAny>) -> PyResult<PyOls1dResult> {
     let xh = Array1F64::extract(x)?;
     let yh = Array1F64::extract(y)?;
     let xs = xh.as_slice()?;
@@ -3249,17 +3405,17 @@ fn ols_1d<'py>(
     let res = py
         .detach(|| so_stats::ols_1d(xs, ys))
         .map_err(so_err_to_py)?;
-    ols_1d_to_dict(py, res)
+    Ok(PyOls1dResult::from_dict(ols_1d_to_dict(py, res)?))
 }
 
 /// Closed-form scale- and shift-invariant weighted 1D simple linear regression.
 #[pyfunction]
-fn wls_1d<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    y: &Bound<'py, PyAny>,
-    weights: &Bound<'py, PyAny>,
-) -> PyResult<Bound<'py, PyDict>> {
+fn wls_1d(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
+    weights: &Bound<'_, PyAny>,
+) -> PyResult<PyOls1dResult> {
     let xh = Array1F64::extract(x)?;
     let yh = Array1F64::extract(y)?;
     let wh = Array1F64::extract(weights)?;
@@ -3269,7 +3425,7 @@ fn wls_1d<'py>(
     let res = py
         .detach(|| so_stats::wls_1d(xs, ys, ws))
         .map_err(so_err_to_py)?;
-    ols_1d_to_dict(py, res)
+    Ok(PyOls1dResult::from_dict(ols_1d_to_dict(py, res)?))
 }
 
 /// Two-sided Wald z-test statistical power for `effect` with standard error `se` at level `alpha`.
@@ -4108,13 +4264,13 @@ impl PyRcpsResult {
 /// K-fold Cross-Validation+ (`CV+`) distribution-free prediction intervals (Barber et al. 2021).
 #[pyfunction]
 #[pyo3(signature = (oof_residuals, fold_ids, fold_test_preds, alpha = 0.1))]
-fn cv_plus_intervals<'py>(
-    py: Python<'py>,
-    oof_residuals: &Bound<'py, PyAny>,
-    fold_ids: &Bound<'py, PyAny>,
-    fold_test_preds: &Bound<'py, PyAny>,
+fn cv_plus_intervals(
+    py: Python<'_>,
+    oof_residuals: &Bound<'_, PyAny>,
+    fold_ids: &Bound<'_, PyAny>,
+    fold_test_preds: &Bound<'_, PyAny>,
     #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyConformalIntervalsResult> {
     let rh = Array1F64::extract(oof_residuals)?;
     let fids = extract_usize_vec(fold_ids)?;
     let ph = Array2F64::extract(fold_test_preds)?;
@@ -4123,7 +4279,9 @@ fn cv_plus_intervals<'py>(
     let res = py
         .detach(|| so_stats::cv_plus_intervals(rs, &fids, pref, alpha))
         .map_err(so_err_to_py)?;
-    conformal_to_dict(py, res)
+    Ok(PyConformalIntervalsResult::from_dict(conformal_to_dict(
+        py, res,
+    )?))
 }
 
 /// Jackknife+-after-Bootstrap (`J+aB`, Kim, Xu & Barber 2020) conformal prediction intervals.
@@ -4136,15 +4294,15 @@ fn cv_plus_intervals<'py>(
     alpha = 0.1,
     aggregation = "mean",
 ))]
-fn jackknife_plus_after_bootstrap<'py>(
-    py: Python<'py>,
-    y_train: &Bound<'py, PyAny>,
-    in_bag_counts: &Bound<'py, PyAny>,
-    boot_train_preds: &Bound<'py, PyAny>,
-    boot_test_preds: &Bound<'py, PyAny>,
+fn jackknife_plus_after_bootstrap(
+    py: Python<'_>,
+    y_train: &Bound<'_, PyAny>,
+    in_bag_counts: &Bound<'_, PyAny>,
+    boot_train_preds: &Bound<'_, PyAny>,
+    boot_test_preds: &Bound<'_, PyAny>,
     #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha: f64,
     aggregation: &str,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyConformalIntervalsResult> {
     let yh = Array1F64::extract(y_train)?;
     let ibh = Array2F64::extract(in_bag_counts)?;
     let btr = Array2F64::extract(boot_train_preds)?;
@@ -4157,7 +4315,9 @@ fn jackknife_plus_after_bootstrap<'py>(
     let res = py
         .detach(|| so_stats::jackknife_plus_after_bootstrap(ys, ibref, btrref, bteref, alpha, agg))
         .map_err(so_err_to_py)?;
-    conformal_to_dict(py, res)
+    Ok(PyConformalIntervalsResult::from_dict(conformal_to_dict(
+        py, res,
+    )?))
 }
 
 /// Regularized Adaptive Prediction Sets (`RAPS`, Angelopoulos et al. 2021).
@@ -4177,18 +4337,18 @@ fn jackknife_plus_after_bootstrap<'py>(
     clippy::too_many_arguments,
     reason = "matches full RAPS regularization, randomization, and zero-set options"
 )]
-fn raps_prediction_sets<'py>(
-    py: Python<'py>,
-    cal_probs: &Bound<'py, PyAny>,
-    cal_labels: &Bound<'py, PyAny>,
-    test_probs: &Bound<'py, PyAny>,
+fn raps_prediction_sets(
+    py: Python<'_>,
+    cal_probs: &Bound<'_, PyAny>,
+    cal_labels: &Bound<'_, PyAny>,
+    test_probs: &Bound<'_, PyAny>,
     #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha: f64,
     #[pyo3(from_py_with = extract_f64_no_bool_py)] lambda_reg: f64,
     #[pyo3(from_py_with = extract_usize_no_bool_py)] k_reg: usize,
     #[pyo3(from_py_with = extract_strict_bool_py)] randomized: bool,
     #[pyo3(from_py_with = extract_strict_bool_py)] disallow_zero_sets: bool,
     #[pyo3(from_py_with = extract_u64_no_bool_py)] seed: u64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyApsResult> {
     let cph = Array2F64::extract(cal_probs)?;
     let cl = extract_usize_vec(cal_labels)?;
     let tph = Array2F64::extract(test_probs)?;
@@ -4211,7 +4371,7 @@ fn raps_prediction_sets<'py>(
             )
         })
         .map_err(so_err_to_py)?;
-    aps_result_to_dict(py, res)
+    Ok(PyApsResult::from_dict(aps_result_to_dict(py, res)?))
 }
 
 /// Group-conditional Mondrian split conformal regression.
@@ -4322,15 +4482,15 @@ fn mondrian_aps(
 /// Weighted Conformal Regression under covariate shift (Tibshirani et al. 2019).
 #[pyfunction]
 #[pyo3(signature = (cal_y, cal_pred, cal_weights, test_pred, test_weights, alpha = 0.1))]
-fn weighted_conformal_regression<'py>(
-    py: Python<'py>,
-    cal_y: &Bound<'py, PyAny>,
-    cal_pred: &Bound<'py, PyAny>,
-    cal_weights: &Bound<'py, PyAny>,
-    test_pred: &Bound<'py, PyAny>,
-    test_weights: &Bound<'py, PyAny>,
+fn weighted_conformal_regression(
+    py: Python<'_>,
+    cal_y: &Bound<'_, PyAny>,
+    cal_pred: &Bound<'_, PyAny>,
+    cal_weights: &Bound<'_, PyAny>,
+    test_pred: &Bound<'_, PyAny>,
+    test_weights: &Bound<'_, PyAny>,
     #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyConformalIntervalsResult> {
     let cy = Array1F64::extract(cal_y)?;
     let cp = Array1F64::extract(cal_pred)?;
     let cw = Array1F64::extract(cal_weights)?;
@@ -4344,7 +4504,9 @@ fn weighted_conformal_regression<'py>(
     let res = py
         .detach(|| so_stats::weighted_conformal_regression(cys, cps, cws, tps, tws, alpha))
         .map_err(so_err_to_py)?;
-    conformal_to_dict(py, res)
+    Ok(PyConformalIntervalsResult::from_dict(conformal_to_dict(
+        py, res,
+    )?))
 }
 
 /// Ensemble Batch Prediction Intervals (`EnbPI`, Xu & Xie 2021) for time-series forecasting.
@@ -4365,19 +4527,19 @@ fn weighted_conformal_regression<'py>(
     clippy::too_many_arguments,
     reason = "matches full EnbPI streaming conformal interval options"
 )]
-fn enbpi_intervals<'py>(
-    py: Python<'py>,
-    y_train: &Bound<'py, PyAny>,
-    in_bag_counts: &Bound<'py, PyAny>,
-    boot_train_preds: &Bound<'py, PyAny>,
-    boot_test_preds: &Bound<'py, PyAny>,
-    y_test: Option<&Bound<'py, PyAny>>,
+fn enbpi_intervals(
+    py: Python<'_>,
+    y_train: &Bound<'_, PyAny>,
+    in_bag_counts: &Bound<'_, PyAny>,
+    boot_train_preds: &Bound<'_, PyAny>,
+    boot_test_preds: &Bound<'_, PyAny>,
+    y_test: Option<&Bound<'_, PyAny>>,
     #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha: f64,
     aggregation: &str,
     #[pyo3(from_py_with = extract_strict_bool_py)] symmetric: bool,
     #[pyo3(from_py_with = extract_opt_usize_no_bool_py)] window_size: Option<usize>,
     #[pyo3(from_py_with = extract_usize_no_bool_py)] stride: usize,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyConformalIntervalsResult> {
     let yh = Array1F64::extract(y_train)?;
     let ibh = Array2F64::extract(in_bag_counts)?;
     let btr = Array2F64::extract(boot_train_preds)?;
@@ -4411,7 +4573,9 @@ fn enbpi_intervals<'py>(
             )
         })
         .map_err(so_err_to_py)?;
-    conformal_to_dict(py, res)
+    Ok(PyConformalIntervalsResult::from_dict(conformal_to_dict(
+        py, res,
+    )?))
 }
 
 /// Online Adaptive Conformal Inference (`ACI`, Gibbs & Candes 2021) and `AgACI` (Zaffran et al. 2022).
@@ -6379,11 +6543,11 @@ fn boschloo_exact_2x2(
 /// Jonckheere-Terpstra ordered-alternative nonparametric rank test across `k >= 2` groups.
 #[pyfunction]
 #[pyo3(signature = (groups, alternative = "two-sided"))]
-fn jonckheere_terpstra_test<'py>(
-    py: Python<'py>,
-    groups: &Bound<'py, PyAny>,
+fn jonckheere_terpstra_test(
+    py: Python<'_>,
+    groups: &Bound<'_, PyAny>,
     alternative: &str,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyHypothesisTestResult> {
     let g_arrs = extract_groups(groups)?;
     let mut slices = Vec::with_capacity(g_arrs.len());
     for g in &g_arrs {
@@ -6393,45 +6557,45 @@ fn jonckheere_terpstra_test<'py>(
     let res = py
         .detach(|| so_stats::jonckheere_terpstra_test(&slices, alt))
         .map_err(so_err_to_py)?;
-    hypothesis_test_to_dict(py, res)
+    Ok(PyHypothesisTestResult::new(res))
 }
 
 /// Page's L trend test for ordered repeated-measures blocks (`n_blocks x k_treatments`).
 #[pyfunction]
-fn page_trend_test<'py>(py: Python<'py>, data: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyDict>> {
+fn page_trend_test(py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<PyHypothesisTestResult> {
     let mh = Array2F64::extract(data)?;
     let mr = mh.as_mat_ref()?;
     let res = py
         .detach(|| so_stats::page_trend_test(mr))
         .map_err(so_err_to_py)?;
-    hypothesis_test_to_dict(py, res)
+    Ok(PyHypothesisTestResult::new(res))
 }
 
 /// One-sample Two One-Sided Tests (TOST) for mean equivalence within `[low, high]`.
 #[pyfunction]
-fn tost_1samp<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
+fn tost_1samp(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
     #[pyo3(from_py_with = extract_f64_no_bool_py)] low: f64,
     #[pyo3(from_py_with = extract_f64_no_bool_py)] high: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyTostResult> {
     let xh = Array1F64::extract(x)?;
     let xs = xh.as_slice()?;
     let res = py
         .detach(|| so_stats::tost_1samp(xs, low, high))
         .map_err(so_err_to_py)?;
-    tost_result_to_dict(py, res)
+    Ok(PyTostResult::from_dict(tost_result_to_dict(py, res)?))
 }
 
 /// Paired-sample Two One-Sided Tests (TOST) for mean difference equivalence within `[low, high]`.
 #[pyfunction]
-fn tost_paired<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    y: &Bound<'py, PyAny>,
+fn tost_paired(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
     #[pyo3(from_py_with = extract_f64_no_bool_py)] low: f64,
     #[pyo3(from_py_with = extract_f64_no_bool_py)] high: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyTostResult> {
     let xh = Array1F64::extract(x)?;
     let yh = Array1F64::extract(y)?;
     let xs = xh.as_slice()?;
@@ -6439,7 +6603,7 @@ fn tost_paired<'py>(
     let res = py
         .detach(|| so_stats::tost_paired(xs, ys, low, high))
         .map_err(so_err_to_py)?;
-    tost_result_to_dict(py, res)
+    Ok(PyTostResult::from_dict(tost_result_to_dict(py, res)?))
 }
 
 /// Two-proportion Two One-Sided Tests (TOST) for proportion difference equivalence within `[low, high]`.
@@ -6448,34 +6612,34 @@ fn tost_paired<'py>(
     clippy::too_many_arguments,
     reason = "matches so_stats::tost_two_proportions signature directly"
 )]
-fn tost_two_proportions<'py>(
-    py: Python<'py>,
+fn tost_two_proportions(
+    py: Python<'_>,
     #[pyo3(from_py_with = extract_u64_no_bool_py)] count1: u64,
     #[pyo3(from_py_with = extract_u64_no_bool_py)] n1: u64,
     #[pyo3(from_py_with = extract_u64_no_bool_py)] count2: u64,
     #[pyo3(from_py_with = extract_u64_no_bool_py)] n2: u64,
     #[pyo3(from_py_with = extract_f64_no_bool_py)] low: f64,
     #[pyo3(from_py_with = extract_f64_no_bool_py)] high: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyTostResult> {
     let res = py
         .detach(|| so_stats::tost_two_proportions(count1, n1, count2, n2, low, high))
         .map_err(so_err_to_py)?;
-    tost_result_to_dict(py, res)
+    Ok(PyTostResult::from_dict(tost_result_to_dict(py, res)?))
 }
 
 /// Fisher-z Two One-Sided Tests (TOST) for correlation equivalence within `[low, high]`.
 #[pyfunction]
-fn tost_correlation<'py>(
-    py: Python<'py>,
+fn tost_correlation(
+    py: Python<'_>,
     #[pyo3(from_py_with = extract_f64_no_bool_py)] r: f64,
     #[pyo3(from_py_with = extract_usize_no_bool_py)] n: usize,
     #[pyo3(from_py_with = extract_f64_no_bool_py)] low: f64,
     #[pyo3(from_py_with = extract_f64_no_bool_py)] high: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyTostResult> {
     let res = py
         .detach(|| so_stats::tost_correlation(r, n, low, high))
         .map_err(so_err_to_py)?;
-    tost_result_to_dict(py, res)
+    Ok(PyTostResult::from_dict(tost_result_to_dict(py, res)?))
 }
 
 /// Exact noncentral-t power of a one-sample t-test.
@@ -7662,21 +7826,21 @@ fn circular_resultant_length(py: Python<'_>, angles: &Bound<'_, PyAny>) -> PyRes
 
 /// Rayleigh's test of circular uniformity against a unimodal alternative.
 #[pyfunction]
-fn rayleigh_test<'py>(py: Python<'py>, angles: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyDict>> {
+fn rayleigh_test(py: Python<'_>, angles: &Bound<'_, PyAny>) -> PyResult<PyHypothesisTestResult> {
     let ah = Array1F64::extract(angles)?;
     let s = ah.as_slice()?;
     let res = py
         .detach(|| so_stats::rayleigh_test(s))
         .map_err(so_err_to_py)?;
-    hypothesis_test_to_dict(py, res)
+    Ok(PyHypothesisTestResult::new(res))
 }
 
 /// Watson-Williams F-test comparing mean directions across `k >= 2` circular samples.
 #[pyfunction]
-fn watson_williams_test<'py>(
-    py: Python<'py>,
-    groups: &Bound<'py, PyAny>,
-) -> PyResult<Bound<'py, PyDict>> {
+fn watson_williams_test(
+    py: Python<'_>,
+    groups: &Bound<'_, PyAny>,
+) -> PyResult<PyHypothesisTestResult> {
     let g_arrs = extract_groups(groups)?;
     let mut slices = Vec::with_capacity(g_arrs.len());
     for g in &g_arrs {
@@ -7685,7 +7849,7 @@ fn watson_williams_test<'py>(
     let res = py
         .detach(|| so_stats::watson_williams_test(&slices))
         .map_err(so_err_to_py)?;
-    hypothesis_test_to_dict(py, res)
+    Ok(PyHypothesisTestResult::new(res))
 }
 
 // ============================================================================
@@ -10729,11 +10893,11 @@ fn egger_test(
 
 /// Begg-Mazumdar rank-correlation test for funnel-plot asymmetry (`metafor::ranktest`).
 #[pyfunction]
-fn begg_mazumdar_test<'py>(
-    py: Python<'py>,
-    effects: &Bound<'py, PyAny>,
-    variances: &Bound<'py, PyAny>,
-) -> PyResult<Bound<'py, PyDict>> {
+fn begg_mazumdar_test(
+    py: Python<'_>,
+    effects: &Bound<'_, PyAny>,
+    variances: &Bound<'_, PyAny>,
+) -> PyResult<PyHypothesisTestResult> {
     let eh = extract_array1_f64_no_bool(effects, "effects")?;
     let vh = extract_array1_f64_no_bool(variances, "variances")?;
     let es = eh.as_slice()?;
@@ -10741,7 +10905,7 @@ fn begg_mazumdar_test<'py>(
     let res = py
         .detach(|| so_stats::begg_mazumdar_test(es, vs))
         .map_err(so_err_to_py)?;
-    hypothesis_test_to_dict(py, res)
+    Ok(PyHypothesisTestResult::new(res))
 }
 
 /// Duval-Tweedie iterative trim-and-fill publication-bias adjustment (`metafor::trimfill`).
@@ -14043,6 +14207,30 @@ fn sinkhorn_divergence(
 /// Register the `stats` submodule on `parent`.
 pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult<()> {
     let sub = PyModule::new(py, "stats")?;
+    // Track 5C Batch 5C-1: Frozen read-only Mapping rich handles for legacy stats endpoints
+    sub.add_class::<PyDescribeResult>()?;
+    sub.add_class::<PyChi2ContingencyResult>()?;
+    sub.add_class::<PyMultipleTestingResult>()?;
+    sub.add_class::<PyKdeResult>()?;
+    sub.add_class::<PyBootstrapResult>()?;
+    sub.add_class::<PyJackknifeResult>()?;
+    sub.add_class::<PyCupedResult>()?;
+    sub.add_class::<PyRatioMetricResult>()?;
+    sub.add_class::<PyMsprtResult>()?;
+    sub.add_class::<PyConformalIntervalsResult>()?;
+    sub.add_class::<PyApsResult>()?;
+    sub.add_class::<PyEcdfResult>()?;
+    sub.add_class::<PyLogRankSampleSizeResult>()?;
+    sub.add_class::<PyAndersonKsampResult>()?;
+    sub.add_class::<PyDunnettTestResult>()?;
+    sub.add_class::<PyPowerTransformResult>()?;
+    sub.add_class::<PyOddsRatioResult>()?;
+    sub.add_class::<PyRelativeRiskResult>()?;
+    sub.add_class::<PyConfIntResult>()?;
+    sub.add_class::<PyTostResult>()?;
+    sub.add_class::<PyKappaResult>()?;
+    sub.add_class::<PyMetaAnalysisResult>()?;
+    sub.add_class::<PyOls1dResult>()?;
     // Wave B3 Conformal rich frozen handles
     sub.add_class::<PyMondrianIntervals>()?;
     sub.add_class::<PyMondrianApsResult>()?;

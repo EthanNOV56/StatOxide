@@ -324,7 +324,91 @@ fn make_optim_config(tol: f64, max_iter: usize) -> OptimConfig {
     }
 }
 
-fn optim_result_to_dict<'py>(py: Python<'py>, res: OptimResult) -> PyResult<Bound<'py, PyDict>> {
+/// Frozen rich result handle returned by smooth, derivative-free, and proximal minimizers.
+#[pyclass(frozen, mapping, name = "OptimResult", module = "statoxide.optim")]
+struct PyOptimResult {
+    data: Py<PyDict>,
+}
+
+crate::impl_frozen_dict_handle!(PyOptimResult, "OptimResult");
+
+/// Frozen rich result handle returned by `solve_lp`.
+#[pyclass(frozen, mapping, name = "LpResult", module = "statoxide.optim")]
+struct PyLpResult {
+    data: Py<PyDict>,
+}
+
+crate::impl_frozen_dict_handle!(PyLpResult, "LpResult");
+
+/// Frozen rich result handle returned by `solve_quantile_lp`.
+#[pyclass(frozen, mapping, name = "QuantileLpResult", module = "statoxide.optim")]
+struct PyQuantileLpResult {
+    data: Py<PyDict>,
+}
+
+crate::impl_frozen_dict_handle!(PyQuantileLpResult, "QuantileLpResult");
+
+/// Frozen rich result handle returned by `solve_qp`.
+#[pyclass(frozen, mapping, name = "QpResult", module = "statoxide.optim")]
+struct PyQpResult {
+    data: Py<PyDict>,
+}
+
+crate::impl_frozen_dict_handle!(PyQpResult, "QpResult");
+
+/// Frozen rich result handle returned by `solve_elastic_net_cd` and `solve_elastic_net_gram_cd`.
+#[pyclass(
+    frozen,
+    mapping,
+    name = "ElasticNetCdResult",
+    module = "statoxide.optim"
+)]
+struct PyElasticNetCdResult {
+    data: Py<PyDict>,
+}
+
+crate::impl_frozen_dict_handle!(PyElasticNetCdResult, "ElasticNetCdResult");
+
+/// Frozen rich result handle returned by `solve_elastic_net_path` and `solve_elastic_net_gram_path`.
+#[pyclass(
+    frozen,
+    mapping,
+    name = "ElasticNetPathResult",
+    module = "statoxide.optim"
+)]
+struct PyElasticNetPathResult {
+    data: Py<PyDict>,
+}
+
+crate::impl_frozen_dict_handle!(PyElasticNetPathResult, "ElasticNetPathResult");
+
+/// Frozen rich result handle returned by `solve_woodbury_admm_qp`.
+#[pyclass(
+    frozen,
+    mapping,
+    name = "WoodburyAdmmQpResult",
+    module = "statoxide.optim"
+)]
+struct PyWoodburyAdmmQpResult {
+    data: Py<PyDict>,
+}
+
+crate::impl_frozen_dict_handle!(PyWoodburyAdmmQpResult, "WoodburyAdmmQpResult");
+
+/// Frozen rich result handle returned by `solve_log_barrier_qp`.
+#[pyclass(
+    frozen,
+    mapping,
+    name = "LogBarrierQpResult",
+    module = "statoxide.optim"
+)]
+struct PyLogBarrierQpResult {
+    data: Py<PyDict>,
+}
+
+crate::impl_frozen_dict_handle!(PyLogBarrierQpResult, "LogBarrierQpResult");
+
+fn optim_result_to_handle(py: Python<'_>, res: OptimResult) -> PyResult<PyOptimResult> {
     let out = PyDict::new(py);
     out.set_item("x", vec_f64_to_pyarray1(py, res.x))?;
     out.set_item("value", res.value)?;
@@ -341,7 +425,7 @@ fn optim_result_to_dict<'py>(py: Python<'py>, res: OptimResult) -> PyResult<Boun
         Some(h) => out.set_item("inv_hessian", mat_to_pyarray2(py, h.as_ref())?)?,
         None => out.set_item("inv_hessian", py.None())?,
     }
-    Ok(out)
+    Ok(PyOptimResult::from_dict(out))
 }
 
 fn opt_bound_value(v: f64, is_lower: bool) -> Option<f64> {
@@ -408,7 +492,7 @@ fn solve_lp<'py>(
     b: &Bound<'py, PyAny>,
     tol: f64,
     max_iter: usize,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyLpResult> {
     let c_holder = Array1F64::extract(c)?;
     let a_holder = Array2F64::extract(a)?;
     let b_holder = Array1F64::extract(b)?;
@@ -436,7 +520,7 @@ fn solve_lp<'py>(
     out.set_item("complementarity", res.complementarity)?;
     out.set_item("iterations", res.iterations)?;
     out.set_item("converged", res.converged)?;
-    Ok(out)
+    Ok(PyLpResult::from_dict(out))
 }
 
 /// Solve linear quantile regression $\min_\beta \sum_i \rho_\tau(y_i - x_i^\top \beta)$.
@@ -449,7 +533,7 @@ fn solve_quantile_lp<'py>(
     tau: f64,
     tol: f64,
     max_iter: usize,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyQuantileLpResult> {
     let x_holder = Array2F64::extract(x)?;
     let y_holder = Array1F64::extract(y)?;
     let x_ref = x_holder.as_mat_ref()?;
@@ -472,7 +556,7 @@ fn solve_quantile_lp<'py>(
     out.set_item("primal_residual", res.lp_result.primal_residual)?;
     out.set_item("dual_residual", res.lp_result.dual_residual)?;
     out.set_item("duality_gap", res.lp_result.duality_gap)?;
-    Ok(out)
+    Ok(PyQuantileLpResult::from_dict(out))
 }
 
 /// Solve a convex quadratic program:
@@ -493,7 +577,7 @@ fn solve_qp<'py>(
     h_ineq: Option<&Bound<'py, PyAny>>,
     tol: f64,
     max_iter: usize,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyQpResult> {
     let h_holder = Array2F64::extract(h)?;
     let c_holder = Array1F64::extract(c)?;
     let eq_holders = match (a_eq, b_eq) {
@@ -547,7 +631,7 @@ fn solve_qp<'py>(
     out.set_item("complementarity", res.complementarity)?;
     out.set_item("iterations", res.iterations)?;
     out.set_item("converged", res.converged)?;
-    Ok(out)
+    Ok(PyQpResult::from_dict(out))
 }
 
 /// Solve weighted ElasticNet ($L_1 + L_2$) penalized least squares via active-set coordinate descent.
@@ -573,7 +657,7 @@ fn solve_elastic_net_cd<'py>(
     weights: Option<&Bound<'py, PyAny>>,
     tol: f64,
     max_iter: usize,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyElasticNetCdResult> {
     let x_holder = Array2F64::extract(x)?;
     let y_holder = Array1F64::extract(y)?;
     let w_holder = match weights {
@@ -624,7 +708,7 @@ fn solve_elastic_net_cd<'py>(
     out.set_item("max_kkt_violation", res.max_kkt_violation)?;
     out.set_item("iterations", res.iterations)?;
     out.set_item("converged", res.converged)?;
-    Ok(out)
+    Ok(PyElasticNetCdResult::from_dict(out))
 }
 
 /// Find a root $x^* \in [a, b]$ satisfying $f(x^*) = 0$ via the Brent–Dekker algorithm.
@@ -705,7 +789,7 @@ fn nelder_mead<'py>(
     x0: &Bound<'py, PyAny>,
     tol: f64,
     max_iter: usize,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyOptimResult> {
     require_callable(func, "func")?;
     let x0_holder = Array1F64::extract(x0)?;
     let x0_slice = x0_holder.as_slice()?;
@@ -720,7 +804,7 @@ fn nelder_mead<'py>(
     if let Some(e) = obj.err.into_inner() {
         return Err(e);
     }
-    optim_result_to_dict(py, res.map_err(so_err_to_py)?)
+    optim_result_to_handle(py, res.map_err(so_err_to_py)?)
 }
 
 /// Derivative-free Powell conjugate direction-set minimization.
@@ -732,7 +816,7 @@ fn powell<'py>(
     x0: &Bound<'py, PyAny>,
     tol: f64,
     max_iter: usize,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyOptimResult> {
     require_callable(func, "func")?;
     let x0_holder = Array1F64::extract(x0)?;
     let x0_slice = x0_holder.as_slice()?;
@@ -752,7 +836,7 @@ fn powell<'py>(
     if let Some(e) = obj.err.into_inner() {
         return Err(e);
     }
-    optim_result_to_dict(py, res.map_err(so_err_to_py)?)
+    optim_result_to_handle(py, res.map_err(so_err_to_py)?)
 }
 
 /// Dense BFGS quasi-Newton minimization with Strong Wolfe line search.
@@ -767,7 +851,7 @@ fn minimize_bfgs<'py>(
     grad: Option<&Bound<'py, PyAny>>,
     tol: f64,
     max_iter: usize,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyOptimResult> {
     require_callable(func, "func")?;
     let x0_holder = Array1F64::extract(x0)?;
     let x0_slice = x0_holder.as_slice()?;
@@ -792,7 +876,7 @@ fn minimize_bfgs<'py>(
         }
         res.map_err(so_err_to_py)?
     };
-    optim_result_to_dict(py, solved)
+    optim_result_to_handle(py, solved)
 }
 
 /// Limited-memory L-BFGS minimization with Strong Wolfe line search.
@@ -808,7 +892,7 @@ fn minimize_lbfgs<'py>(
     m: usize,
     tol: f64,
     max_iter: usize,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyOptimResult> {
     require_callable(func, "func")?;
     let x0_holder = Array1F64::extract(x0)?;
     let x0_slice = x0_holder.as_slice()?;
@@ -837,7 +921,7 @@ fn minimize_lbfgs<'py>(
         }
         res.map_err(so_err_to_py)?
     };
-    optim_result_to_dict(py, solved)
+    optim_result_to_handle(py, solved)
 }
 
 /// Box-constrained L-BFGS-B minimization (Byrd–Lu–Nocedal–Zhu).
@@ -861,7 +945,7 @@ fn minimize_lbfgs_b<'py>(
     m: usize,
     tol: f64,
     max_iter: usize,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyOptimResult> {
     require_callable(func, "func")?;
     let x0_holder = Array1F64::extract(x0)?;
     let x0_slice = x0_holder.as_slice()?;
@@ -894,7 +978,7 @@ fn minimize_lbfgs_b<'py>(
         }
         res.map_err(so_err_to_py)?
     };
-    optim_result_to_dict(py, solved)
+    optim_result_to_handle(py, solved)
 }
 
 /// Trust-Region Newton-CG minimization (Steihaug–Toint truncated CG) using exact
@@ -909,7 +993,7 @@ fn minimize_trust_region_ncg<'py>(
     x0: &Bound<'py, PyAny>,
     tol: f64,
     max_iter: usize,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyOptimResult> {
     require_callable(func, "func")?;
     require_callable(grad, "grad")?;
     require_callable(hvp, "hvp")?;
@@ -924,7 +1008,7 @@ fn minimize_trust_region_ncg<'py>(
     if let Some(e) = obj.err.into_inner() {
         return Err(e);
     }
-    optim_result_to_dict(py, res.map_err(so_err_to_py)?)
+    optim_result_to_handle(py, res.map_err(so_err_to_py)?)
 }
 
 /// Levenberg–Marquardt nonlinear least-squares solver minimizing $\frac{1}{2} \|r(x)\|_2^2$.
@@ -939,7 +1023,7 @@ fn minimize_levenberg_marquardt<'py>(
     jacobian: Option<&Bound<'py, PyAny>>,
     tol: f64,
     max_iter: usize,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyOptimResult> {
     require_callable(residuals, "residuals")?;
     if let Some(jac_fn) = jacobian {
         require_callable(jac_fn, "jacobian")?;
@@ -985,7 +1069,7 @@ fn minimize_levenberg_marquardt<'py>(
         }
         res.map_err(so_err_to_py)?
     };
-    optim_result_to_dict(py, solved)
+    optim_result_to_handle(py, solved)
 }
 
 fn extract_box_bound_array<'py>(obj: &Bound<'py, PyAny>, dim: usize) -> PyResult<Array1F64<'py>> {
@@ -1107,7 +1191,7 @@ fn solve_elastic_net_path<'py>(
     weights: Option<&Bound<'py, PyAny>>,
     tol: f64,
     max_iter: usize,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyElasticNetPathResult> {
     let x_holder = Array2F64::extract(x)?;
     let y_holder = Array1F64::extract(y)?;
     let lam_holder = Array1F64::extract(lambdas)?;
@@ -1169,7 +1253,7 @@ fn solve_elastic_net_path<'py>(
     )?;
     out.set_item("iterations", vec_usize_to_pyarray1(py, res.iterations)?)?;
     out.set_item("converged", vec_bool_to_pyarray1(py, res.converged))?;
-    Ok(out)
+    Ok(PyElasticNetPathResult::from_dict(out))
 }
 
 fn call_py_prox_into<'py>(
@@ -1224,7 +1308,7 @@ fn minimize_fista<'py>(
     step_size: f64,
     tol: f64,
     max_iter: usize,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyOptimResult> {
     require_callable(func, "func")?;
     require_callable(prox, "prox")?;
     if !step_size.is_finite() || step_size <= 0.0 {
@@ -1270,7 +1354,7 @@ fn minimize_fista<'py>(
     if let Some(e) = prox_err.into_inner() {
         return Err(e);
     }
-    optim_result_to_dict(py, res.map_err(so_err_to_py)?)
+    optim_result_to_handle(py, res.map_err(so_err_to_py)?)
 }
 
 /// Solve weighted ElasticNet ($L_1 + L_2$) directly from $p \times p$ sufficient statistics
@@ -1314,7 +1398,7 @@ fn solve_elastic_net_gram_cd<'py>(
     penalty_factors: Option<&Bound<'py, PyAny>>,
     tol: f64,
     max_iter: usize,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyElasticNetCdResult> {
     let xtx_holder = Array2F64::extract(xtx)?;
     let xty_holder = Array1F64::extract(xty)?;
     let x_mean_holder = match x_mean {
@@ -1370,7 +1454,7 @@ fn solve_elastic_net_gram_cd<'py>(
     out.set_item("max_kkt_violation", res.max_kkt_violation)?;
     out.set_item("iterations", res.iterations)?;
     out.set_item("converged", res.converged)?;
-    Ok(out)
+    Ok(PyElasticNetCdResult::from_dict(out))
 }
 
 /// Solve a warm-started ElasticNet regularization path across `lambdas` directly from
@@ -1408,7 +1492,7 @@ fn solve_elastic_net_gram_path<'py>(
     penalty_factors: Option<&Bound<'py, PyAny>>,
     tol: f64,
     max_iter: usize,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyElasticNetPathResult> {
     let xtx_holder = Array2F64::extract(xtx)?;
     let xty_holder = Array1F64::extract(xty)?;
     let lam_holder = Array1F64::extract(lambdas)?;
@@ -1479,7 +1563,7 @@ fn solve_elastic_net_gram_path<'py>(
     )?;
     out.set_item("iterations", vec_usize_to_pyarray1(py, iterations)?)?;
     out.set_item("converged", vec_bool_to_pyarray1(py, converged))?;
-    Ok(out)
+    Ok(PyElasticNetPathResult::from_dict(out))
 }
 
 /// Solve the non-negative Gram-matrix Ridge quadratic program
@@ -1519,11 +1603,21 @@ fn solve_non_negative_gram_ridge_active_set<'py>(
 }
 
 fn extract_admm_warm_start(obj: &Bound<'_, PyAny>) -> PyResult<AdmmWarmStart> {
-    let dict = obj.cast::<PyDict>().map_err(|_| {
-        PyTypeError::new_err(
+    let owned_dict;
+    let dict = if let Ok(d) = obj.cast::<PyDict>() {
+        d
+    } else if obj.hasattr("to_dict")? {
+        owned_dict = obj.call_method0("to_dict")?.cast_into::<PyDict>().map_err(|_| {
+            PyTypeError::new_err(
+                "`warm_start` must be a dict with keys 'x', 'z_box', 'z_lin', 'y_box', 'y_lin' (or empty dict)",
+            )
+        })?;
+        &owned_dict
+    } else {
+        return Err(PyTypeError::new_err(
             "`warm_start` must be a dict with keys 'x', 'z_box', 'z_lin', 'y_box', 'y_lin' (or empty dict)",
-        )
-    })?;
+        ));
+    };
     if dict.is_empty() {
         return Ok(AdmmWarmStart::default());
     }
@@ -1595,7 +1689,7 @@ fn solve_woodbury_admm_qp<'py>(
     max_iter: usize,
     adaptive_rho: bool,
     warm_start: Option<&Bound<'py, PyAny>>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyWoodburyAdmmQpResult> {
     let dq_holder = Array1F64::extract(diag_q)?;
     let c_holder = Array1F64::extract(c)?;
     let dq_slice = dq_holder.as_slice()?;
@@ -1737,7 +1831,7 @@ fn solve_woodbury_admm_qp<'py>(
         ws_dict.set_item("y_lin", vec_f64_to_pyarray1(py, ws.y_lin))?;
         out.set_item("warm_start", ws_dict)?;
     }
-    Ok(out)
+    Ok(PyWoodburyAdmmQpResult::from_dict(out))
 }
 
 /// Solve the strictly convex quadratic-plus-log-barrier optimization problem
@@ -1752,7 +1846,7 @@ fn solve_log_barrier_qp<'py>(
     tol: f64,
     max_newton_iter: usize,
     max_ccd_iter: usize,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyLogBarrierQpResult> {
     let q_holder = Array2F64::extract(q)?;
     let b_holder = Array1F64::extract(b)?;
     let q_ref = q_holder.as_mat_ref()?;
@@ -1777,12 +1871,20 @@ fn solve_log_barrier_qp<'py>(
     out.set_item("converged", res.converged)?;
     out.set_item("used_ccd_fallback", res.used_ccd_fallback)?;
     out.set_item("status", optim_status_str(res.status))?;
-    Ok(out)
+    Ok(PyLogBarrierQpResult::from_dict(out))
 }
 
 /// Register the `optim` submodule on `parent`.
 pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult<()> {
     let sub = PyModule::new(py, "optim")?;
+    sub.add_class::<PyOptimResult>()?;
+    sub.add_class::<PyLpResult>()?;
+    sub.add_class::<PyQuantileLpResult>()?;
+    sub.add_class::<PyQpResult>()?;
+    sub.add_class::<PyElasticNetCdResult>()?;
+    sub.add_class::<PyElasticNetPathResult>()?;
+    sub.add_class::<PyWoodburyAdmmQpResult>()?;
+    sub.add_class::<PyLogBarrierQpResult>()?;
     sub.add_function(wrap_pyfunction!(brent_root, &sub)?)?;
     sub.add_function(wrap_pyfunction!(brent_min, &sub)?)?;
     sub.add_function(wrap_pyfunction!(golden_section_min, &sub)?)?;

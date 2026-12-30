@@ -57,8 +57,9 @@ use crate::numpy_bridge::{
 use crate::panel::extract_fe_groups_opt;
 use crate::reg::{parse_glm_family, resolve_glm_link};
 use crate::result_common::{
-    PyReadonlyMapping, PySummaryTable, mapping_contains, mapping_get, mapping_getitem,
-    mapping_items, mapping_iter, mapping_keys, mapping_len, mapping_values, parse_missing_policy,
+    PyReadonlyMapping, PySummaryTable, define_frozen_mapping_handle, mapping_contains, mapping_get,
+    mapping_getitem, mapping_items, mapping_iter, mapping_keys, mapping_len, mapping_values,
+    parse_missing_policy,
 };
 use crate::survival::parse_tie_method;
 use crate::{conf_int_to_dict, parse_typed_weights, so_err_to_py};
@@ -7428,6 +7429,13 @@ fn ess_basic_matrix(py: Python<'_>, draws: &Bound<'_, PyAny>) -> PyResult<f64> {
         .map_err(so_err_to_py)
 }
 
+define_frozen_mapping_handle!(
+    PyHacMeanTestResult,
+    name = "HacMeanTestResult",
+    module = "statoxide.infer",
+    doc = "Frozen 1D HAC mean test result handle returned by `hac_mean_test`."
+);
+
 /// Lightweight 1D HAC mean test for $H_0: \mu = 0$ on a regularly-spaced series `x`.
 ///
 /// Accepts `kernel` (`"bartlett"`, `"parzen"`, or `"quadratic_spectral"` / `"qs"`),
@@ -7439,15 +7447,15 @@ fn ess_basic_matrix(py: Python<'_>, draws: &Bound<'_, PyAny>) -> PyResult<f64> {
     signature = (x, *, kernel = "bartlett", lags = None, bandwidth = None, auto = None, small_sample_adjust = false),
     text_signature = "(x, *, kernel='bartlett', lags=None, bandwidth=None, auto=None, small_sample_adjust=False)"
 )]
-fn hac_mean_test<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
+fn hac_mean_test(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
     kernel: &str,
-    lags: Option<&Bound<'py, PyAny>>,
-    bandwidth: Option<&Bound<'py, PyAny>>,
+    lags: Option<&Bound<'_, PyAny>>,
+    bandwidth: Option<&Bound<'_, PyAny>>,
     auto: Option<&str>,
     small_sample_adjust: bool,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyHacMeanTestResult> {
     validate_numeric_py_input(x, "x")?;
     let x_arr = Array1F64::extract(x)?;
     let x_slice = x_arr.as_slice()?;
@@ -7507,7 +7515,7 @@ fn hac_mean_test<'py>(
     out.set_item("long_run_variance", res.long_run_variance)?;
     out.set_item("bandwidth", res.bandwidth)?;
     out.set_item("n", res.n)?;
-    Ok(out)
+    Ok(PyHacMeanTestResult::from_dict(out))
 }
 
 /// Construct a composable Hájek weighted mean [`Estimate`] aligned to the active retained
@@ -8542,6 +8550,7 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_class::<PyRubinScalarResult>()?;
     sub.add_class::<PyRubinWaldResult>()?;
     sub.add_class::<PyRubinMultivarResult>()?;
+    sub.add_class::<PyHacMeanTestResult>()?;
     sub.add_function(wrap_pyfunction!(sample, &sub)?)?;
     sub.add_function(wrap_pyfunction!(sample_from_ids, &sub)?)?;
     sub.add_function(wrap_pyfunction!(compare_inference, &sub)?)?;

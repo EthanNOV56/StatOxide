@@ -12,13 +12,13 @@
 use numpy::{
     PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3, PyUntypedArrayMethods,
 };
-use pyo3::exceptions::{PyKeyError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyAttributeError, PyKeyError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyIterator, PyList, PyString};
 use so_core::{
-    CoefficientRow, ConfInt, FitDiagnostics, FixedEffectsDisplay, InterceptPosition, MissingPolicy,
-    ModelColumn, SoError, SoResult, StarPreset, SummaryTable, TableFormat, TabularFit,
-    UncertaintyDisplay, WeightKind, etable as core_etable,
+    CoefficientRow, ConfInt, FitDiagnostics, FixedEffectsDisplay, HypothesisTest,
+    InterceptPosition, MissingPolicy, ModelColumn, SoError, SoResult, StarPreset, SummaryTable,
+    TableFormat, TabularFit, UncertaintyDisplay, WeightKind, etable as core_etable,
 };
 use so_dist::{ContinuousDist, StudentT};
 use so_formula::FormulaEncoding;
@@ -880,6 +880,562 @@ pub(crate) fn mapping_get<'py, T: PyReadonlyMapping>(
         }),
     }
 }
+
+/// Invoke a custom `__repr__` formatter closure or function pointer without triggering
+/// `clippy::redundant_closure_call` inside macro expansions.
+pub(crate) fn format_repr_with<T>(val: &T, f: impl FnOnce(&T) -> String) -> String {
+    f(val)
+}
+
+/// Default deterministic `__repr__` for [`PyReadonlyMapping`] handles when no custom
+/// formatter is specified.
+#[allow(
+    dead_code,
+    reason = "Track 5C Step 0 helper used by impl_readonly_mapping_pymethods! default-name arm"
+)]
+pub(crate) fn mapping_default_repr<T: PyReadonlyMapping>(
+    handle: &T,
+    py: Python<'_>,
+    py_name: &str,
+) -> PyResult<String> {
+    let keys = mapping_keys(handle, py)?;
+    let mut names = Vec::with_capacity(keys.len());
+    for item in keys.iter() {
+        names.push(item.str()?.to_str()?.to_owned());
+    }
+    Ok(format!("{py_name}(keys=[{}])", names.join(", ")))
+}
+
+/// Python attribute lookup helper for immutable dict-backed frozen handles.
+///
+/// Supports direct key access (`res.statistic`) and trailing-underscore fallback for
+/// Python keywords or `Mapping` method names (`res.lambda_` -> `"lambda"`, `res.values_` -> `"values"`).
+#[allow(
+    dead_code,
+    reason = "Track 5C Step 0 helper used by define_frozen_mapping_handle! across 5C-1..5C-4 batches"
+)]
+pub(crate) fn frozen_dict_getattr<'py>(
+    dict: &Bound<'py, PyDict>,
+    py_name: &str,
+    attr: &str,
+) -> PyResult<Bound<'py, PyAny>> {
+    if attr.starts_with("__") && attr.ends_with("__") {
+        return Err(PyAttributeError::new_err(format!(
+            "'{py_name}' object has no attribute '{attr}'"
+        )));
+    }
+    if let Some(val) = dict.get_item(attr)? {
+        return Ok(val);
+    }
+    if let Some(stripped) = attr.strip_suffix('_')
+        && !stripped.is_empty()
+        && let Some(val) = dict.get_item(stripped)?
+    {
+        return Ok(val);
+    }
+    Err(PyAttributeError::new_err(format!(
+        "'{py_name}' object has no attribute '{attr}'"
+    )))
+}
+
+/// Return sorted Python attribute names (mapping methods + public dict keys) for `__dir__`.
+#[allow(
+    dead_code,
+    reason = "Track 5C Step 0 helper used by define_frozen_mapping_handle! across 5C-1..5C-4 batches"
+)]
+pub(crate) fn frozen_dict_dir<'py>(
+    py: Python<'py>,
+    dict: &Bound<'py, PyDict>,
+) -> PyResult<Bound<'py, PyList>> {
+    const MAPPING_ATTRS: &[&str] = &["get", "items", "keys", "to_dict", "values"];
+    const PY_KEYWORDS: &[&str] = &[
+        "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del",
+        "elif", "else", "except", "finally", "for", "from", "global", "if", "import", "in", "is",
+        "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while", "with",
+        "yield",
+    ];
+    let mut names: Vec<String> = MAPPING_ATTRS.iter().map(|&s| s.to_owned()).collect();
+    for k in dict.keys().iter() {
+        if let Ok(ks) = k.extract::<String>() {
+            if PY_KEYWORDS.contains(&ks.as_str()) || MAPPING_ATTRS.contains(&ks.as_str()) {
+                names.push(format!("{ks}_"));
+            } else {
+                names.push(ks);
+            }
+        }
+    }
+    names.sort();
+    names.dedup();
+    PyList::new(py, names)
+}
+
+/// Deterministic `__repr__` formatter for immutable dict-backed frozen handles.
+#[allow(
+    dead_code,
+    reason = "Track 5C Step 0 helper used by define_frozen_mapping_handle! across 5C-1..5C-4 batches"
+)]
+pub(crate) fn frozen_dict_repr(py_name: &str, dict: &Bound<'_, PyDict>) -> String {
+    let mut names = Vec::with_capacity(dict.len());
+    for k in dict.keys().iter() {
+        if let Ok(s) = k.extract::<String>() {
+            names.push(s);
+        }
+    }
+    format!("{py_name}(keys=[{}])", names.join(", "))
+}
+
+/// Outer-wrapping declarative macro emitting ONE `#[pyo3::pymethods]` block containing the
+/// full read-only `Mapping` surface (`to_dict`, `__getitem__`, `__contains__`, `__len__`,
+/// `__iter__`, `keys`, `values`, `items`, `get`) plus `__repr__` and any custom `#[getter]`s
+/// or methods.
+///
+/// Required because `so-py` compiles under PyO3 `0.28.3` + `abi3-py311` without the
+/// `multiple-pymethods` feature.
+macro_rules! impl_readonly_mapping_pymethods {
+    (
+        $ty:ty,
+        repr = $repr_fn:expr
+        $(, { $($extra:tt)* })?
+        $(,)?
+    ) => {
+        #[::pyo3::pymethods]
+        impl $ty {
+            $($($extra)*)?
+
+            fn to_dict<'py>(
+                &self,
+                py: ::pyo3::Python<'py>,
+            ) -> ::pyo3::PyResult<::pyo3::Bound<'py, ::pyo3::types::PyDict>> {
+                crate::result_common::PyReadonlyMapping::mapping_dict(self, py)
+            }
+
+            fn __getitem__<'py>(
+                &self,
+                py: ::pyo3::Python<'py>,
+                key: &::pyo3::Bound<'py, ::pyo3::PyAny>,
+            ) -> ::pyo3::PyResult<::pyo3::Bound<'py, ::pyo3::PyAny>> {
+                crate::result_common::mapping_getitem(self, py, key)
+            }
+
+            fn __contains__(
+                &self,
+                py: ::pyo3::Python<'_>,
+                key: &::pyo3::Bound<'_, ::pyo3::PyAny>,
+            ) -> ::pyo3::PyResult<bool> {
+                crate::result_common::mapping_contains(self, py, key)
+            }
+
+            fn __len__(&self, py: ::pyo3::Python<'_>) -> ::pyo3::PyResult<usize> {
+                crate::result_common::mapping_len(self, py)
+            }
+
+            fn __iter__<'py>(
+                &self,
+                py: ::pyo3::Python<'py>,
+            ) -> ::pyo3::PyResult<::pyo3::Bound<'py, ::pyo3::types::PyIterator>> {
+                crate::result_common::mapping_iter(self, py)
+            }
+
+            fn keys<'py>(
+                &self,
+                py: ::pyo3::Python<'py>,
+            ) -> ::pyo3::PyResult<::pyo3::Bound<'py, ::pyo3::types::PyList>> {
+                crate::result_common::mapping_keys(self, py)
+            }
+
+            fn values<'py>(
+                &self,
+                py: ::pyo3::Python<'py>,
+            ) -> ::pyo3::PyResult<::pyo3::Bound<'py, ::pyo3::types::PyList>> {
+                crate::result_common::mapping_values(self, py)
+            }
+
+            fn items<'py>(
+                &self,
+                py: ::pyo3::Python<'py>,
+            ) -> ::pyo3::PyResult<::pyo3::Bound<'py, ::pyo3::types::PyList>> {
+                crate::result_common::mapping_items(self, py)
+            }
+
+            #[pyo3(signature = (key, default = None))]
+            fn get<'py>(
+                &self,
+                py: ::pyo3::Python<'py>,
+                key: &::pyo3::Bound<'py, ::pyo3::PyAny>,
+                default: ::core::option::Option<&::pyo3::Bound<'py, ::pyo3::PyAny>>,
+            ) -> ::pyo3::PyResult<::pyo3::Bound<'py, ::pyo3::PyAny>> {
+                crate::result_common::mapping_get(self, py, key, default)
+            }
+
+            fn __repr__(&self) -> ::std::string::String {
+                crate::result_common::format_repr_with(self, $repr_fn)
+            }
+        }
+    };
+    (
+        $ty:ty,
+        name = $py_name:literal
+        $(, { $($extra:tt)* })?
+        $(,)?
+    ) => {
+        #[::pyo3::pymethods]
+        impl $ty {
+            $($($extra)*)?
+
+            fn to_dict<'py>(
+                &self,
+                py: ::pyo3::Python<'py>,
+            ) -> ::pyo3::PyResult<::pyo3::Bound<'py, ::pyo3::types::PyDict>> {
+                crate::result_common::PyReadonlyMapping::mapping_dict(self, py)
+            }
+
+            fn __getitem__<'py>(
+                &self,
+                py: ::pyo3::Python<'py>,
+                key: &::pyo3::Bound<'py, ::pyo3::PyAny>,
+            ) -> ::pyo3::PyResult<::pyo3::Bound<'py, ::pyo3::PyAny>> {
+                crate::result_common::mapping_getitem(self, py, key)
+            }
+
+            fn __contains__(
+                &self,
+                py: ::pyo3::Python<'_>,
+                key: &::pyo3::Bound<'_, ::pyo3::PyAny>,
+            ) -> ::pyo3::PyResult<bool> {
+                crate::result_common::mapping_contains(self, py, key)
+            }
+
+            fn __len__(&self, py: ::pyo3::Python<'_>) -> ::pyo3::PyResult<usize> {
+                crate::result_common::mapping_len(self, py)
+            }
+
+            fn __iter__<'py>(
+                &self,
+                py: ::pyo3::Python<'py>,
+            ) -> ::pyo3::PyResult<::pyo3::Bound<'py, ::pyo3::types::PyIterator>> {
+                crate::result_common::mapping_iter(self, py)
+            }
+
+            fn keys<'py>(
+                &self,
+                py: ::pyo3::Python<'py>,
+            ) -> ::pyo3::PyResult<::pyo3::Bound<'py, ::pyo3::types::PyList>> {
+                crate::result_common::mapping_keys(self, py)
+            }
+
+            fn values<'py>(
+                &self,
+                py: ::pyo3::Python<'py>,
+            ) -> ::pyo3::PyResult<::pyo3::Bound<'py, ::pyo3::types::PyList>> {
+                crate::result_common::mapping_values(self, py)
+            }
+
+            fn items<'py>(
+                &self,
+                py: ::pyo3::Python<'py>,
+            ) -> ::pyo3::PyResult<::pyo3::Bound<'py, ::pyo3::types::PyList>> {
+                crate::result_common::mapping_items(self, py)
+            }
+
+            #[pyo3(signature = (key, default = None))]
+            fn get<'py>(
+                &self,
+                py: ::pyo3::Python<'py>,
+                key: &::pyo3::Bound<'py, ::pyo3::PyAny>,
+                default: ::core::option::Option<&::pyo3::Bound<'py, ::pyo3::PyAny>>,
+            ) -> ::pyo3::PyResult<::pyo3::Bound<'py, ::pyo3::PyAny>> {
+                crate::result_common::mapping_get(self, py, key, default)
+            }
+
+            fn __repr__(&self, py: ::pyo3::Python<'_>) -> ::pyo3::PyResult<::std::string::String> {
+                crate::result_common::mapping_default_repr(self, py, $py_name)
+            }
+        }
+    };
+}
+
+#[allow(
+    unused_imports,
+    reason = "Track 5C Step 0 macro exported for rich mapping handles"
+)]
+pub(crate) use impl_readonly_mapping_pymethods;
+
+/// Define a frozen, read-only `Mapping`-compatible Python rich handle backed by an immutable
+/// `Py<PyDict>` with automatic attribute access (`res.<field>`, with trailing-`_` fallback for
+/// Python keywords / `Mapping` methods), `__dir__`, deterministic `__repr__`, and copy-safe
+/// `to_dict()`.
+#[allow(
+    unused_macros,
+    reason = "Track 5C Step 0 macro exported for 5C-1..5C-4 legacy PyDict handle renovation"
+)]
+macro_rules! define_frozen_mapping_handle {
+    (
+        $rust_ty:ident,
+        name = $py_name:literal,
+        module = $py_mod:literal,
+        doc = $doc:literal
+        $(, { $($extra:tt)* })?
+        $(,)?
+    ) => {
+        #[doc = $doc]
+        #[::pyo3::pyclass(frozen, mapping, name = $py_name, module = $py_mod)]
+        pub(crate) struct $rust_ty {
+            data: ::pyo3::Py<::pyo3::types::PyDict>,
+        }
+
+        impl $rust_ty {
+            #[inline]
+            pub(crate) fn from_dict(dict: ::pyo3::Bound<'_, ::pyo3::types::PyDict>) -> Self {
+                Self {
+                    data: dict.unbind(),
+                }
+            }
+        }
+
+        impl crate::result_common::PyReadonlyMapping for $rust_ty {
+            fn mapping_dict<'py>(
+                &self,
+                py: ::pyo3::Python<'py>,
+            ) -> ::pyo3::PyResult<::pyo3::Bound<'py, ::pyo3::types::PyDict>> {
+                self.data.bind(py).copy()
+            }
+        }
+
+        #[::pyo3::pymethods]
+        impl $rust_ty {
+            $($($extra)*)?
+
+            fn to_dict<'py>(
+                &self,
+                py: ::pyo3::Python<'py>,
+            ) -> ::pyo3::PyResult<::pyo3::Bound<'py, ::pyo3::types::PyDict>> {
+                self.data.bind(py).copy()
+            }
+
+            fn __getitem__<'py>(
+                &self,
+                py: ::pyo3::Python<'py>,
+                key: &::pyo3::Bound<'py, ::pyo3::PyAny>,
+            ) -> ::pyo3::PyResult<::pyo3::Bound<'py, ::pyo3::PyAny>> {
+                match self.data.bind(py).get_item(key)? {
+                    ::core::option::Option::Some(val) => ::core::result::Result::Ok(val),
+                    ::core::option::Option::None => {
+                        ::core::result::Result::Err(::pyo3::exceptions::PyKeyError::new_err((
+                            key.clone().unbind(),
+                        )))
+                    }
+                }
+            }
+
+            fn __contains__(
+                &self,
+                py: ::pyo3::Python<'_>,
+                key: &::pyo3::Bound<'_, ::pyo3::PyAny>,
+            ) -> ::pyo3::PyResult<bool> {
+                self.data.bind(py).contains(key)
+            }
+
+            fn __len__(&self, py: ::pyo3::Python<'_>) -> usize {
+                self.data.bind(py).len()
+            }
+
+            fn __iter__<'py>(
+                &self,
+                py: ::pyo3::Python<'py>,
+            ) -> ::pyo3::PyResult<::pyo3::Bound<'py, ::pyo3::types::PyIterator>> {
+                self.data.bind(py).keys().try_iter()
+            }
+
+            fn keys<'py>(
+                &self,
+                py: ::pyo3::Python<'py>,
+            ) -> ::pyo3::Bound<'py, ::pyo3::types::PyList> {
+                self.data.bind(py).keys()
+            }
+
+            fn values<'py>(
+                &self,
+                py: ::pyo3::Python<'py>,
+            ) -> ::pyo3::Bound<'py, ::pyo3::types::PyList> {
+                self.data.bind(py).values()
+            }
+
+            fn items<'py>(
+                &self,
+                py: ::pyo3::Python<'py>,
+            ) -> ::pyo3::Bound<'py, ::pyo3::types::PyList> {
+                self.data.bind(py).items()
+            }
+
+            #[pyo3(signature = (key, default = None))]
+            fn get<'py>(
+                &self,
+                py: ::pyo3::Python<'py>,
+                key: &::pyo3::Bound<'py, ::pyo3::PyAny>,
+                default: ::core::option::Option<&::pyo3::Bound<'py, ::pyo3::PyAny>>,
+            ) -> ::pyo3::PyResult<::pyo3::Bound<'py, ::pyo3::PyAny>> {
+                match self.data.bind(py).get_item(key)? {
+                    ::core::option::Option::Some(val) => ::core::result::Result::Ok(val),
+                    ::core::option::Option::None => ::core::result::Result::Ok(match default {
+                        ::core::option::Option::Some(d) => d.clone(),
+                        ::core::option::Option::None => py.None().into_bound(py),
+                    }),
+                }
+            }
+
+            fn __getattr__<'py>(
+                &self,
+                py: ::pyo3::Python<'py>,
+                name: &str,
+            ) -> ::pyo3::PyResult<::pyo3::Bound<'py, ::pyo3::PyAny>> {
+                crate::result_common::frozen_dict_getattr(self.data.bind(py), $py_name, name)
+            }
+
+            fn __dir__<'py>(
+                &self,
+                py: ::pyo3::Python<'py>,
+            ) -> ::pyo3::PyResult<::pyo3::Bound<'py, ::pyo3::types::PyList>> {
+                crate::result_common::frozen_dict_dir(py, self.data.bind(py))
+            }
+
+            fn __repr__(&self, py: ::pyo3::Python<'_>) -> ::std::string::String {
+                crate::result_common::frozen_dict_repr($py_name, self.data.bind(py))
+            }
+        }
+    };
+}
+
+#[allow(
+    unused_imports,
+    reason = "Track 5C Step 0 macro exported for 5C-1..5C-4 legacy PyDict handle renovation"
+)]
+pub(crate) use define_frozen_mapping_handle;
+
+/// Canonical frozen rich result handle wrapping [`so_core::HypothesisTest`].
+///
+/// Provides typed Python attributes (`test_name`, `statistic`, `p_value`, `df`, `alternative`,
+/// `estimate`, `null_value`, `conf_int`) and `.reject(alpha=0.05)` alongside 100% verbatim
+/// read-only `Mapping` compatibility with legacy `hypothesis_test_to_dict`.
+#[derive(Clone)]
+#[pyclass(
+    frozen,
+    mapping,
+    skip_from_py_object,
+    name = "HypothesisTestResult",
+    module = "statoxide"
+)]
+pub(crate) struct PyHypothesisTestResult {
+    inner: HypothesisTest,
+}
+
+impl PyHypothesisTestResult {
+    /// Wrap a native [`HypothesisTest`] into a frozen read-only mapping handle.
+    #[allow(
+        dead_code,
+        reason = "Track 5C Step 0 constructor consumed by 5C-1..5C-4 batches"
+    )]
+    pub(crate) fn new(inner: HypothesisTest) -> Self {
+        Self { inner }
+    }
+
+    /// Borrow the underlying native [`HypothesisTest`].
+    #[allow(
+        dead_code,
+        reason = "Track 5C Step 0 accessor available for downstream Rust helpers"
+    )]
+    pub(crate) fn inner(&self) -> &HypothesisTest {
+        &self.inner
+    }
+}
+
+impl PyReadonlyMapping for PyHypothesisTestResult {
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        crate::hypothesis_test_to_dict(py, self.inner.clone())
+    }
+
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(&[
+            "test_name",
+            "statistic",
+            "p_value",
+            "df",
+            "alternative",
+            "estimate",
+            "null_value",
+            "conf_int",
+        ])
+    }
+}
+
+impl_readonly_mapping_pymethods!(
+    PyHypothesisTestResult,
+    repr = |s: &Self| format!(
+        "HypothesisTestResult(test_name={:?}, statistic={:.6}, p_value={:.6})",
+        s.inner.test_name, s.inner.statistic, s.inner.p_value,
+    ),
+    {
+        #[getter]
+        fn test_name(&self) -> &str {
+            &self.inner.test_name
+        }
+
+        #[getter]
+        fn statistic(&self) -> f64 {
+            self.inner.statistic
+        }
+
+        #[getter]
+        fn p_value(&self) -> f64 {
+            self.inner.p_value
+        }
+
+        #[getter]
+        fn df(&self) -> Option<f64> {
+            self.inner.df
+        }
+
+        #[getter]
+        fn alternative(&self) -> String {
+            self.inner.alternative.to_string()
+        }
+
+        #[getter]
+        fn estimate(&self) -> Option<f64> {
+            self.inner.estimate
+        }
+
+        #[getter]
+        fn null_value(&self) -> Option<f64> {
+            self.inner.null_value
+        }
+
+        #[getter]
+        fn conf_int<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
+            self.inner
+                .conf_int
+                .map(|ci| crate::conf_int_to_dict(py, ci))
+                .transpose()
+        }
+
+        /// Return `True` if `p_value < alpha` (default `alpha = 0.05`).
+        #[pyo3(signature = (alpha = 0.05))]
+        fn reject(&self, alpha: f64) -> PyResult<bool> {
+            if !alpha.is_finite() || alpha <= 0.0 || alpha >= 1.0 {
+                return Err(PyValueError::new_err(format!(
+                    "alpha must lie strictly in (0, 1), got {alpha}"
+                )));
+            }
+            Ok(self.inner.p_value < alpha)
+        }
+
+        fn __str__(&self) -> String {
+            format!(
+                "{}: statistic = {:.6}, p-value = {:.6}",
+                self.inner.test_name, self.inner.statistic, self.inner.p_value
+            )
+        }
+    }
+);
 
 /// Parsed refit-free covariance override passed to `statoxide.etable(..., vcov=...)`.
 #[derive(Clone)]

@@ -92,6 +92,7 @@ RE_RUST_THREAD_SWEEP = re.compile(r"\b(?:ThreadPoolBuilder|num_threads|thread_sw
 
 REGISTRY_HEADING_CANON = "workspace crate coverage & benchmark registry"
 EXCLUDED_AUDIT_PYI_MODULES: frozenset[str] = frozenset({"__init__", "_core"})
+OPTIONAL_SURFACE_MATRIX_CRATES: frozenset[str] = frozenset({"so-wasm"})
 
 # External mature statistical / ML ecosystem libraries that qualify a Python benchmark
 # script as rival-paired (head-to-head comparison rather than self-only regression).
@@ -1156,7 +1157,11 @@ def parse_coverage_matrix(repo_root: Path, crate_tiers: dict[str, str]) -> dict[
 
     registered_set = set(registered_crates)
     expected_set = set(crate_tiers.keys())
-    missing_crates = [c for c in crate_tiers if c not in registered_set]
+    missing_crates = [
+        c
+        for c in crate_tiers
+        if c not in registered_set and c not in OPTIONAL_SURFACE_MATRIX_CRATES
+    ]
     unknown_crates = sorted(registered_set - expected_set)
 
     return {

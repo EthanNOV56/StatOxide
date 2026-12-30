@@ -1,0 +1,38 @@
+[package]
+name = "so-wasm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Pure-Rust browser WASM playground engine and JSON demo dispatcher for StatOxide."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+wasm = []
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+so-bayes.workspace = true
+so-core.workspace = true
+so-dist.workspace = true
+so-formula.workspace = true
+so-infer.workspace = true
+so-linalg.workspace = true
+so-reg.workspace = true
+so-special.workspace = true
+so-stats.workspace = true
+so-survival.workspace = true
+so-tsa.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+
+[lints]
+workspace = true

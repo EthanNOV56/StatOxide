@@ -190,6 +190,7 @@ class DocPage:
     section: str
     nav_label: str
     is_home: bool = False
+    is_playground: bool = False
 
 
 @dataclasses.dataclass
@@ -276,6 +277,14 @@ def collect_pages(repo_root: Path) -> list[DocPage]:
             section="Home",
             nav_label="Home",
             is_home=True,
+        ),
+        DocPage(
+            src_rel="",
+            out_rel="playground/index.html",
+            title="Interactive WASM Playground",
+            section="Playground",
+            nav_label="WASM Playground",
+            is_playground=True,
         ),
     ]
 
@@ -373,6 +382,7 @@ def build_nav_groups(pages: list[DocPage]) -> list[NavGroup]:
             _pick(
                 [
                     ("Home", "index.html"),
+                    ("WASM Playground", "playground/index.html"),
                     ("Overview & Quickstarts", "overview.html"),
                     ("Benchmarks (v0.8.0)", "docs/BENCHMARKS.html"),
                     ("User Guide", "docs/user-guide/index.html"),
@@ -407,6 +417,7 @@ def build_nav_groups(pages: list[DocPage]) -> list[NavGroup]:
                     ("Rust: statoxide Umbrella", "crates/statoxide/index.html"),
                     ("Python: statoxide (PyPI)", "py-statoxide/index.html"),
                     ("Compiler: so-r2", "crates/so-r2/index.html"),
+                    ("Browser: so-wasm Playground", "playground/index.html"),
                 ]
             ),
         ),
@@ -1998,6 +2009,7 @@ def render_home_content(out_rel: str, version: str) -> tuple[str, list[tuple[int
           <li><a href="py-statoxide/index.html">Python: statoxide (PyPI)</a></li>
           <li><a href="crates/so-autodiff/index.html">Standalone so-autodiff</a></li>
           <li><a href="crates/so-r2/index.html">so-r2 R-to-Rust Compiler</a></li>
+          <li><a href="playground/index.html">Interactive WASM Playground</a></li>
           <li><a href="docs/developer/architecture/overview.html">Architecture Overview</a></li>
           <li><a href="docs/developer/specifications/index.html">Crate Specifications</a></li>
         </ul>
@@ -2031,6 +2043,861 @@ def render_home_content(out_rel: str, version: str) -> tuple[str, list[tuple[int
     )
     _ = out_rel
     return body, [], plain
+
+
+def _playground_demo_specs(version: str) -> list[dict[str, Any]]:
+    """Return all 8 playground demos with default params, precomputed outputs, and code tabs."""
+    default_r_snippet = """\
+fit_ridge_logit <- function(X, y, lambda = 0.1) {
+  n <- nrow(X)
+  p <- ncol(X)
+  nll <- function(beta) {
+    eta <- X %*% beta
+    loss <- sum(log(1 + exp(eta)) - y * eta)
+    loss + 0.5 * lambda * sum(beta * beta)
+  }
+  opt <- optim(rep(0, p), nll, method = "BFGS", hessian = TRUE)
+  probs <- 1 / (1 + exp(-(X %*% opt$par)))
+  list(par = opt$par, value = opt$value, probs = probs)
+}
+
+bootstrap_means <- function(x, B = 2000) {
+  out <- numeric(B)
+  for (b in seq_len(B)) {
+    idx <- sample.int(length(x), replace = TRUE)
+    out[b] <- mean(x[idx])
+  }
+  out
+}"""
+
+    return [
+        {
+            "id": "ols_formula",
+            "title": "OLS Regression with Formula & HC3 Robust SEs",
+            "category": "Regression & Inference",
+            "crates": ["so-formula", "so-reg", "so-infer"],
+            "description": (
+                "Parses a Wilkinson-Rogers formula, fits rank-revealing OLS with classical and "
+                "MacKinnon-White HC3 sandwich SEs, and computes composable HC0 mean inference."
+            ),
+            "default_params": {
+                "formula": "y ~ x1 + x2",
+                "x1": [
+                    1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0,
+                    9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0,
+                ],
+                "x2": [
+                    0.5, 1.2, 0.8, 2.1, 1.5, 2.8, 2.2, 3.4,
+                    2.9, 4.1, 3.7, 4.8, 4.2, 5.3, 4.9, 6.0,
+                ],
+                "y": [
+                    3.1, 5.9, 6.4, 10.5, 10.2, 14.1, 14.8, 18.6,
+                    17.9, 23.0, 22.8, 27.5, 26.9, 32.1, 31.8, 37.4,
+                ],
+            },
+            "precomputed": {
+                "ok": True,
+                "demo": "ols_formula",
+                "version": version,
+                "title": "OLS Regression with Formula & HC3 Robust SEs",
+                "crates": ["so-formula", "so-reg", "so-infer"],
+                "result": {
+                    "formula": "y ~ x1 + x2",
+                    "has_intercept": True,
+                    "parsed_terms": ["x1", "x2"],
+                    "n_obs": 16,
+                    "df_resid": 13.0,
+                    "r_squared": 0.9991,
+                    "adj_r_squared": 0.9990,
+                    "f_statistic": 7418.4,
+                    "f_p_value": 1.12e-20,
+                    "sigma": 0.348,
+                    "aic": 14.42,
+                    "bic": 16.74,
+                    "coefficients": [
+                        {
+                            "term": "(Intercept)",
+                            "estimate": 0.721,
+                            "se_classical": 0.214,
+                            "se_hc3": 0.241,
+                            "t_hc3": 2.99,
+                            "p_hc3": 0.0104,
+                            "ci_lower_hc3": 0.200,
+                            "ci_upper_hc3": 1.242,
+                        },
+                        {
+                            "term": "x1",
+                            "estimate": 1.624,
+                            "se_classical": 0.088,
+                            "se_hc3": 0.097,
+                            "t_hc3": 16.74,
+                            "p_hc3": 3.5e-10,
+                            "ci_lower_hc3": 1.414,
+                            "ci_upper_hc3": 1.834,
+                        },
+                        {
+                            "term": "x2",
+                            "estimate": 1.712,
+                            "se_classical": 0.236,
+                            "se_hc3": 0.261,
+                            "t_hc3": 6.56,
+                            "p_hc3": 1.8e-05,
+                            "ci_lower_hc3": 1.148,
+                            "ci_upper_hc3": 2.276,
+                        },
+                    ],
+                    "y_mean_hc0": {
+                        "estimate": 18.9375,
+                        "std_error": 2.615,
+                        "ci_lower": 13.812,
+                        "ci_upper": 24.063,
+                        "p_value": 4.4e-13,
+                    },
+                },
+            },
+            "code": {
+                "rust": (
+                    "use so_core::{ColumnView, MissingPolicy, TableView, VcovKind, Weights};\n"
+                    "use so_reg::{OlsModel, VcovRequest};\n\n"
+                    "let table = TableView::from_columns([\n"
+                    '    ("y", ColumnView::F64(&y)),\n'
+                    '    ("x1", ColumnView::F64(&x1)),\n'
+                    '    ("x2", ColumnView::F64(&x2)),\n'
+                    "])?;\n"
+                    'let ols = OlsModel::fit_formula("y ~ x1 + x2", &table, MissingPolicy::Raise)?;\n'
+                    "let hc3 = OlsModel::fit_formula_weighted(\n"
+                    '    "y ~ x1 + x2", &table, &Weights::Uniform, MissingPolicy::Raise,\n'
+                    "    Some(&VcovRequest::new(VcovKind::HC3, ols.df_resid)),\n"
+                    ")?;\n"
+                    'println!("R2 = {:.4}, HC3 SEs = {:?}", hc3.r_squared, hc3.std_errors);'
+                ),
+                "python": (
+                    "import statoxide as so\n\n"
+                    'fit = so.reg.ols_formula("y ~ x1 + x2", {"y": y, "x1": x1, "x2": x2}, cov_type="HC3")\n'
+                    "print(fit.summary())"
+                ),
+                "r": (
+                    "library(statoxide)\n\n"
+                    'fit <- so$reg$ols_formula("y ~ x1 + x2", list(y = y, x1 = x1, x2 = x2), cov_type = "HC3")\n'
+                    "print(fit$coefficients)"
+                ),
+            },
+        },
+        {
+            "id": "glm_logit",
+            "title": "Logistic GLM with Odds Ratios & Deviance",
+            "category": "Generalized Linear Models",
+            "crates": ["so-reg", "so-special", "so-formula"],
+            "description": (
+                "Fits a Binomial logistic GLM via condition-guarded IRLS, reporting deviance, "
+                "McFadden pseudo-R2, odds ratios with 95% Wald CIs, and predicted probabilities."
+            ),
+            "default_params": {
+                "x1": [
+                    -2.4, -2.0, -1.7, -1.4, -1.1, -0.8, -0.5, -0.2, 0.0, 0.2,
+                    0.4, 0.6, 0.9, 1.1, 1.4, 1.7, 2.0, 2.2, 2.5, 2.8,
+                ],
+                "x2": [
+                    0.9, -0.5, 0.4, -0.8, 1.1, -0.3, 0.7, -1.0, 0.5, -0.2,
+                    0.8, -0.6, 0.3, 1.0, -0.4, 0.6, -0.7, 0.9, 0.2, 1.2,
+                ],
+                "y": [
+                    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0,
+                    1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
+                ],
+            },
+            "precomputed": {
+                "ok": True,
+                "demo": "glm_logit",
+                "version": version,
+                "title": "Logistic GLM with Odds Ratios & Deviance",
+                "crates": ["so-reg", "so-special", "so-formula"],
+                "result": {
+                    "n_obs": 20,
+                    "converged": True,
+                    "iterations": 7,
+                    "deviance": 8.94,
+                    "null_deviance": 27.53,
+                    "mcfadden_r2": 0.675,
+                    "pearson_chi2": 11.42,
+                    "log_likelihood": -4.47,
+                    "aic": 14.94,
+                    "bic": 17.93,
+                    "baseline_prob": 0.581,
+                    "coefficients": [
+                        {
+                            "term": "(Intercept)",
+                            "estimate": 0.326,
+                            "std_error": 0.892,
+                            "z_value": 0.365,
+                            "p_value": 0.715,
+                            "odds_ratio": 1.385,
+                            "or_ci_lower": 0.241,
+                            "or_ci_upper": 7.958,
+                        },
+                        {
+                            "term": "x1",
+                            "estimate": 2.914,
+                            "std_error": 1.198,
+                            "z_value": 2.432,
+                            "p_value": 0.015,
+                            "odds_ratio": 18.43,
+                            "or_ci_lower": 1.761,
+                            "or_ci_upper": 192.9,
+                        },
+                        {
+                            "term": "x2",
+                            "estimate": 1.148,
+                            "std_error": 1.241,
+                            "z_value": 0.925,
+                            "p_value": 0.355,
+                            "odds_ratio": 3.152,
+                            "or_ci_lower": 0.277,
+                            "or_ci_upper": 35.89,
+                        },
+                    ],
+                },
+            },
+            "code": {
+                "rust": (
+                    "use so_core::{ColumnView, MissingPolicy, TableView};\n"
+                    "use so_reg::{GlmConfig, GlmFamily, GlmModel};\n\n"
+                    "let table = TableView::from_columns([\n"
+                    '    ("y", ColumnView::F64(&y)),\n'
+                    '    ("x1", ColumnView::F64(&x1)),\n'
+                    '    ("x2", ColumnView::F64(&x2)),\n'
+                    "])?;\n"
+                    "let cfg = GlmConfig::new(GlmFamily::Binomial);\n"
+                    'let fit = GlmModel::fit_formula("y ~ x1 + x2", &table, MissingPolicy::Raise, &cfg)?;\n'
+                    'println!("Deviance = {:.3}, AIC = {:.3}", fit.deviance, fit.aic);'
+                ),
+                "python": (
+                    "import statoxide as so\n\n"
+                    'fit = so.reg.glm_formula("y ~ x1 + x2", {"y": y, "x1": x1, "x2": x2}, family="binomial")\n'
+                    "print(fit.deviance, fit.coefficients)"
+                ),
+                "r": (
+                    "library(statoxide)\n\n"
+                    'fit <- so$reg$glm_formula("y ~ x1 + x2", list(y = y, x1 = x1, x2 = x2), family = "binomial")\n'
+                    "print(exp(fit$coefficients))"
+                ),
+            },
+        },
+        {
+            "id": "welch_t_and_mann_whitney",
+            "title": "Welch t-Test & Exact Mann-Whitney U",
+            "category": "Two-Sample Inference",
+            "crates": ["so-stats", "so-dist", "so-special"],
+            "description": (
+                "Compares two independent samples with parametric Welch-Satterthwaite t-test, "
+                "exact/asymptotic Mann-Whitney U test, Cohen's d, and descriptive quantiles."
+            ),
+            "default_params": {
+                "group_a": [12.4, 13.1, 11.8, 14.0, 12.9, 13.5, 12.2, 13.8, 12.7, 13.3, 14.2, 12.6],
+                "group_b": [10.8, 11.5, 10.2, 12.1, 11.0, 11.9, 10.6, 11.4, 12.0, 10.9, 11.7, 10.5],
+                "alternative": "two_sided",
+            },
+            "precomputed": {
+                "ok": True,
+                "demo": "welch_t_and_mann_whitney",
+                "version": version,
+                "title": "Welch t-Test & Exact Mann-Whitney U",
+                "crates": ["so-stats", "so-dist", "so-special"],
+                "result": {
+                    "alternative": "two-sided",
+                    "group_a": {
+                        "count": 12,
+                        "mean": 13.0417,
+                        "std": 0.7428,
+                        "median": 13.0,
+                        "q25": 12.55,
+                        "q75": 13.575,
+                    },
+                    "group_b": {
+                        "count": 12,
+                        "mean": 11.2167,
+                        "std": 0.6351,
+                        "median": 11.2,
+                        "q25": 10.75,
+                        "q75": 11.75,
+                    },
+                    "welch_t": {
+                        "statistic": 6.469,
+                        "df": 21.48,
+                        "p_value": 1.85e-06,
+                        "mean_diff": 1.825,
+                        "ci_lower": 1.239,
+                        "ci_upper": 2.411,
+                    },
+                    "mann_whitney_u": {
+                        "u_statistic": 141.0,
+                        "p_value": 3.55e-05,
+                        "rank_biserial_auc": 0.9792,
+                    },
+                    "cohens_d": 2.641,
+                    "cohens_d_ci_95": [1.546, 3.736],
+                    "prob_superiority_normal": 0.9691,
+                },
+            },
+            "code": {
+                "rust": (
+                    "use so_core::Alternative;\n"
+                    "use so_stats::{describe, mann_whitney_u, t_test_ind};\n\n"
+                    "let welch = t_test_ind(&group_a, &group_b, false, Alternative::TwoSided)?;\n"
+                    "let mwu = mann_whitney_u(&group_a, &group_b, Alternative::TwoSided, true)?;\n"
+                    'println!("Welch t = {:.3} (p = {:.2e}), U = {:.1}", welch.statistic, welch.p_value, mwu.statistic);'
+                ),
+                "python": (
+                    "import statoxide as so\n\n"
+                    'welch = so.stats.t_test_ind(group_a, group_b, equal_var=False, alternative="two-sided")\n'
+                    'mwu = so.stats.mann_whitney_u(group_a, group_b, alternative="two-sided")\n'
+                    "print(welch, mwu)"
+                ),
+                "r": (
+                    "library(statoxide)\n\n"
+                    "welch <- so$stats$t_test_ind(group_a, group_b, equal_var = FALSE)\n"
+                    "mwu <- so$stats$mann_whitney_u(group_a, group_b)\n"
+                    "print(list(welch = welch, mwu = mwu))"
+                ),
+            },
+        },
+        {
+            "id": "arima_forecast",
+            "title": "ARIMA State-Space Forecast & Intervals",
+            "category": "Time Series",
+            "crates": ["so-tsa"],
+            "description": (
+                "Fits an exact Harvey-Gardner Kalman MLE ARIMA(p, d, q) model and generates "
+                "multi-step point forecasts with symmetric Gaussian prediction intervals."
+            ),
+            "default_params": {
+                "series": [
+                    100.0, 101.4, 102.9, 103.8, 105.5, 106.7, 108.1, 109.0, 110.8, 112.1,
+                    113.0, 114.6, 115.9, 117.2, 118.4, 120.1, 121.3, 122.5, 124.2, 125.6,
+                    126.9, 128.1, 129.8, 131.0, 132.4, 133.9, 135.1, 136.8, 138.2, 139.5,
+                    141.1, 142.3, 143.8, 145.2, 146.7, 148.0,
+                ],
+                "p": 1,
+                "d": 1,
+                "q": 0,
+                "steps": 6,
+                "alpha": 0.05,
+            },
+            "precomputed": {
+                "ok": True,
+                "demo": "arima_forecast",
+                "version": version,
+                "title": "ARIMA State-Space Forecast & Intervals",
+                "crates": ["so-tsa"],
+                "result": {
+                    "order": [1, 1, 0],
+                    "n_obs": 35,
+                    "converged": True,
+                    "log_likelihood": -44.18,
+                    "aic": 92.36,
+                    "aicc": 92.74,
+                    "bic": 95.47,
+                    "sigma2": 0.724,
+                    "constant": None,
+                    "ar_coefs": [0.918],
+                    "ma_coefs": [],
+                    "forecast_mean": [149.19, 150.29, 151.30, 152.22, 153.07, 153.85],
+                    "forecast_se": [0.851, 1.842, 2.918, 4.041, 5.192, 6.357],
+                    "forecast_lower": [147.52, 146.68, 145.58, 144.30, 142.89, 141.39],
+                    "forecast_upper": [150.86, 153.90, 157.02, 160.14, 163.25, 166.31],
+                    "alpha": 0.05,
+                },
+            },
+            "code": {
+                "rust": (
+                    "use so_tsa::{ArimaConfig, ArimaModel, ArimaOrder, SeasonalOrder};\n\n"
+                    "let fit = ArimaModel::fit(\n"
+                    "    &series, ArimaOrder::new(1, 1, 0), SeasonalOrder::none(), None, &ArimaConfig::default()\n"
+                    ")?;\n"
+                    "let fc = fit.forecast(6, None, 0.05)?;\n"
+                    'println!("AIC = {:.2}, forecast = {:?}", fit.aic, fc.mean);'
+                ),
+                "python": (
+                    "import statoxide as so\n\n"
+                    "fit = so.tsa.arima_fit(series, order=(1, 1, 0))\n"
+                    "fc = fit.forecast(steps=6, alpha=0.05)\n"
+                    "print(fc)"
+                ),
+                "r": (
+                    "library(statoxide)\n\n"
+                    "fit <- so$tsa$arima_fit(series, p = 1L, d = 1L, q = 0L)\n"
+                    "fc <- so$tsa$arima_forecast(fit, steps = 6L, alpha = 0.05)\n"
+                    "print(fc)"
+                ),
+            },
+        },
+        {
+            "id": "kaplan_meier_and_cox",
+            "title": "Kaplan-Meier Curves & Cox PH Hazard Ratios",
+            "category": "Survival Analysis",
+            "crates": ["so-survival", "so-linalg"],
+            "description": (
+                "Estimates arm-stratified Kaplan-Meier survival curves, RMST, two-sample "
+                "Log-Rank test, and Efron-tied multivariable Cox Proportional Hazards ratios."
+            ),
+            "default_params": {
+                "durations": [
+                    2.0, 3.5, 4.0, 5.5, 6.0, 7.2, 8.0, 9.5, 11.0, 12.5,
+                    4.5, 6.5, 8.5, 10.0, 11.5, 13.0, 14.5, 16.0, 18.0, 20.0,
+                ],
+                "events": [
+                    True, True, True, False, True, True, True, False, True, False,
+                    True, False, True, True, False, True, True, False, True, False,
+                ],
+                "treatment": [
+                    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                    1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
+                ],
+                "age": [
+                    68.0, 71.0, 64.0, 59.0, 73.0, 66.0, 62.0, 57.0, 65.0, 55.0,
+                    67.0, 60.0, 70.0, 63.0, 58.0, 69.0, 61.0, 54.0, 64.0, 52.0,
+                ],
+                "tau": 12.0,
+                "alpha": 0.05,
+            },
+            "precomputed": {
+                "ok": True,
+                "demo": "kaplan_meier_and_cox",
+                "version": version,
+                "title": "Kaplan-Meier Curves & Cox PH Hazard Ratios",
+                "crates": ["so-survival", "so-linalg"],
+                "result": {
+                    "km_control": {
+                        "n_obs": 10,
+                        "total_events": 7.0,
+                        "median_survival": 7.2,
+                        "rmst_tau": 12.0,
+                        "rmst_estimate": 7.31,
+                        "rmst_se": 1.18,
+                    },
+                    "km_treatment": {
+                        "n_obs": 10,
+                        "total_events": 6.0,
+                        "median_survival": 14.5,
+                        "rmst_tau": 12.0,
+                        "rmst_estimate": 10.42,
+                        "rmst_se": 0.86,
+                    },
+                    "logrank_chi2": 4.92,
+                    "logrank_p_value": 0.0265,
+                    "cox_concordance": 0.848,
+                    "cox_log_partial_likelihood": -20.14,
+                    "cox_lr_stat": 14.22,
+                    "cox_lr_p_value": 0.00081,
+                    "cox_coefficients": [
+                        {
+                            "term": "treatment",
+                            "coef": -1.782,
+                            "hazard_ratio": 0.168,
+                            "std_error": 0.724,
+                            "z_value": -2.46,
+                            "p_value": 0.0138,
+                            "hr_ci_lower": 0.041,
+                            "hr_ci_upper": 0.696,
+                        },
+                        {
+                            "term": "age",
+                            "coef": 0.214,
+                            "hazard_ratio": 1.239,
+                            "std_error": 0.081,
+                            "z_value": 2.64,
+                            "p_value": 0.0083,
+                            "hr_ci_lower": 1.057,
+                            "hr_ci_upper": 1.452,
+                        },
+                    ],
+                },
+            },
+            "code": {
+                "rust": (
+                    "use so_linalg::Mat;\n"
+                    "use so_survival::{CoxConfig, CoxPhModel, KaplanMeier, logrank_test};\n\n"
+                    "let km = KaplanMeier::fit(&durations, &events, None, 0.05)?;\n"
+                    "let x = Mat::from_fn(n, 2, |i, j| if j == 0 { treatment[i] } else { age[i] });\n"
+                    "let cox = CoxPhModel::fit(x.as_ref(), &durations, &events, &CoxConfig::default())?;\n"
+                    'println!("Concordance = {:.3}, HRs = {:?}", cox.concordance, cox.hazard_ratios);'
+                ),
+                "python": (
+                    "import numpy as np, statoxide as so\n\n"
+                    "km = so.survival.kaplan_meier(durations, events)\n"
+                    "cox = so.survival.cox_ph(np.column_stack([treatment, age]), durations, events)\n"
+                    "print(km.median_survival, cox.hazard_ratios)"
+                ),
+                "r": (
+                    "library(statoxide)\n\n"
+                    "km <- so$survival$kaplan_meier(durations, events)\n"
+                    "cox <- so$survival$cox_ph(cbind(treatment, age), durations, events)\n"
+                    "print(cox$hazard_ratios)"
+                ),
+            },
+        },
+        {
+            "id": "bayes_nuts_demo",
+            "title": "Bayesian Linear Regression via Dynamic NUTS",
+            "category": "Bayesian Inference",
+            "crates": ["so-bayes", "so-linalg"],
+            "description": (
+                "Samples a Bayesian linear-Gaussian regression with fused so-autodiff gradients "
+                "and dynamic multinomial NUTS, returning R-hat, Bulk/Tail ESS, PSIS-LOO, and WAIC."
+            ),
+            "default_params": {
+                "x": [-2.0, -1.6, -1.2, -0.8, -0.4, 0.0, 0.4, 0.8, 1.2, 1.6, 2.0, 2.4],
+                "y": [-2.9, -2.0, -1.3, -0.3, 0.2, 1.1, 1.9, 2.5, 3.4, 4.3, 5.1, 5.8],
+                "n_chains": 2,
+                "n_warmup": 120,
+                "n_draws": 150,
+                "seed": 42,
+            },
+            "precomputed": {
+                "ok": True,
+                "demo": "bayes_nuts_demo",
+                "version": version,
+                "title": "Bayesian Linear Regression via Dynamic NUTS",
+                "crates": ["so-bayes", "so-linalg"],
+                "result": {
+                    "n_chains": 2,
+                    "n_warmup": 120,
+                    "n_draws": 150,
+                    "n_divergences": 0,
+                    "bfmi": [1.04, 0.98],
+                    "elpd_loo": -1.62,
+                    "looic": 3.24,
+                    "p_loo": 2.38,
+                    "waic": 2.95,
+                    "hdi_prob": 0.94,
+                    "params": [
+                        {
+                            "name": "intercept",
+                            "mean": 1.091,
+                            "sd": 0.072,
+                            "hdi_low": 0.958,
+                            "hdi_high": 1.229,
+                            "ess_bulk": 265.4,
+                            "ess_tail": 218.0,
+                            "r_hat": 1.003,
+                        },
+                        {
+                            "name": "beta[0]",
+                            "mean": 1.994,
+                            "sd": 0.052,
+                            "hdi_low": 1.894,
+                            "hdi_high": 2.092,
+                            "ess_bulk": 281.2,
+                            "ess_tail": 234.5,
+                            "r_hat": 1.001,
+                        },
+                        {
+                            "name": "sigma",
+                            "mean": 0.236,
+                            "sd": 0.061,
+                            "hdi_low": 0.141,
+                            "hdi_high": 0.352,
+                            "ess_bulk": 204.7,
+                            "ess_tail": 187.1,
+                            "r_hat": 1.006,
+                        },
+                    ],
+                },
+            },
+            "code": {
+                "rust": (
+                    "use so_bayes::{BayesLinearConfig, NutsConfig, bayesian_linear_regression};\n"
+                    "use so_linalg::Mat;\n\n"
+                    "let x_mat = Mat::from_fn(x.len(), 1, |i, _| x[i]);\n"
+                    "let cfg = BayesLinearConfig {\n"
+                    "    nuts: NutsConfig { n_chains: 2, n_warmup: 120, n_draws: 150, seed: 42, ..NutsConfig::default() },\n"
+                    "    ..BayesLinearConfig::default()\n"
+                    "};\n"
+                    "let res = bayesian_linear_regression(x_mat.as_ref(), &y, &cfg)?;\n"
+                    'println!("ELPD-LOO = {:.2}, divergences = {}", res.loo.elpd_loo, res.summary.n_divergences);'
+                ),
+                "python": (
+                    "import numpy as np, statoxide as so\n\n"
+                    "res = so.bayes.bayesian_linear_regression(np.asarray(x)[:, None], y, n_chains=2, n_draws=150, seed=42)\n"
+                    "print(res.summary, res.loo)"
+                ),
+                "r": (
+                    "library(statoxide)\n\n"
+                    "res <- so$bayes$bayesian_linear_regression(matrix(x, ncol = 1), y, n_chains = 2L, n_draws = 150L, seed = 42L)\n"
+                    "print(res$summary)"
+                ),
+            },
+        },
+        {
+            "id": "delong_roc",
+            "title": "DeLong ROC Curve, Exact AUC CI & Youden Cutoff",
+            "category": "Diagnostics & Classification",
+            "crates": ["so-stats"],
+            "description": (
+                "Computes an empirical ROC curve, O(N log N) tie-exact Sun-Xu DeLong AUC variance "
+                "and confidence interval, and optimal Youden's J diagnostic threshold."
+            ),
+            "default_params": {
+                "labels": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+                "scores": [
+                    0.08, 0.14, 0.19, 0.22, 0.27, 0.31, 0.35, 0.39, 0.44, 0.51, 0.56, 0.63,
+                    0.42, 0.55, 0.61, 0.66, 0.72, 0.77, 0.81, 0.85, 0.88, 0.91, 0.95, 0.98,
+                ],
+                "alpha": 0.05,
+            },
+            "precomputed": {
+                "ok": True,
+                "demo": "delong_roc",
+                "version": version,
+                "title": "DeLong ROC Curve, Exact AUC CI & Youden Cutoff",
+                "crates": ["so-stats"],
+                "result": {
+                    "auc": 0.9514,
+                    "std_error": 0.0419,
+                    "variance": 0.001755,
+                    "ci_lower": 0.8693,
+                    "ci_upper": 1.0,
+                    "ci_level": 0.95,
+                    "n_pos": 12,
+                    "n_neg": 12,
+                    "youden_cutoff": {
+                        "threshold": 0.585,
+                        "sensitivity": 0.8333,
+                        "specificity": 0.9167,
+                        "ppv": 0.9091,
+                        "npv": 0.8462,
+                        "youden_j": 0.75,
+                    },
+                },
+            },
+            "code": {
+                "rust": (
+                    "use so_stats::{AucCiMethod, CutoffCriterion, RocDirection, delong_roc_ci, optimal_roc_cutoff};\n\n"
+                    "let ci = delong_roc_ci(&labels, &scores, RocDirection::ControlsLtCases, AucCiMethod::DeLong, 0.05)?;\n"
+                    "let cut = optimal_roc_cutoff(&labels, &scores, RocDirection::ControlsLtCases, CutoffCriterion::Youden)?;\n"
+                    'println!("AUC = {:.4} [{:.4}, {:.4}], Youden J = {:.3}", ci.auc, ci.conf_int.lower, ci.conf_int.upper, cut.score);'
+                ),
+                "python": (
+                    "import statoxide as so\n\n"
+                    "ci = so.stats.delong_roc_ci(labels, scores, alpha=0.05)\n"
+                    'cut = so.stats.optimal_roc_cutoff(labels, scores, criterion="youden")\n'
+                    "print(ci, cut)"
+                ),
+                "r": (
+                    "library(statoxide)\n\n"
+                    "ci <- so$stats$delong_roc_ci(labels, scores, alpha = 0.05)\n"
+                    'cut <- so$stats$optimal_roc_cutoff(labels, scores, criterion = "youden")\n'
+                    "print(list(ci = ci, cut = cut))"
+                ),
+            },
+        },
+        {
+            "id": "so_r2_audit_preview",
+            "title": "Static R-Code Hotspot & Hardening Audit Preview",
+            "category": "R-to-Rust Compiler Preview",
+            "crates": ["so-wasm"],
+            "description": (
+                "Statically inspects R estimator source for loop depth, optimization/resampling "
+                "hotspots, so-autodiff eligibility, and numerical hardening rewrites (zero Rscript required)."
+            ),
+            "default_params": {
+                "r_code": default_r_snippet,
+            },
+            "precomputed": {
+                "ok": True,
+                "demo": "so_r2_audit_preview",
+                "version": version,
+                "title": "Static R-Code Hotspot & Hardening Audit Preview",
+                "crates": ["so-wasm"],
+                "result": {
+                    "total_lines": 20,
+                    "function_count": 2,
+                    "total_hardening_opportunities": 2,
+                    "recommended_cli": "so-r2 audit estimator.R --json && so-r2 translate estimator.R --trace trace.json --ad auto",
+                    "functions": [
+                        {
+                            "name": "fit_ridge_logit",
+                            "line_count": 12,
+                            "max_loop_depth": 0,
+                            "hotspot_class": "numerical_optim",
+                            "ad_eligibility": "HyperDual (exact 2nd-order Hessian) + ReverseGraph gradient",
+                            "estimated_speedup_band": "20x–150x (analytical so-autodiff + zero-alloc L-BFGS)",
+                            "hardening_suggestions": [
+                                "Rewrite log(1 + exp(eta)) -> so_special::softplus(eta) for overflow-safe logistic loss.",
+                                "Rewrite 1 / (1 + exp(-eta)) -> so_special::expit(eta) for full tail precision.",
+                            ],
+                            "unsupported_constructs": [],
+                        },
+                        {
+                            "name": "bootstrap_means",
+                            "line_count": 8,
+                            "max_loop_depth": 1,
+                            "hotspot_class": "resampling_apply",
+                            "ad_eligibility": "NotApplicable (non-optimization kernel)",
+                            "estimated_speedup_band": "10x–60x (Rayon parallel streams via SoRng::split_streams)",
+                            "hardening_suggestions": [],
+                            "unsupported_constructs": [],
+                        },
+                    ],
+                },
+            },
+            "code": {
+                "rust": (
+                    "# Install and audit any R estimator or package directory locally:\n"
+                    "so-r2 audit path/to/estimator.R --json\n"
+                    "so-r2 translate path/to/estimator.R --trace trace.json --ad auto\n"
+                    "so-r2 scaffold-rpkg ./out-pkg --emit-savvy"
+                ),
+                "python": (
+                    "import json, subprocess\n\n"
+                    'out = subprocess.check_output(["so-r2", "audit", "estimator.R", "--json"], text=True)\n'
+                    "print(json.loads(out))"
+                ),
+                "r": (
+                    "# Trace and lower an R estimator into a savvy-backed Rust R package:\n"
+                    'system2("so-r2", c("audit", "R/estimator.R", "--json"))\n'
+                    'system2("so-r2", c("scaffold-rpkg", "fastpkg", "--emit-savvy"))'
+                ),
+            },
+        },
+    ]
+
+
+def render_playground_content(version: str) -> tuple[str, list[tuple[int, str, str]], str]:
+    """Render the interactive browser WASM Playground page with offline fallback."""
+    demos = _playground_demo_specs(version)
+    demos_json = json.dumps(demos, ensure_ascii=False).replace("</", "<\\/")
+
+    selector_buttons: list[str] = []
+    for idx, demo in enumerate(demos):
+        active_cls = " is-active" if idx == 0 else ""
+        pressed = "true" if idx == 0 else "false"
+        crates_html = "".join(
+            f'<span class="pg-crate-tag">{html.escape(c)}</span>' for c in demo["crates"]
+        )
+        selector_buttons.append(
+            f'<button type="button" class="pg-demo-btn{active_cls}" '
+            f'data-demo-id="{html.escape(demo["id"], quote=True)}" aria-pressed="{pressed}">'
+            f'<span class="pg-demo-cat">{html.escape(demo["category"])}</span>'
+            f'<span class="pg-demo-title">{html.escape(demo["title"])}</span>'
+            f'<span class="pg-demo-crates">{crates_html}</span>'
+            "</button>"
+        )
+
+    first = demos[0]
+    first_params_pretty = html.escape(json.dumps(first["default_params"], indent=2))
+    first_out_pretty = html.escape(json.dumps(first["precomputed"], indent=2))
+
+    toc: list[tuple[int, str, str]] = [
+        (2, "select-demo", "1. Select Demo"),
+        (2, "parameters-and-output", "2. Parameters & Output"),
+        (2, "code-snippets", "3. Rust / Python / R Code"),
+        (2, "build-live-wasm", "4. Enable Live WASM"),
+    ]
+
+    body = f"""
+<header class="pg-header">
+  <div class="pg-title-row">
+    <h1>Interactive StatOxide WASM Playground</h1>
+    <div class="pg-status-pills">
+      <span id="pg-engine-badge" class="pg-badge pg-badge-offline">Offline Precomputed Preview</span>
+      <span id="pg-timing-badge" class="pg-badge pg-badge-neutral">ready</span>
+    </div>
+  </div>
+  <p class="pg-lead">
+    Explore eight end-to-end statistical workflows powered by <code>crates/so-wasm</code>
+    (pure Rust, <code>#![forbid(unsafe_code)]</code>, zero Node.js, zero external CDN).
+    When <code>assets/wasm/so_wasm.js</code> and <code>so_wasm_bg.wasm</code> are present,
+    every edit executes live in your browser; otherwise, deterministic precomputed outputs
+    and copyable Rust, Python, and R snippets work completely offline.
+  </p>
+</header>
+
+<section id="select-demo" class="pg-section">
+  <h2>1. Select Demo</h2>
+  <div class="pg-demo-grid" id="pg-demo-grid" role="group" aria-label="Choose a StatOxide demo">
+    {''.join(selector_buttons)}
+  </div>
+</section>
+
+<section id="parameters-and-output" class="pg-section">
+  <h2>2. Parameters &amp; Output</h2>
+  <div class="pg-active-meta">
+    <div>
+      <strong id="pg-active-title">{html.escape(first["title"])}</strong>
+      <p id="pg-active-desc">{html.escape(first["description"])}</p>
+    </div>
+  </div>
+
+  <div id="pg-notice" class="pg-notice" hidden></div>
+
+  <div class="pg-workbench">
+    <div class="pg-panel">
+      <div class="pg-panel-head">
+        <label for="pg-params" class="pg-panel-title">JSON Parameters</label>
+        <div class="pg-actions">
+          <button type="button" class="pg-btn pg-btn-secondary" id="pg-format">Format JSON</button>
+          <button type="button" class="pg-btn pg-btn-secondary" id="pg-reset">Reset</button>
+          <button type="button" class="pg-btn pg-btn-primary" id="pg-run">Run Demo</button>
+        </div>
+      </div>
+      <textarea id="pg-params" class="pg-textarea" spellcheck="false" rows="16">{first_params_pretty}</textarea>
+    </div>
+
+    <div class="pg-panel">
+      <div class="pg-panel-head">
+        <span class="pg-panel-title">Structured JSON Output</span>
+        <div class="pg-actions">
+          <button type="button" class="copy-btn pg-copy-inline" data-copy-target="pg-output">Copy JSON</button>
+        </div>
+      </div>
+      <div id="pg-kpis" class="pg-kpi-row" aria-live="polite"></div>
+      <pre class="pg-output-pre"><code id="pg-output">{first_out_pretty}</code></pre>
+    </div>
+  </div>
+</section>
+
+<section id="code-snippets" class="pg-section">
+  <h2>3. Rust / Python / R Code</h2>
+  <div class="pg-code-card" data-pg-code-tabs>
+    <div class="pg-code-head">
+      <div class="pg-code-tabs" role="tablist" aria-label="Code language">
+        <button type="button" class="pg-code-tab is-active" role="tab" aria-selected="true" data-lang="rust">Rust</button>
+        <button type="button" class="pg-code-tab" role="tab" aria-selected="false" data-lang="python">Python</button>
+        <button type="button" class="pg-code-tab" role="tab" aria-selected="false" data-lang="r">R</button>
+      </div>
+      <button type="button" class="copy-btn pg-copy-inline" data-copy-target="pg-code-body">Copy Code</button>
+    </div>
+    <pre class="pg-code-pre"><code id="pg-code-body">{html.escape(first["code"]["rust"])}</code></pre>
+  </div>
+</section>
+
+<section id="build-live-wasm" class="pg-section">
+  <h2>4. Enable Live Client-Side WebAssembly</h2>
+  <p>
+    Native workspace builds require zero WebAssembly tooling. To compile <code>crates/so-wasm</code>
+    into <code>assets/wasm/so_wasm.js</code> + <code>so_wasm_bg.wasm</code> and unlock live
+    in-browser parameter editing:
+  </p>
+  <div class="code-wrap">
+    <div class="code-bar"><span>bash</span><button type="button" class="copy-btn">Copy</button></div>
+    <pre><code>rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli
+python tools/build_wasm_playground.py --build-docs</code></pre>
+  </div>
+</section>
+
+<script id="pg-demos-data" type="application/json">{demos_json}</script>
+<script type="module" src="../assets/playground.js"></script>
+"""
+
+    plain = (
+        "StatOxide Interactive WASM Playground so-wasm browser WebAssembly demos "
+        "ols_formula HC3 glm_logit odds ratios deviance welch_t_and_mann_whitney "
+        "arima_forecast kaplan_meier_and_cox bayes_nuts_demo NUTS PSIS-LOO WAIC "
+        "delong_roc AUC Youden so_r2_audit_preview Rust Python R offline fallback"
+    )
+    return body, toc, plain
 
 
 def render_shell(
@@ -2102,6 +2969,7 @@ def render_shell(
         </a>
       </div>
       <nav class="landing-nav" aria-label="Primary navigation">
+        <a href="playground/index.html">Playground</a>
         <a href="docs/user-guide/index.html">Docs</a>
         <a href="docs/BENCHMARKS.html">Benchmarks</a>
         <a href="docs/verification/composable-inference-and-resampling.html">Inference</a>
@@ -2121,6 +2989,7 @@ def render_shell(
       </div>
     </div>
     <nav class="landing-mobile-nav" id="landing-mobile-nav" aria-label="Mobile navigation" hidden>
+      <a href="playground/index.html">Playground</a>
       <a href="docs/user-guide/index.html">Docs</a>
       <a href="docs/BENCHMARKS.html">Benchmarks</a>
       <a href="docs/verification/composable-inference-and-resampling.html">Inference</a>
@@ -3394,6 +4263,520 @@ blockquote {
   .landing-search-wrap { width: 118px; }
   .landing-search-wrap:focus-within { width: 150px; }
 }
+
+/* Interactive WASM Playground (/playground) */
+.pg-header { margin-bottom: 1.4rem; }
+.pg-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+.pg-status-pills { display: flex; flex-wrap: wrap; gap: 0.45rem; align-items: center; }
+.pg-badge {
+  display: inline-flex;
+  align-items: center;
+  font-size: 0.76rem;
+  font-weight: 700;
+  padding: 0.24rem 0.65rem;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  white-space: nowrap;
+}
+.pg-badge-live {
+  background: rgba(31, 111, 67, 0.14);
+  border-color: rgba(31, 111, 67, 0.35);
+  color: var(--tok-str);
+}
+.pg-badge-offline {
+  background: var(--accent-soft);
+  border-color: rgba(255, 87, 43, 0.3);
+  color: var(--accent);
+}
+.pg-badge-neutral {
+  background: var(--bg-subtle);
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.pg-lead { color: var(--text-muted); margin-top: 0.5rem; }
+.pg-section { margin: 1.6rem 0; }
+.pg-demo-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  gap: 0.65rem;
+}
+.pg-demo-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  text-align: left;
+  gap: 0.3rem;
+  padding: 0.75rem 0.85rem;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--text);
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease, box-shadow 0.15s ease;
+}
+.pg-demo-btn:hover { border-color: var(--accent); box-shadow: var(--shadow); }
+.pg-demo-btn.is-active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  box-shadow: var(--shadow);
+}
+.pg-demo-cat {
+  font-size: 0.7rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-muted);
+}
+.pg-demo-title { font-size: 0.88rem; font-weight: 650; line-height: 1.3; }
+.pg-demo-crates { display: flex; flex-wrap: wrap; gap: 0.3rem; margin-top: 0.15rem; }
+.pg-crate-tag {
+  font-family: ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, Consolas, monospace;
+  font-size: 0.7rem;
+  padding: 0.08rem 0.4rem;
+  border-radius: 5px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  color: var(--link);
+}
+.pg-active-meta {
+  padding: 0.85rem 1rem;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  margin-bottom: 0.9rem;
+}
+.pg-active-meta p { margin: 0.3rem 0 0; font-size: 0.88rem; color: var(--text-muted); }
+.pg-notice {
+  padding: 0.65rem 0.9rem;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 87, 43, 0.35);
+  background: var(--accent-soft);
+  color: var(--text);
+  font-size: 0.85rem;
+  margin-bottom: 0.9rem;
+}
+.pg-workbench {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1rem;
+  align-items: stretch;
+}
+.pg-panel {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--bg-elevated);
+  overflow: hidden;
+}
+.pg-panel-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.6rem 0.85rem;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-subtle);
+}
+.pg-panel-title { font-size: 0.82rem; font-weight: 700; color: var(--text); }
+.pg-actions { display: flex; flex-wrap: wrap; gap: 0.4rem; }
+.pg-btn {
+  border-radius: 7px;
+  padding: 0.34rem 0.72rem;
+  font-size: 0.8rem;
+  font-weight: 650;
+  cursor: pointer;
+  border: 1px solid var(--border);
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+.pg-btn-primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+}
+.pg-btn-primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
+.pg-btn-secondary { background: var(--bg-elevated); color: var(--text); }
+.pg-btn-secondary:hover { border-color: var(--accent); color: var(--accent); }
+.pg-copy-inline { position: static; margin: 0; }
+.pg-textarea {
+  width: 100%;
+  flex: 1;
+  min-height: 310px;
+  border: none;
+  padding: 0.85rem;
+  resize: vertical;
+  background: var(--bg-code);
+  color: var(--text);
+  font-family: ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, Consolas, monospace;
+  font-size: 0.82rem;
+  line-height: 1.5;
+}
+.pg-textarea:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
+.pg-kpi-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+  padding: 0.65rem 0.85rem;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-subtle);
+}
+.pg-kpi {
+  padding: 0.32rem 0.6rem;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  display: flex;
+  flex-direction: column;
+}
+.pg-kpi-lbl { font-size: 0.68rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-muted); }
+.pg-kpi-val {
+  font-family: ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, Consolas, monospace;
+  font-size: 0.84rem;
+  font-weight: 700;
+  color: var(--text);
+}
+.pg-output-pre {
+  margin: 0;
+  padding: 0.85rem;
+  flex: 1;
+  max-height: 360px;
+  overflow: auto;
+  background: var(--bg-code);
+  border: none;
+  border-radius: 0;
+  font-size: 0.8rem;
+}
+.pg-code-card {
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  overflow: hidden;
+  background: var(--bg-elevated);
+}
+.pg-code-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0.45rem 0.8rem;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-subtle);
+}
+.pg-code-tabs { display: flex; gap: 0.35rem; }
+.pg-code-tab {
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--text-muted);
+  border-radius: 7px;
+  padding: 0.28rem 0.68rem;
+  font-size: 0.82rem;
+  font-weight: 650;
+  cursor: pointer;
+}
+.pg-code-tab.is-active {
+  background: var(--bg-elevated);
+  border-color: var(--border);
+  color: var(--accent);
+}
+.pg-code-pre {
+  margin: 0;
+  padding: 0.9rem 1rem;
+  background: var(--bg-code);
+  border: none;
+  border-radius: 0;
+  overflow-x: auto;
+  font-size: 0.83rem;
+}
+@media (max-width: 960px) {
+  .pg-workbench { grid-template-columns: minmax(0, 1fr); }
+}
+"""
+
+PLAYGROUND_JS = """\
+const dataEl = document.getElementById("pg-demos-data");
+const demos = dataEl ? JSON.parse(dataEl.textContent || "[]") : [];
+const byId = new Map(demos.map((d) => [d.id, d]));
+
+const gridEl = document.getElementById("pg-demo-grid");
+const titleEl = document.getElementById("pg-active-title");
+const descEl = document.getElementById("pg-active-desc");
+const paramsEl = document.getElementById("pg-params");
+const outputEl = document.getElementById("pg-output");
+const kpisEl = document.getElementById("pg-kpis");
+const noticeEl = document.getElementById("pg-notice");
+const engineBadge = document.getElementById("pg-engine-badge");
+const timingBadge = document.getElementById("pg-timing-badge");
+const codeBodyEl = document.getElementById("pg-code-body");
+const runBtn = document.getElementById("pg-run");
+const resetBtn = document.getElementById("pg-reset");
+const formatBtn = document.getElementById("pg-format");
+
+let activeId = demos.length ? demos[0].id : "";
+let activeLang = "rust";
+let wasmEngine = null;
+
+function fmtNum(v) {
+  if (typeof v !== "number" || !Number.isFinite(v)) return String(v);
+  if (Math.abs(v) > 0 && (Math.abs(v) < 1e-3 || Math.abs(v) >= 1e5)) {
+    return v.toExponential(2);
+  }
+  return Number(v.toFixed(4)).toString();
+}
+
+function extractKpis(demoId, payload) {
+  if (!payload || !payload.ok || !payload.result) return [];
+  const r = payload.result;
+  switch (demoId) {
+    case "ols_formula":
+      return [
+        ["R2", fmtNum(r.r_squared)],
+        ["Adj R2", fmtNum(r.adj_r_squared)],
+        ["Sigma", fmtNum(r.sigma)],
+        ["n_obs", String(r.n_obs)],
+      ];
+    case "glm_logit":
+      return [
+        ["Deviance", fmtNum(r.deviance)],
+        ["McFadden R2", fmtNum(r.mcfadden_r2)],
+        ["AIC", fmtNum(r.aic)],
+        ["Iter", String(r.iterations)],
+      ];
+    case "welch_t_and_mann_whitney":
+      return [
+        ["Welch t", fmtNum(r.welch_t && r.welch_t.statistic)],
+        ["Welch p", fmtNum(r.welch_t && r.welch_t.p_value)],
+        ["MWU p", fmtNum(r.mann_whitney_u && r.mann_whitney_u.p_value)],
+        ["Cohen d", fmtNum(r.cohens_d)],
+      ];
+    case "arima_forecast":
+      return [
+        ["Order", "(" + (r.order || []).join(",") + ")"],
+        ["AIC", fmtNum(r.aic)],
+        ["BIC", fmtNum(r.bic)],
+        ["Next fc", fmtNum(r.forecast_mean && r.forecast_mean[0])],
+      ];
+    case "kaplan_meier_and_cox":
+      return [
+        ["Log-Rank p", fmtNum(r.logrank_p_value)],
+        ["Cox C-idx", fmtNum(r.cox_concordance)],
+        ["Trt HR", fmtNum(r.cox_coefficients && r.cox_coefficients[0] && r.cox_coefficients[0].hazard_ratio)],
+        ["RMST trt", fmtNum(r.km_treatment && r.km_treatment.rmst_estimate)],
+      ];
+    case "bayes_nuts_demo":
+      return [
+        ["ELPD-LOO", fmtNum(r.elpd_loo)],
+        ["WAIC", fmtNum(r.waic)],
+        ["Divergences", String(r.n_divergences)],
+        ["Chains", String(r.n_chains)],
+      ];
+    case "delong_roc":
+      return [
+        ["DeLong AUC", fmtNum(r.auc)],
+        ["95% CI", "[" + fmtNum(r.ci_lower) + ", " + fmtNum(r.ci_upper) + "]"],
+        ["Youden J", fmtNum(r.youden_cutoff && r.youden_cutoff.youden_j)],
+        ["Cutoff", fmtNum(r.youden_cutoff && r.youden_cutoff.threshold)],
+      ];
+    case "so_r2_audit_preview":
+      return [
+        ["Functions", String(r.function_count)],
+        ["Lines", String(r.total_lines)],
+        ["Hardening", String(r.total_hardening_opportunities)],
+      ];
+    default:
+      return [];
+  }
+}
+
+function renderKpis(demoId, payload) {
+  if (!kpisEl) return;
+  const items = extractKpis(demoId, payload);
+  kpisEl.innerHTML = "";
+  for (const [label, value] of items) {
+    const card = document.createElement("div");
+    card.className = "pg-kpi";
+    const lbl = document.createElement("span");
+    lbl.className = "pg-kpi-lbl";
+    lbl.textContent = label;
+    const val = document.createElement("span");
+    val.className = "pg-kpi-val";
+    val.textContent = value;
+    card.appendChild(lbl);
+    card.appendChild(val);
+    kpisEl.appendChild(card);
+  }
+}
+
+function showNotice(message) {
+  if (!noticeEl) return;
+  if (!message) {
+    noticeEl.hidden = true;
+    noticeEl.textContent = "";
+  } else {
+    noticeEl.hidden = false;
+    noticeEl.textContent = message;
+  }
+}
+
+function renderCode(demo) {
+  if (!codeBodyEl || !demo || !demo.code) return;
+  codeBodyEl.textContent = demo.code[activeLang] || "";
+}
+
+function selectDemo(demoId) {
+  const demo = byId.get(demoId);
+  if (!demo) return;
+  activeId = demoId;
+
+  if (gridEl) {
+    gridEl.querySelectorAll(".pg-demo-btn").forEach((btn) => {
+      const active = btn.getAttribute("data-demo-id") === demoId;
+      btn.classList.toggle("is-active", active);
+      btn.setAttribute("aria-pressed", active ? "true" : "false");
+    });
+  }
+  if (titleEl) titleEl.textContent = demo.title;
+  if (descEl) descEl.textContent = demo.description;
+  if (paramsEl) paramsEl.value = JSON.stringify(demo.default_params, null, 2);
+  renderCode(demo);
+  showNotice("");
+  runActiveDemo();
+}
+
+function runActiveDemo() {
+  const demo = byId.get(activeId);
+  if (!demo || !paramsEl || !outputEl) return;
+
+  let parsedParams;
+  try {
+    parsedParams = JSON.parse(paramsEl.value);
+  } catch (err) {
+    const errPayload = {
+      ok: false,
+      demo: activeId,
+      error: "JSON syntax error in parameters: " + String(err && err.message ? err.message : err),
+    };
+    outputEl.textContent = JSON.stringify(errPayload, null, 2);
+    renderKpis(activeId, errPayload);
+    showNotice("Fix the JSON syntax error above and click Run Demo again.");
+    return;
+  }
+
+  if (wasmEngine) {
+    showNotice("");
+    const t0 = performance.now();
+    const raw = wasmEngine.eval_demo(JSON.stringify({ demo: activeId, params: parsedParams }));
+    const dt = performance.now() - t0;
+    try {
+      const parsed = JSON.parse(raw);
+      outputEl.textContent = JSON.stringify(parsed, null, 2);
+      renderKpis(activeId, parsed);
+    } catch {
+      outputEl.textContent = raw;
+      renderKpis(activeId, null);
+    }
+    if (timingBadge) timingBadge.textContent = dt.toFixed(2) + " ms (WASM)";
+    return;
+  }
+
+  const defaultCanonical = JSON.stringify(demo.default_params);
+  const currentCanonical = JSON.stringify(parsedParams);
+  if (defaultCanonical !== currentCanonical) {
+    showNotice(
+      "Offline preview mode: JSON syntax validated, displaying deterministic baseline output. " +
+        "Build the optional browser bundle with `python tools/build_wasm_playground.py --build-docs` " +
+        "to execute custom parameters live in WebAssembly."
+    );
+  } else {
+    showNotice("");
+  }
+  outputEl.textContent = JSON.stringify(demo.precomputed, null, 2);
+  renderKpis(activeId, demo.precomputed);
+  if (timingBadge) timingBadge.textContent = "precomputed";
+}
+
+async function detectAndLoadWasm() {
+  if (window.location.protocol === "file:") {
+    return;
+  }
+  try {
+    const jsProbe = await fetch("../assets/wasm/so_wasm.js", { method: "HEAD" });
+    const wasmProbe = await fetch("../assets/wasm/so_wasm_bg.wasm", { method: "HEAD" });
+    if (!jsProbe.ok || !wasmProbe.ok) {
+      return;
+    }
+    const mod = await import("../assets/wasm/so_wasm.js");
+    if (typeof mod.default === "function") {
+      await mod.default();
+    }
+    if (typeof mod.eval_demo === "function") {
+      wasmEngine = mod;
+      const ver = typeof mod.version === "function" ? mod.version() : "";
+      if (engineBadge) {
+        engineBadge.textContent = ver ? "Live Browser WASM (so-wasm v" + ver + ")" : "Live Browser WASM";
+        engineBadge.classList.remove("pg-badge-offline");
+        engineBadge.classList.add("pg-badge-live");
+      }
+      runActiveDemo();
+    }
+  } catch {
+    // Graceful offline fallback when optional WASM bundle is absent.
+  }
+}
+
+if (gridEl) {
+  gridEl.querySelectorAll(".pg-demo-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.getAttribute("data-demo-id");
+      if (id) selectDemo(id);
+    });
+  });
+}
+
+document.querySelectorAll("[data-pg-code-tabs] .pg-code-tab").forEach((tab) => {
+  tab.addEventListener("click", () => {
+    const lang = tab.getAttribute("data-lang");
+    if (!lang) return;
+    activeLang = lang;
+    document.querySelectorAll("[data-pg-code-tabs] .pg-code-tab").forEach((t) => {
+      const active = t === tab;
+      t.classList.toggle("is-active", active);
+      t.setAttribute("aria-selected", active ? "true" : "false");
+    });
+    renderCode(byId.get(activeId));
+  });
+});
+
+if (runBtn) runBtn.addEventListener("click", runActiveDemo);
+if (resetBtn) {
+  resetBtn.addEventListener("click", () => {
+    const demo = byId.get(activeId);
+    if (demo && paramsEl) {
+      paramsEl.value = JSON.stringify(demo.default_params, null, 2);
+      runActiveDemo();
+    }
+  });
+}
+if (formatBtn) {
+  formatBtn.addEventListener("click", () => {
+    if (!paramsEl) return;
+    try {
+      paramsEl.value = JSON.stringify(JSON.parse(paramsEl.value), null, 2);
+      showNotice("");
+    } catch (err) {
+      showNotice("Cannot format invalid JSON: " + String(err && err.message ? err.message : err));
+    }
+  });
+}
+
+if (activeId) {
+  runActiveDemo();
+}
+detectAndLoadWasm();
 """
 
 SITE_JS = """\
@@ -3723,9 +5106,19 @@ def build_site(repo_root: Path, out_dir: Path) -> tuple[int, int]:
                     shutil.copy2(asset, asset_dst / asset.name)
                     brand_files.add(f"assets/{subdir}/{asset.name}")
 
+    # Copy optional staged WASM playground artifacts (`target/wasm-playground/`) if built
+    wasm_stage = repo_root / "target" / "wasm-playground"
+    if wasm_stage.is_dir():
+        wasm_dst = out_dir / "assets" / "wasm"
+        wasm_dst.mkdir(parents=True, exist_ok=True)
+        for artifact in sorted(wasm_stage.iterdir()):
+            if artifact.is_file() and artifact.suffix.lower() in (".js", ".wasm", ".ts"):
+                shutil.copy2(artifact, wasm_dst / artifact.name)
+
     # Emit CSS and JS assets
     (out_dir / "assets" / "style.css").write_text(SITE_CSS, encoding="utf-8")
     (out_dir / "assets" / "site.js").write_text(SITE_JS, encoding="utf-8")
+    (out_dir / "assets" / "playground.js").write_text(PLAYGROUND_JS, encoding="utf-8")
 
     version = read_workspace_version(repo_root)
     pages = collect_pages(repo_root)
@@ -3736,6 +5129,8 @@ def build_site(repo_root: Path, out_dir: Path) -> tuple[int, int]:
     for page in pages:
         if page.is_home:
             body_html, toc, plain_text = render_home_content(page.out_rel, version)
+        elif page.is_playground:
+            body_html, toc, plain_text = render_playground_content(version)
         else:
             md_text = (repo_root / page.src_rel).read_text(encoding="utf-8")
             body_html, toc, plain_text = render_markdown(
@@ -3774,7 +5169,14 @@ def verify_site(out_dir: Path) -> list[str]:
     if not html_files:
         return ["no generated HTML files found"]
 
-    for required in ("index.html", "search-index.json", "assets/style.css", "assets/site.js"):
+    for required in (
+        "index.html",
+        "playground/index.html",
+        "search-index.json",
+        "assets/style.css",
+        "assets/site.js",
+        "assets/playground.js",
+    ):
         req_path = out_dir / required
         if not req_path.is_file() or req_path.stat().st_size == 0:
             findings.append(f"missing or empty core site artifact: {required}")

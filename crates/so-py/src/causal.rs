@@ -1242,10 +1242,23 @@ fn extract_sensitivity_elements_dict(d: &Bound<'_, PyDict>) -> PyResult<DmlSensi
     })
 }
 
+fn extract_dict_or_mapping<'py>(
+    obj: &Bound<'py, PyAny>,
+    err_msg: &str,
+) -> PyResult<Bound<'py, PyDict>> {
+    if let Ok(d) = obj.cast::<PyDict>() {
+        return Ok(d.clone());
+    }
+    if obj.hasattr("to_dict")?
+        && let Ok(d) = obj.call_method0("to_dict")?.cast_into::<PyDict>()
+    {
+        return Ok(d);
+    }
+    Err(PyTypeError::new_err(err_msg.to_owned()))
+}
+
 fn dml_result_from_pydict(obj: &Bound<'_, PyAny>) -> PyResult<DmlResult> {
-    let d = obj
-        .cast::<PyDict>()
-        .map_err(|_| PyTypeError::new_err("expected a fitted DML result dict"))?;
+    let d = extract_dict_or_mapping(obj, "expected a fitted DML result handle or dict")?;
     let coef: Vec<f64> = if let Some(c_obj) = d.get_item("coef")?
         && !c_obj.is_none()
     {
@@ -1765,6 +1778,174 @@ impl PyCausalGraph {
 // 4. Refuters & Unobserved-Confounding Sensitivity Analysis
 // ============================================================================
 
+/// Frozen rich result handle returned by `e_value`.
+#[pyclass(frozen, mapping, name = "EValueResult", module = "statoxide.causal")]
+struct PyEValueResult {
+    data: Py<PyDict>,
+}
+
+crate::impl_frozen_dict_handle!(PyEValueResult, "EValueResult");
+
+/// Frozen rich result handle returned by `cinelli_hazlett_sensitivity`.
+#[pyclass(
+    frozen,
+    mapping,
+    name = "CinelliHazlettResult",
+    module = "statoxide.causal"
+)]
+struct PyCinelliHazlettResult {
+    data: Py<PyDict>,
+}
+
+crate::impl_frozen_dict_handle!(PyCinelliHazlettResult, "CinelliHazlettResult");
+
+/// Frozen rich result handle returned by `benchmark_confounder`.
+#[pyclass(
+    frozen,
+    mapping,
+    name = "BenchmarkConfounderResult",
+    module = "statoxide.causal"
+)]
+struct PyBenchmarkConfounderResult {
+    data: Py<PyDict>,
+}
+
+crate::impl_frozen_dict_handle!(PyBenchmarkConfounderResult, "BenchmarkConfounderResult");
+
+/// Frozen rich result handle returned by causal refuter functions.
+#[pyclass(
+    frozen,
+    mapping,
+    name = "RefutationResult",
+    module = "statoxide.causal"
+)]
+struct PyRefutationResult {
+    data: Py<PyDict>,
+}
+
+crate::impl_frozen_dict_handle!(PyRefutationResult, "RefutationResult");
+
+/// Frozen rich result handle returned by `covariate_balance_smd`.
+#[pyclass(
+    frozen,
+    mapping,
+    name = "CovariateBalanceResult",
+    module = "statoxide.causal"
+)]
+struct PyCovariateBalanceResult {
+    data: Py<PyDict>,
+}
+
+crate::impl_frozen_dict_handle!(PyCovariateBalanceResult, "CovariateBalanceResult");
+
+/// Frozen rich result handle returned by `crump_overlap_mask`.
+#[pyclass(
+    frozen,
+    mapping,
+    name = "OverlapMaskResult",
+    module = "statoxide.causal"
+)]
+struct PyOverlapMaskResult {
+    data: Py<PyDict>,
+}
+
+crate::impl_frozen_dict_handle!(PyOverlapMaskResult, "OverlapMaskResult");
+
+/// Frozen rich result handle returned by `fit_matching`.
+#[pyclass(frozen, mapping, name = "MatchingResult", module = "statoxide.causal")]
+struct PyMatchingResult {
+    data: Py<PyDict>,
+}
+
+crate::impl_frozen_dict_handle!(PyMatchingResult, "MatchingResult");
+
+/// Frozen rich result handle returned by classical observational causal estimators
+/// (`fit_ipw`, `fit_aipw`, `fit_tmle`).
+#[pyclass(
+    frozen,
+    mapping,
+    name = "CausalEffectResult",
+    module = "statoxide.causal"
+)]
+struct PyCausalEffectResult {
+    data: Py<PyDict>,
+}
+
+crate::impl_frozen_dict_handle!(PyCausalEffectResult, "CausalEffectResult");
+
+/// Frozen rich result handle returned by DoubleML estimators (`fit_dml_plr`, `fit_dml_pliv`,
+/// `fit_dml_irm`, `fit_dml_iivm`, `fit_dml_did`, `fit_dml_did_cs`, `fit_dml_ssm`, `fit_dml_apo`,
+/// `fit_dml_apo_all`, `dml_apo_contrast`).
+#[pyclass(frozen, mapping, name = "DmlResult", module = "statoxide.causal")]
+struct PyDmlResult {
+    data: Py<PyDict>,
+}
+
+crate::impl_frozen_dict_handle!(PyDmlResult, "DmlResult");
+
+/// Frozen rich result handle returned by `multiplier_bootstrap`.
+#[pyclass(
+    frozen,
+    mapping,
+    name = "MultiplierBootstrapResult",
+    module = "statoxide.causal"
+)]
+struct PyMultiplierBootstrapResult {
+    data: Py<PyDict>,
+}
+
+crate::impl_frozen_dict_handle!(PyMultiplierBootstrapResult, "MultiplierBootstrapResult");
+
+/// Frozen rich result handle returned by `dml_sensitivity_bounds`.
+#[pyclass(
+    frozen,
+    mapping,
+    name = "DmlSensitivityResult",
+    module = "statoxide.causal"
+)]
+struct PyDmlSensitivityResult {
+    data: Py<PyDict>,
+}
+
+crate::impl_frozen_dict_handle!(PyDmlSensitivityResult, "DmlSensitivityResult");
+
+/// Frozen rich result handle returned by `blp_test`.
+#[pyclass(frozen, mapping, name = "BlpTestResult", module = "statoxide.causal")]
+struct PyBlpTestResult {
+    data: Py<PyDict>,
+}
+
+crate::impl_frozen_dict_handle!(PyBlpTestResult, "BlpTestResult");
+
+/// Frozen rich result handle returned by `gates_test`.
+#[pyclass(frozen, mapping, name = "GatesTestResult", module = "statoxide.causal")]
+struct PyGatesTestResult {
+    data: Py<PyDict>,
+}
+
+crate::impl_frozen_dict_handle!(PyGatesTestResult, "GatesTestResult");
+
+/// Frozen rich result handle returned by `uplift_qini_autoc`.
+#[pyclass(
+    frozen,
+    mapping,
+    name = "UpliftRateResult",
+    module = "statoxide.causal"
+)]
+struct PyUpliftRateResult {
+    data: Py<PyDict>,
+}
+
+crate::impl_frozen_dict_handle!(PyUpliftRateResult, "UpliftRateResult");
+
+/// Frozen rich result handle returned by `ci_test`.
+#[pyclass(frozen, mapping, name = "CiTestResult", module = "statoxide.causal")]
+struct PyCiTestResult {
+    data: Py<PyDict>,
+}
+
+crate::impl_frozen_dict_handle!(PyCiTestResult, "CiTestResult");
+
 /// Compute the VanderWeele & Ding (2017) E-value for an effect estimate and optional CI bound.
 #[pyfunction]
 #[pyo3(signature = (estimate, ci_bound = None, scale = "rr", rare_outcome = false))]
@@ -1774,7 +1955,7 @@ fn e_value<'py>(
     ci_bound: Option<f64>,
     scale: &str,
     rare_outcome: bool,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyEValueResult> {
     let sc = parse_e_value_scale(scale, rare_outcome)?;
     let res = so_causal::e_value(estimate, ci_bound, sc).map_err(so_err_to_py)?;
     let out = PyDict::new(py);
@@ -1782,7 +1963,7 @@ fn e_value<'py>(
     out.set_item("e_value_ci", res.e_value_ci)?;
     out.set_item("approx_rr", res.approx_rr)?;
     out.set_item("scale", e_value_scale_label(res.scale))?;
-    Ok(out)
+    Ok(PyEValueResult::from_dict(out))
 }
 
 /// Cinelli & Hazlett (2020) omitted variable bias sensitivity analysis.
@@ -1811,12 +1992,14 @@ fn cinelli_hazlett_sensitivity<'py>(
     q: f64,
     alpha: f64,
     r2_dz: Option<f64>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyCinelliHazlettResult> {
     let dz = r2_dz_x.or(r2_dz).unwrap_or(0.0);
     let yz = r2_yz_dx.unwrap_or(0.0);
     let res = so_causal::cinelli_hazlett_sensitivity(estimate, se, df, dz, yz, q, alpha)
         .map_err(so_err_to_py)?;
-    cinelli_result_to_dict(py, res)
+    Ok(PyCinelliHazlettResult::from_dict(cinelli_result_to_dict(
+        py, res,
+    )?))
 }
 
 /// Cinelli & Hazlett (2020) Theorem 2 observed-covariate confounder benchmarking.
@@ -1852,7 +2035,7 @@ fn benchmark_confounder<'py>(
     q: f64,
     alpha: f64,
     t_benchmark: Option<f64>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyBenchmarkConfounderResult> {
     let (dxj, yxj) = match (r2_dxj, r2_yxj_d, t_benchmark) {
         (Some(d), Some(y), _) => (d, y),
         (d_opt, y_opt, Some(tb)) => {
@@ -1886,7 +2069,7 @@ fn benchmark_confounder<'py>(
     out.set_item("adjusted_t", res.sensitivity.adjusted_t_stat)?;
     out.set_item("adjusted_p_value", res.sensitivity.adjusted_p_value)?;
     out.set_item("sensitivity", sens_dict)?;
-    Ok(out)
+    Ok(PyBenchmarkConfounderResult::from_dict(out))
 }
 
 /// Placebo treatment refuter: permutes `d` and tests whether the effect collapses to zero.
@@ -1905,7 +2088,7 @@ fn placebo_treatment_refuter<'py>(
     n_sims: usize,
     alpha: f64,
     seed: u64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyRefutationResult> {
     let yh = Array1F64::extract(y)?;
     let dh = Array1F64::extract(d)?;
     let xh = extract_design_2d(x)?;
@@ -1916,7 +2099,9 @@ fn placebo_treatment_refuter<'py>(
     let res = py
         .detach(|| so_causal::placebo_treatment_refuter(ys, ds, xr, cb, n_sims, alpha, seed))
         .map_err(so_err_to_py)?;
-    refutation_result_to_dict(py, res)
+    Ok(PyRefutationResult::from_dict(refutation_result_to_dict(
+        py, res,
+    )?))
 }
 
 /// Random common cause refuter: appends standard normal noise to `x` and tests stability.
@@ -1935,7 +2120,7 @@ fn random_common_cause_refuter<'py>(
     n_sims: usize,
     alpha: f64,
     seed: u64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyRefutationResult> {
     let yh = Array1F64::extract(y)?;
     let dh = Array1F64::extract(d)?;
     let xh = extract_design_2d(x)?;
@@ -1946,7 +2131,9 @@ fn random_common_cause_refuter<'py>(
     let res = py
         .detach(|| so_causal::random_common_cause_refuter(ys, ds, xr, cb, n_sims, alpha, seed))
         .map_err(so_err_to_py)?;
-    refutation_result_to_dict(py, res)
+    Ok(PyRefutationResult::from_dict(refutation_result_to_dict(
+        py, res,
+    )?))
 }
 
 /// Data subset refuter: repeatedly subsamples `subset_fraction` of rows and tests stability.
@@ -1966,7 +2153,7 @@ fn data_subset_refuter<'py>(
     n_sims: usize,
     alpha: f64,
     seed: u64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyRefutationResult> {
     let yh = Array1F64::extract(y)?;
     let dh = Array1F64::extract(d)?;
     let xh = extract_design_2d(x)?;
@@ -1979,7 +2166,9 @@ fn data_subset_refuter<'py>(
             so_causal::data_subset_refuter(ys, ds, xr, cb, subset_fraction, n_sims, alpha, seed)
         })
         .map_err(so_err_to_py)?;
-    refutation_result_to_dict(py, res)
+    Ok(PyRefutationResult::from_dict(refutation_result_to_dict(
+        py, res,
+    )?))
 }
 
 /// Bootstrap refuter: resamples observations with replacement and tests stability.
@@ -1998,7 +2187,7 @@ fn bootstrap_refuter<'py>(
     n_sims: usize,
     alpha: f64,
     seed: u64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyRefutationResult> {
     let yh = Array1F64::extract(y)?;
     let dh = Array1F64::extract(d)?;
     let xh = extract_design_2d(x)?;
@@ -2009,7 +2198,9 @@ fn bootstrap_refuter<'py>(
     let res = py
         .detach(|| so_causal::bootstrap_refuter(ys, ds, xr, cb, n_sims, alpha, seed))
         .map_err(so_err_to_py)?;
-    refutation_result_to_dict(py, res)
+    Ok(PyRefutationResult::from_dict(refutation_result_to_dict(
+        py, res,
+    )?))
 }
 
 /// Dummy outcome refuter: replaces `y` with matched Gaussian noise and tests null collapse.
@@ -2028,7 +2219,7 @@ fn dummy_outcome_refuter<'py>(
     n_sims: usize,
     alpha: f64,
     seed: u64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyRefutationResult> {
     let yh = Array1F64::extract(y)?;
     let dh = Array1F64::extract(d)?;
     let xh = extract_design_2d(x)?;
@@ -2039,7 +2230,9 @@ fn dummy_outcome_refuter<'py>(
     let res = py
         .detach(|| so_causal::dummy_outcome_refuter(ys, ds, xr, cb, n_sims, alpha, seed))
         .map_err(so_err_to_py)?;
-    refutation_result_to_dict(py, res)
+    Ok(PyRefutationResult::from_dict(refutation_result_to_dict(
+        py, res,
+    )?))
 }
 
 // ============================================================================
@@ -2054,7 +2247,7 @@ fn covariate_balance_smd<'py>(
     x: &Bound<'py, PyAny>,
     d: &Bound<'py, PyAny>,
     weights: Option<&Bound<'py, PyAny>>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyCovariateBalanceResult> {
     let xh = extract_design_2d(x)?;
     let dh = Array1F64::extract(d)?;
     let wh = match weights {
@@ -2081,7 +2274,7 @@ fn covariate_balance_smd<'py>(
         vec_f64_to_pyarray1(py, res.variance_ratio),
     )?;
     out.set_item("max_abs_smd", res.max_abs_smd)?;
-    Ok(out)
+    Ok(PyCovariateBalanceResult::from_dict(out))
 }
 
 /// Compute Crump et al. (2009) variance-optimal or fixed-cutoff propensity overlap trimming mask.
@@ -2091,7 +2284,7 @@ fn crump_overlap_mask<'py>(
     py: Python<'py>,
     propensity: &Bound<'py, PyAny>,
     alpha: Option<f64>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyOverlapMaskResult> {
     let ph = Array1F64::extract(propensity)?;
     let ps = ph.as_slice()?;
     let res = py
@@ -2103,7 +2296,7 @@ fn crump_overlap_mask<'py>(
     out.set_item("threshold", res.threshold)?;
     out.set_item("n_kept", res.n_kept)?;
     out.set_item("n_trimmed", res.n_trimmed)?;
-    Ok(out)
+    Ok(PyOverlapMaskResult::from_dict(out))
 }
 
 /// Abadie-Imbens (2006, 2011) nearest-k matching estimator with regression bias adjustment.
@@ -2136,7 +2329,7 @@ fn fit_matching<'py>(
     caliper: Option<f64>,
     propensity_scores: Option<&Bound<'py, PyAny>>,
     alpha: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyMatchingResult> {
     let yh = Array1F64::extract(y)?;
     let dh = Array1F64::extract(d)?;
     let xh = extract_design_2d(x)?;
@@ -2187,7 +2380,7 @@ fn fit_matching<'py>(
     out.set_item("n_matched", res.n_matched)?;
     out.set_item("n_dropped", res.n_dropped)?;
     out.set_item("match_counts", vec_f64_to_pyarray1(py, res.match_counts))?;
-    Ok(out)
+    Ok(PyMatchingResult::from_dict(out))
 }
 
 /// Inverse Probability Weighting (Horvitz-Thompson or stabilized Hajek IPW).
@@ -2220,7 +2413,7 @@ fn fit_ipw<'py>(
     seed: u64,
     n_folds: usize,
     alpha: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyCausalEffectResult> {
     let yh = Array1F64::extract(y)?;
     let dh = Array1F64::extract(d)?;
     let xh = extract_design_2d(x)?;
@@ -2239,7 +2432,9 @@ fn fit_ipw<'py>(
     let res = py
         .detach(|| IpwEstimator::fit(ys, ds, xr, prop_clf.as_ref(), &cfg))
         .map_err(so_err_to_py)?;
-    classical_result_to_dict(py, res)
+    Ok(PyCausalEffectResult::from_dict(classical_result_to_dict(
+        py, res,
+    )?))
 }
 
 /// Cross-fitted Doubly Robust Augmented IPW (AIPW) estimator with EIF standard errors.
@@ -2272,7 +2467,7 @@ fn fit_aipw<'py>(
     ml_m: Option<&Bound<'py, PyAny>>,
     seed: u64,
     alpha: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyCausalEffectResult> {
     let yh = Array1F64::extract(y)?;
     let dh = Array1F64::extract(d)?;
     let xh = extract_design_2d(x)?;
@@ -2291,7 +2486,9 @@ fn fit_aipw<'py>(
     let res = py
         .detach(|| AipwEstimator::fit(ys, ds, xr, out_reg.as_ref(), prop_clf.as_ref(), &cfg))
         .map_err(so_err_to_py)?;
-    classical_result_to_dict(py, res)
+    Ok(PyCausalEffectResult::from_dict(classical_result_to_dict(
+        py, res,
+    )?))
 }
 
 /// Targeted Maximum Likelihood Estimation (van der Laan & Rubin 2006) / CV-TMLE.
@@ -2328,7 +2525,7 @@ fn fit_tmle<'py>(
     max_iter: usize,
     tol: f64,
     alpha: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyCausalEffectResult> {
     let yh = Array1F64::extract(y)?;
     let dh = Array1F64::extract(d)?;
     let xh = extract_design_2d(x)?;
@@ -2369,7 +2566,7 @@ fn fit_tmle<'py>(
     )?;
     out.set_item("n_obs", res.n_obs)?;
     out.set_item("estimand", estimand_label(res.estimand))?;
-    Ok(out)
+    Ok(PyCausalEffectResult::from_dict(out))
 }
 
 // ============================================================================
@@ -2408,7 +2605,7 @@ fn fit_dml_plr<'py>(
     clusters: Option<&Bound<'py, PyAny>>,
     seed: u64,
     alpha: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyDmlResult> {
     enum TreatmentInput<'a> {
         Single(Array1F64<'a>),
         Multi(Array2F64<'a>),
@@ -2451,7 +2648,7 @@ fn fit_dml_plr<'py>(
                 .map_err(so_err_to_py)?
         }
     };
-    dml_result_to_dict(py, res)
+    Ok(PyDmlResult::from_dict(dml_result_to_dict(py, res)?))
 }
 
 /// DoubleML Partially Linear Instrumental Variable (PLIV) model.
@@ -2488,7 +2685,7 @@ fn fit_dml_pliv<'py>(
     seed: u64,
     clusters: Option<&Bound<'py, PyAny>>,
     alpha: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyDmlResult> {
     let yh = Array1F64::extract(y)?;
     let dh = Array1F64::extract(d)?;
     let zh = Array1F64::extract(z)?;
@@ -2526,7 +2723,7 @@ fn fit_dml_pliv<'py>(
             )
         })
         .map_err(so_err_to_py)?;
-    dml_result_to_dict(py, res)
+    Ok(PyDmlResult::from_dict(dml_result_to_dict(py, res)?))
 }
 
 /// DoubleML Interactive Regression Model (IRM) for binary treatments (ATE & ATTE).
@@ -2563,7 +2760,7 @@ fn fit_dml_irm<'py>(
     seed: u64,
     clusters: Option<&Bound<'py, PyAny>>,
     alpha: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyDmlResult> {
     let yh = Array1F64::extract(y)?;
     let dh = Array1F64::extract(d)?;
     let xh = extract_design_2d(x)?;
@@ -2588,7 +2785,7 @@ fn fit_dml_irm<'py>(
     let res = py
         .detach(|| DmlIrm::fit(ys, ds, xr, g_reg.as_ref(), m_clf.as_ref(), score_kind, &cfg))
         .map_err(so_err_to_py)?;
-    dml_result_to_dict(py, res)
+    Ok(PyDmlResult::from_dict(dml_result_to_dict(py, res)?))
 }
 
 /// DoubleML Interactive Instrumental Variable Model (IIVM) for LATE under binary Z and D.
@@ -2627,7 +2824,7 @@ fn fit_dml_iivm<'py>(
     seed: u64,
     clusters: Option<&Bound<'py, PyAny>>,
     alpha: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyDmlResult> {
     let yh = Array1F64::extract(y)?;
     let dh = Array1F64::extract(d)?;
     let zh = Array1F64::extract(z)?;
@@ -2665,7 +2862,7 @@ fn fit_dml_iivm<'py>(
             )
         })
         .map_err(so_err_to_py)?;
-    dml_result_to_dict(py, res)
+    Ok(PyDmlResult::from_dict(dml_result_to_dict(py, res)?))
 }
 
 /// Panel DoubleML Difference-in-Differences (Sant'Anna & Zhao 2020; Chang 2020).
@@ -2704,7 +2901,7 @@ fn fit_dml_did<'py>(
     seed: u64,
     clusters: Option<&Bound<'py, PyAny>>,
     alpha: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyDmlResult> {
     let y0h = Array1F64::extract(y_pre)?;
     let y1h = Array1F64::extract(y_post)?;
     let dh = Array1F64::extract(d)?;
@@ -2741,7 +2938,7 @@ fn fit_dml_did<'py>(
             )
         })
         .map_err(so_err_to_py)?;
-    dml_result_to_dict(py, res)
+    Ok(PyDmlResult::from_dict(dml_result_to_dict(py, res)?))
 }
 
 /// Repeated Cross-Section DoubleML Difference-in-Differences (Sant'Anna & Zhao 2020).
@@ -2778,7 +2975,7 @@ fn fit_dml_did_cs<'py>(
     seed: u64,
     clusters: Option<&Bound<'py, PyAny>>,
     alpha: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyDmlResult> {
     let yh = Array1F64::extract(y)?;
     let dh = Array1F64::extract(d)?;
     let th = Array1F64::extract(t)?;
@@ -2804,7 +3001,7 @@ fn fit_dml_did_cs<'py>(
     let res = py
         .detach(|| DmlDidCs::fit(ys, ds, ts, xr, g_reg.as_ref(), m_clf.as_ref(), &cfg))
         .map_err(so_err_to_py)?;
-    dml_result_to_dict(py, res)
+    Ok(PyDmlResult::from_dict(dml_result_to_dict(py, res)?))
 }
 
 /// DoubleML Sample Selection Model under Missing-At-Random (MAR) selection (Bia et al. 2023).
@@ -2843,7 +3040,7 @@ fn fit_dml_ssm<'py>(
     seed: u64,
     clusters: Option<&Bound<'py, PyAny>>,
     alpha: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyDmlResult> {
     let yh = Array1F64::extract(y)?;
     let dh = Array1F64::extract(d)?;
     let sh = Array1F64::extract(s)?;
@@ -2881,7 +3078,7 @@ fn fit_dml_ssm<'py>(
             )
         })
         .map_err(so_err_to_py)?;
-    dml_result_to_dict(py, res)
+    Ok(PyDmlResult::from_dict(dml_result_to_dict(py, res)?))
 }
 
 /// Simultaneous multiplier bootstrap computing uniform confidence bands and
@@ -2901,7 +3098,7 @@ fn multiplier_bootstrap<'py>(
     method: &str,
     alpha: f64,
     seed: u64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyMultiplierBootstrapResult> {
     let est_vec: Vec<f64> = if let Ok(scalar) = estimates.extract::<f64>() {
         vec![scalar]
     } else {
@@ -2942,7 +3139,7 @@ fn multiplier_bootstrap<'py>(
     )?;
     out.set_item("n_boot", res.n_boot)?;
     out.set_item("alpha", res.alpha)?;
-    Ok(out)
+    Ok(PyMultiplierBootstrapResult::from_dict(out))
 }
 
 /// Chernozhukov, Cinelli, Newey, Sharma & Syrgkanis (2022) DoubleML omitted-variable
@@ -2972,12 +3169,12 @@ fn dml_sensitivity_bounds<'py>(
     null_hypothesis: f64,
     index: usize,
     clusters: Option<&Bound<'py, PyAny>>,
-) -> PyResult<Bound<'py, PyDict>> {
-    let d = dml_result_or_elements.cast::<PyDict>().map_err(|_| {
-        PyTypeError::new_err(
-            "dml_result_or_elements must be a fitted DML result dict or sensitivity elements dict",
-        )
-    })?;
+) -> PyResult<PyDmlSensitivityResult> {
+    let d_owned = extract_dict_or_mapping(
+        dml_result_or_elements,
+        "dml_result_or_elements must be a fitted DML result handle/dict or sensitivity elements dict",
+    )?;
+    let d = &d_owned;
 
     let (theta, psi_k, psi_a_k, elements) = if let Some(se_obj) =
         d.get_item("sensitivity_elements")?
@@ -3106,7 +3303,9 @@ fn dml_sensitivity_bounds<'py>(
     let res = py
         .detach(|| so_causal::dml_sensitivity_bounds(theta, &psi_k, &psi_a_k, &elements, &cfg))
         .map_err(so_err_to_py)?;
-    dml_sensitivity_result_to_dict(py, res)
+    Ok(PyDmlSensitivityResult::from_dict(
+        dml_sensitivity_result_to_dict(py, res)?,
+    ))
 }
 
 /// DoubleML Average Potential Outcomes (APO) estimator for a single discrete treatment level.
@@ -3145,7 +3344,7 @@ fn fit_dml_apo<'py>(
     seed: u64,
     clusters: Option<&Bound<'py, PyAny>>,
     alpha: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyDmlResult> {
     let yh = Array1F64::extract(y)?;
     let ds = extract_discrete_levels(d)?;
     let xh = extract_design_2d(x)?;
@@ -3179,7 +3378,7 @@ fn fit_dml_apo<'py>(
             )
         })
         .map_err(so_err_to_py)?;
-    dml_result_to_dict(py, res)
+    Ok(PyDmlResult::from_dict(dml_result_to_dict(py, res)?))
 }
 
 /// Joint DoubleML Average Potential Outcomes (APO) across multiple discrete `treatment_levels`
@@ -3219,7 +3418,7 @@ fn fit_dml_apo_all<'py>(
     seed: u64,
     clusters: Option<&Bound<'py, PyAny>>,
     alpha: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyDmlResult> {
     let yh = Array1F64::extract(y)?;
     let ds = extract_discrete_levels(d)?;
     let xh = extract_design_2d(x)?;
@@ -3244,10 +3443,10 @@ fn fit_dml_apo_all<'py>(
     let res = py
         .detach(|| DmlApo::fit_all(ys, &ds, xr, &levels, g_reg.as_ref(), m_clf.as_ref(), &cfg))
         .map_err(so_err_to_py)?;
-    dml_result_to_dict(py, res)
+    Ok(PyDmlResult::from_dict(dml_result_to_dict(py, res)?))
 }
 
-/// Pairwise contrast ATE `theta(d_1) - theta(d_0)` from two scalar DoubleML APO result dicts
+/// Pairwise contrast ATE `theta(d_1) - theta(d_0)` from two scalar DoubleML APO result handles/dicts
 /// with exact influence-function standard error accounting for cross-arm score covariance.
 #[pyfunction]
 #[pyo3(signature = (apo_1, apo_0, alpha = 0.05, clusters = None))]
@@ -3257,7 +3456,7 @@ fn dml_apo_contrast<'py>(
     apo_0: &Bound<'py, PyAny>,
     alpha: f64,
     clusters: Option<&Bound<'py, PyAny>>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyDmlResult> {
     let r1 = dml_result_from_pydict(apo_1)?;
     let r0 = dml_result_from_pydict(apo_0)?;
     let cl = match clusters {
@@ -3267,7 +3466,7 @@ fn dml_apo_contrast<'py>(
     let res = py
         .detach(|| DmlApo::contrast(&r1, &r0, alpha, cl.as_deref()))
         .map_err(so_err_to_py)?;
-    dml_result_to_dict(py, res)
+    Ok(PyDmlResult::from_dict(dml_result_to_dict(py, res)?))
 }
 
 // ============================================================================
@@ -4401,7 +4600,7 @@ fn blp_test<'py>(
     t_tilde: &Bound<'py, PyAny>,
     cate_hat: Option<&Bound<'py, PyAny>>,
     alpha: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyBlpTestResult> {
     let a0 = Array1F64::extract(y_tilde)?;
     let a1 = Array1F64::extract(t_tilde)?;
     let res: BlpTestResult = match cate_hat {
@@ -4433,7 +4632,7 @@ fn blp_test<'py>(
     out.set_item("het_p_value", res.het_p_value)?;
     out.set_item("het_conf_int", conf_int_to_dict(py, res.het_conf_int)?)?;
     out.set_item("n_obs", res.n_obs)?;
-    Ok(out)
+    Ok(PyBlpTestResult::from_dict(out))
 }
 
 /// Sorted Group Average Treatment Effects (GATES) test across `n_groups` CATE quantiles.
@@ -4445,7 +4644,7 @@ fn gates_test<'py>(
     cate_hat: &Bound<'py, PyAny>,
     n_groups: usize,
     alpha: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyGatesTestResult> {
     let dh = Array1F64::extract(dr_scores)?;
     let ch = Array1F64::extract(cate_hat)?;
     let ds = dh.as_slice()?;
@@ -4470,7 +4669,7 @@ fn gates_test<'py>(
     )?;
     out.set_item("omnibus_wald_stat", res.omnibus_wald_stat)?;
     out.set_item("omnibus_p_value", res.omnibus_p_value)?;
-    Ok(out)
+    Ok(PyGatesTestResult::from_dict(out))
 }
 
 /// Uplift curve, Qini AUC, and Yadlowsky et al. (2024) RATE / AUTOC evaluation.
@@ -4481,7 +4680,7 @@ fn uplift_qini_autoc<'py>(
     dr_scores: &Bound<'py, PyAny>,
     cate_hat: &Bound<'py, PyAny>,
     alpha: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyUpliftRateResult> {
     let dh = Array1F64::extract(dr_scores)?;
     let ch = Array1F64::extract(cate_hat)?;
     let ds = dh.as_slice()?;
@@ -4501,7 +4700,7 @@ fn uplift_qini_autoc<'py>(
     out.set_item("uplift_curve", vec_f64_to_pyarray1(py, res.uplift_curve))?;
     out.set_item("qini_curve", vec_f64_to_pyarray1(py, res.qini_curve))?;
     out.set_item("toc_curve", vec_f64_to_pyarray1(py, res.toc_curve))?;
-    Ok(out)
+    Ok(PyUpliftRateResult::from_dict(out))
 }
 
 /// Fitted globally optimal Doubly-Robust Policy Tree (`so_causal::PolicyTree`).
@@ -7729,7 +7928,7 @@ fn ci_test<'py>(
     #[pyo3(from_py_with = extract_opt_f64_no_bool_py)] gamma: Option<f64>,
     #[pyo3(from_py_with = extract_usize_no_bool_py)] num_f: usize,
     #[pyo3(from_py_with = extract_u64_no_bool_py)] seed: u64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyCiTestResult> {
     let xh = extract_design_2d_no_bool(x, "x")?;
     let xr = xh.as_mat_ref()?;
     let cond_vec = match cond.filter(|o| !o.is_none()) {
@@ -7744,7 +7943,7 @@ fn ci_test<'py>(
     out.set_item("statistic", res.statistic)?;
     out.set_item("p_value", res.p_value)?;
     out.set_item("df", res.df)?;
-    Ok(out)
+    Ok(PyCiTestResult::from_dict(out))
 }
 
 /// Discover a CPDAG via order-independent Stable-PC with Meek R1-R4 closure.
@@ -8533,6 +8732,22 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_class::<PyDiscoveryResult>()?;
     sub.add_class::<PyStructuralCausalModel>()?;
     sub.add_class::<PyGcmAttributionResult>()?;
+    // Track 5C frozen rich result handles
+    sub.add_class::<PyEValueResult>()?;
+    sub.add_class::<PyCinelliHazlettResult>()?;
+    sub.add_class::<PyBenchmarkConfounderResult>()?;
+    sub.add_class::<PyRefutationResult>()?;
+    sub.add_class::<PyCovariateBalanceResult>()?;
+    sub.add_class::<PyOverlapMaskResult>()?;
+    sub.add_class::<PyMatchingResult>()?;
+    sub.add_class::<PyCausalEffectResult>()?;
+    sub.add_class::<PyDmlResult>()?;
+    sub.add_class::<PyMultiplierBootstrapResult>()?;
+    sub.add_class::<PyDmlSensitivityResult>()?;
+    sub.add_class::<PyBlpTestResult>()?;
+    sub.add_class::<PyGatesTestResult>()?;
+    sub.add_class::<PyUpliftRateResult>()?;
+    sub.add_class::<PyCiTestResult>()?;
 
     // Refutation & sensitivity
     sub.add_function(wrap_pyfunction!(e_value, &sub)?)?;

@@ -518,8 +518,34 @@ fn fit_poly_basis(
     PyPolyState::fit(py, x, degree, raw)
 }
 
+/// Frozen rich result handle returned by `contrast_matrix`.
+#[pyclass(
+    frozen,
+    mapping,
+    name = "ContrastMatrixResult",
+    module = "statoxide.formula"
+)]
+struct PyContrastMatrixResult {
+    data: Py<PyDict>,
+}
+
+crate::impl_frozen_dict_handle!(PyContrastMatrixResult, "ContrastMatrixResult");
+
+/// Frozen rich result handle returned by `parse_multi`.
+#[pyclass(
+    frozen,
+    mapping,
+    name = "MultiFormulaResult",
+    module = "statoxide.formula"
+)]
+struct PyMultiFormulaResult {
+    data: Py<PyDict>,
+}
+
+crate::impl_frozen_dict_handle!(PyMultiFormulaResult, "MultiFormulaResult");
+
 /// Generate a categorical contrast matrix (`treatment`, `sum`, `helmert`, or `poly`)
-/// returning `{"matrix": ndarray, "names": list[str]}`.
+/// returning a frozen `ContrastMatrixResult` (`matrix`, `names`).
 #[pyfunction]
 #[pyo3(signature = (kind, n_levels, ref_level = 0, full_rank = false))]
 fn contrast_matrix<'py>(
@@ -528,7 +554,7 @@ fn contrast_matrix<'py>(
     n_levels: usize,
     ref_level: usize,
     full_rank: bool,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyContrastMatrixResult> {
     let ck = parse_contrast_kind(kind, ref_level)?;
     let (mat, names) = py
         .detach(|| {
@@ -541,13 +567,14 @@ fn contrast_matrix<'py>(
     let out = PyDict::new(py);
     out.set_item("matrix", mat_to_pyarray2(py, mat.as_ref())?)?;
     out.set_item("names", names)?;
-    Ok(out)
+    Ok(PyContrastMatrixResult::from_dict(out))
 }
 
 /// Parse and expand a `fixest`-style multi-estimation formula (`y1 + y2 ~ x1 + sw0(x2, x3) | csw0(f1, f2)`),
-/// returning `{"raw", "lhs_labels", "rhs_step_labels", "fe_step_labels", "formulas", "specs"}`.
+/// returning a frozen `MultiFormulaResult` (`raw`, `lhs_labels`, `rhs_step_labels`, `fe_step_labels`,
+/// `formulas`, `specs`).
 #[pyfunction]
-fn parse_multi<'py>(py: Python<'py>, formula: &str) -> PyResult<Bound<'py, PyDict>> {
+fn parse_multi<'py>(py: Python<'py>, formula: &str) -> PyResult<PyMultiFormulaResult> {
     let multi = py
         .detach(|| Formula::parse_multi(formula))
         .map_err(so_err_to_py)?;
@@ -571,7 +598,7 @@ fn parse_multi<'py>(py: Python<'py>, formula: &str) -> PyResult<Bound<'py, PyDic
         specs_list.append(d)?;
     }
     out.set_item("specs", specs_list)?;
-    Ok(out)
+    Ok(PyMultiFormulaResult::from_dict(out))
 }
 
 /// Register the `formula` submodule on `parent`.
@@ -581,6 +608,8 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_class::<PyBSplineBasis>()?;
     sub.add_class::<PyNaturalSplineBasis>()?;
     sub.add_class::<PyPolyState>()?;
+    sub.add_class::<PyContrastMatrixResult>()?;
+    sub.add_class::<PyMultiFormulaResult>()?;
     sub.add_function(wrap_pyfunction!(materialize_formula, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_formula, &sub)?)?;
     sub.add_function(wrap_pyfunction!(parse_multi, &sub)?)?;

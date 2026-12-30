@@ -23,6 +23,7 @@ members = [
     "crates/statoxide",
     "crates/so-py",
     "crates/so-r2",
+    "crates/so-wasm",
     "crates/so-bench",
 ]
 

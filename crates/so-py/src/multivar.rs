@@ -58,11 +58,12 @@ use crate::numpy_bridge::{
 };
 use crate::result_common::{
     PyReadonlyMapping, PySummaryTable, build_normal_summary_table, compute_confint_matrix,
-    dict_to_pandas, dict_to_polars, extract_array1_f64_no_bool, extract_design_2d_no_bool,
-    extract_f64_no_bool_py, extract_opt_f64_no_bool_py, extract_opt_usize_no_bool_py,
-    extract_u64_no_bool_py, extract_usize_no_bool_py, extract_usize_vec_no_bool, is_py_or_np_bool,
-    mapping_contains, mapping_get, mapping_getitem, mapping_items, mapping_iter, mapping_keys,
-    mapping_len, mapping_values, parse_opt_missing_policy, reject_bool_sequence, weight_kind_label,
+    define_frozen_mapping_handle, dict_to_pandas, dict_to_polars, extract_array1_f64_no_bool,
+    extract_design_2d_no_bool, extract_f64_no_bool_py, extract_opt_f64_no_bool_py,
+    extract_opt_usize_no_bool_py, extract_u64_no_bool_py, extract_usize_no_bool_py,
+    extract_usize_vec_no_bool, is_py_or_np_bool, mapping_contains, mapping_get, mapping_getitem,
+    mapping_items, mapping_iter, mapping_keys, mapping_len, mapping_values,
+    parse_opt_missing_policy, reject_bool_sequence, weight_kind_label,
 };
 use crate::{parse_typed_weights, so_err_to_py};
 
@@ -1409,6 +1410,122 @@ fn owned_mat_to_pyarray2<'py>(py: Python<'py>, m: Mat<f64>) -> PyResult<Bound<'p
     }
 }
 
+// ============================================================================
+// Frozen Mapping-Compatible Rich Result Handles (Track 5C-3)
+// ============================================================================
+
+define_frozen_mapping_handle!(
+    PyPcaVariantResult,
+    name = "PcaVariantResult",
+    module = "statoxide.multivar",
+    doc = "Frozen randomized, probabilistic, or sparse PCA result handle (`fit_randomized_pca`, `fit_probabilistic_pca`, `fit_sparse_pca`)."
+);
+
+define_frozen_mapping_handle!(
+    PyFactorResult,
+    name = "FactorResult",
+    module = "statoxide.multivar",
+    doc = "Frozen Exploratory Factor Analysis result handle returned by `fit_factor_analysis`."
+);
+
+define_frozen_mapping_handle!(
+    PyCcaResult,
+    name = "CcaResult",
+    module = "statoxide.multivar",
+    doc = "Frozen Canonical Correlation Analysis result handle returned by `fit_cca`."
+);
+
+define_frozen_mapping_handle!(
+    PyPlsResult,
+    name = "PlsResult",
+    module = "statoxide.multivar",
+    doc = "Frozen Partial Least Squares (PLS) regression result handle returned by `fit_pls`."
+);
+
+define_frozen_mapping_handle!(
+    PyFastIcaResult,
+    name = "FastIcaResult",
+    module = "statoxide.multivar",
+    doc = "Frozen FastICA independent component analysis result handle returned by `fit_fast_ica`."
+);
+
+define_frozen_mapping_handle!(
+    PyHotellingResult,
+    name = "HotellingResult",
+    module = "statoxide.multivar",
+    doc = "Frozen Hotelling's T^2 test result handle (`hotelling_t2_1samp`, `hotelling_t2_2samp`)."
+);
+
+define_frozen_mapping_handle!(
+    PyManovaResult,
+    name = "ManovaResult",
+    module = "statoxide.multivar",
+    doc = "Frozen one-way MANOVA result handle returned by `manova`."
+);
+
+define_frozen_mapping_handle!(
+    PyMultivarTestResult,
+    name = "MultivarTestResult",
+    module = "statoxide.multivar",
+    doc = "Frozen multivariate homogeneity or normality test result handle (`box_m_test`, `mardia_normality_test`, `henze_zirkler_test`)."
+);
+
+define_frozen_mapping_handle!(
+    PyDiscriminantResult,
+    name = "DiscriminantResult",
+    module = "statoxide.multivar",
+    doc = "Frozen Linear or Quadratic Discriminant Analysis result handle (`fit_lda`, `fit_qda`)."
+);
+
+define_frozen_mapping_handle!(
+    PyGmmResult,
+    name = "GmmResult",
+    module = "statoxide.multivar",
+    doc = "Frozen Gaussian Mixture Model result handle returned by `fit_gmm`."
+);
+
+define_frozen_mapping_handle!(
+    PyShrinkageCovResult,
+    name = "ShrinkageCovResult",
+    module = "statoxide.multivar",
+    doc = "Frozen analytical shrinkage covariance result handle (`ledoit_wolf_cov`, `ledoit_wolf_cov_low_rank`, `ledoit_wolf_cov_pairwise_nan`, `oas_cov`)."
+);
+
+define_frozen_mapping_handle!(
+    PyGraphicalLassoResult,
+    name = "GraphicalLassoResult",
+    module = "statoxide.multivar",
+    doc = "Frozen Graphical Lasso sparse precision matrix result handle returned by `graphical_lasso`."
+);
+
+define_frozen_mapping_handle!(
+    PyCopulaResult,
+    name = "CopulaResult",
+    module = "statoxide.multivar",
+    doc = "Frozen parametric copula fit result handle (`fit_bivariate_copula`, `fit_gaussian_copula`, `fit_student_t_copula`, `fit_vine_copula`)."
+);
+
+define_frozen_mapping_handle!(
+    PyEvtFitResult,
+    name = "EvtFitResult",
+    module = "statoxide.multivar",
+    doc = "Frozen Extreme Value Theory distribution fit result handle (`fit_gev`, `fit_gpd`)."
+);
+
+define_frozen_mapping_handle!(
+    PyMeanResidualLifeResult,
+    name = "MeanResidualLifeResult",
+    module = "statoxide.multivar",
+    doc = "Frozen Mean Residual Life diagnostic result handle returned by `mean_residual_life`."
+);
+
+define_frozen_mapping_handle!(
+    PyTailIndexResult,
+    name = "TailIndexResult",
+    module = "statoxide.multivar",
+    doc = "Frozen nonparametric tail-index estimator result handle (`hill_estimator`, `pickands_estimator`)."
+);
+
 /// Fit Halko–Martinsson–Tropp (2011) Randomized PCA.
 #[pyfunction]
 #[pyo3(signature = (x, n_components, n_oversamples = 10, n_iter = 4, seed = 42, x_new = None, scores_new = None))]
@@ -1416,16 +1533,16 @@ fn owned_mat_to_pyarray2<'py>(py: Python<'py>, m: Mat<f64>) -> PyResult<Bound<'p
     clippy::too_many_arguments,
     reason = "matches RandomizedPca parameters plus optional out-of-sample transform and reconstruction"
 )]
-fn fit_randomized_pca<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
+fn fit_randomized_pca(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
     n_components: usize,
     n_oversamples: usize,
     n_iter: usize,
     seed: u64,
-    x_new: Option<&Bound<'py, PyAny>>,
-    scores_new: Option<&Bound<'py, PyAny>>,
-) -> PyResult<Bound<'py, PyDict>> {
+    x_new: Option<&Bound<'_, PyAny>>,
+    scores_new: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PyPcaVariantResult> {
     let xh = Array2F64::extract(x)?;
     let xref = xh.as_mat_ref()?;
     let xnh = match x_new {
@@ -1496,20 +1613,20 @@ fn fit_randomized_pca<'py>(
         Some(m) => out.set_item("inverse_transformed", mat_to_pyarray2(py, m.as_ref())?)?,
         None => out.set_item("inverse_transformed", py.None())?,
     }
-    Ok(out)
+    Ok(PyPcaVariantResult::from_dict(out))
 }
 
 /// Fit Probabilistic PCA (Tipping & Bishop 1999 closed-form MLE).
 #[pyfunction]
 #[pyo3(signature = (x, n_components, max_iter = 200, tol = 1e-6, x_new = None))]
-fn fit_probabilistic_pca<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
+fn fit_probabilistic_pca(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
     n_components: usize,
     max_iter: usize,
     tol: f64,
-    x_new: Option<&Bound<'py, PyAny>>,
-) -> PyResult<Bound<'py, PyDict>> {
+    x_new: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PyPcaVariantResult> {
     if max_iter == 0 {
         return Err(PyValueError::new_err("max_iter must be at least 1"));
     }
@@ -1554,21 +1671,21 @@ fn fit_probabilistic_pca<'py>(
         Some(m) => out.set_item("transformed", mat_to_pyarray2(py, m.as_ref())?)?,
         None => out.set_item("transformed", py.None())?,
     }
-    Ok(out)
+    Ok(PyPcaVariantResult::from_dict(out))
 }
 
 /// Fit Sparse PCA (Zou–Hastie–Tibshirani 2006).
 #[pyfunction]
 #[pyo3(signature = (x, n_components, alpha = 0.1, max_iter = 100, tol = 1e-5, x_new = None))]
-fn fit_sparse_pca<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
+fn fit_sparse_pca(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
     n_components: usize,
     alpha: f64,
     max_iter: usize,
     tol: f64,
-    x_new: Option<&Bound<'py, PyAny>>,
-) -> PyResult<Bound<'py, PyDict>> {
+    x_new: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PyPcaVariantResult> {
     if !tol.is_finite() || tol <= 0.0 {
         return Err(PyValueError::new_err("tol must be finite and positive"));
     }
@@ -1615,7 +1732,7 @@ fn fit_sparse_pca<'py>(
         Some(m) => out.set_item("transformed", mat_to_pyarray2(py, m.as_ref())?)?,
         None => out.set_item("transformed", py.None())?,
     }
-    Ok(out)
+    Ok(PyPcaVariantResult::from_dict(out))
 }
 
 /// Fit Exploratory Factor Analysis (`ml`, `paf`, or `minres`) with optional rotation
@@ -1634,16 +1751,16 @@ fn fit_sparse_pca<'py>(
     clippy::too_many_arguments,
     reason = "matches full FactorAnalysis extraction, rotation, and scoring surface"
 )]
-fn fit_factor_analysis<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
+fn fit_factor_analysis(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
     n_factors: usize,
     method: &str,
     rotation: &str,
     max_iter: usize,
     tol: f64,
     score_method: &str,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyFactorResult> {
     if max_iter == 0 {
         return Err(PyValueError::new_err("max_iter must be at least 1"));
     }
@@ -1703,7 +1820,7 @@ fn fit_factor_analysis<'py>(
     out.set_item("converged", fit.converged)?;
     out.set_item("iterations", fit.iterations)?;
     out.set_item("scores", mat_to_pyarray2(py, scores.as_ref())?)?;
-    Ok(out)
+    Ok(PyFactorResult::from_dict(out))
 }
 
 /// Fit Canonical Correlation Analysis (or Regularized CCA) with sequential Wilks' Lambda tests.
@@ -1713,16 +1830,16 @@ fn fit_factor_analysis<'py>(
     clippy::too_many_arguments,
     reason = "matches CCA parameters plus optional out-of-sample canonical variate transformation"
 )]
-fn fit_cca<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    y: &Bound<'py, PyAny>,
+fn fit_cca(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
     n_components: Option<usize>,
     reg_x: f64,
     reg_y: f64,
-    x_new: Option<&Bound<'py, PyAny>>,
-    y_new: Option<&Bound<'py, PyAny>>,
-) -> PyResult<Bound<'py, PyDict>> {
+    x_new: Option<&Bound<'_, PyAny>>,
+    y_new: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PyCcaResult> {
     let xh = extract_design_2d(x)?;
     let yh = extract_design_2d(y)?;
     let xref = xh.as_mat_ref()?;
@@ -1803,7 +1920,7 @@ fn fit_cca<'py>(
             out.set_item("transformed_y", py.None())?;
         }
     }
-    Ok(out)
+    Ok(PyCcaResult::from_dict(out))
 }
 
 /// Fit Partial Least Squares (PLS1 / PLS2) regression via NIPALS Mode-A with regression deflation.
@@ -1813,17 +1930,17 @@ fn fit_cca<'py>(
     clippy::too_many_arguments,
     reason = "matches PlsRegression hyperparameters plus optional out-of-sample prediction/transform"
 )]
-fn fit_pls<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    y: &Bound<'py, PyAny>,
+fn fit_pls(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
     n_components: usize,
     scale: bool,
     max_iter: usize,
     tol: f64,
-    x_new: Option<&Bound<'py, PyAny>>,
-    y_new: Option<&Bound<'py, PyAny>>,
-) -> PyResult<Bound<'py, PyDict>> {
+    x_new: Option<&Bound<'_, PyAny>>,
+    y_new: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PyPlsResult> {
     let xh = extract_design_2d(x)?;
     let yh = extract_design_2d(y)?;
     let xref = xh.as_mat_ref()?;
@@ -1903,7 +2020,7 @@ fn fit_pls<'py>(
         Some(m) => out.set_item("transformed_y", mat_to_pyarray2(py, m.as_ref())?)?,
         None => out.set_item("transformed_y", py.None())?,
     }
-    Ok(out)
+    Ok(PyPlsResult::from_dict(out))
 }
 
 /// Fit Independent Component Analysis (FastICA) via Hyvärinen & Oja (1999, 2000).
@@ -1924,9 +2041,9 @@ fn fit_pls<'py>(
     clippy::too_many_arguments,
     reason = "matches full FastIcaConfig plus optional out-of-sample transform"
 )]
-fn fit_fast_ica<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
+fn fit_fast_ica(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
     n_components: Option<usize>,
     algorithm: &str,
     fun: &str,
@@ -1934,9 +2051,9 @@ fn fit_fast_ica<'py>(
     max_iter: usize,
     tol: f64,
     seed: u64,
-    x_new: Option<&Bound<'py, PyAny>>,
+    x_new: Option<&Bound<'_, PyAny>>,
     fun_alpha: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyFastIcaResult> {
     let xh = Array2F64::extract(x)?;
     let xref = xh.as_mat_ref()?;
     let xnh = match x_new {
@@ -1997,7 +2114,7 @@ fn fit_fast_ica<'py>(
         Some(m) => out.set_item("reconstructed", mat_to_pyarray2(py, m.as_ref())?)?,
         None => out.set_item("reconstructed", py.None())?,
     }
-    Ok(out)
+    Ok(PyFastIcaResult::from_dict(out))
 }
 
 // ============================================================================
@@ -2140,11 +2257,11 @@ fn fit_sem(
 /// One-sample Hotelling's $T^2$ test of $H_0: \mu = \mu_0$.
 #[pyfunction]
 #[pyo3(signature = (x, mu0))]
-fn hotelling_t2_1samp<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    mu0: &Bound<'py, PyAny>,
-) -> PyResult<Bound<'py, PyDict>> {
+fn hotelling_t2_1samp(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    mu0: &Bound<'_, PyAny>,
+) -> PyResult<PyHotellingResult> {
     let xh = extract_design_2d(x)?;
     let xref = xh.as_mat_ref()?;
     let mh = Array1F64::extract(mu0)?;
@@ -2152,17 +2269,17 @@ fn hotelling_t2_1samp<'py>(
     let res = py
         .detach(|| so_multivar::hotelling_t2_1samp(xref, ms))
         .map_err(so_err_to_py)?;
-    hotelling_to_dict(py, res)
+    Ok(PyHotellingResult::from_dict(hotelling_to_dict(py, res)?))
 }
 
 /// Two-sample pooled-covariance Hotelling's $T^2$ test of $H_0: \mu_1 = \mu_2$.
 #[pyfunction]
 #[pyo3(signature = (x, y))]
-fn hotelling_t2_2samp<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    y: &Bound<'py, PyAny>,
-) -> PyResult<Bound<'py, PyDict>> {
+fn hotelling_t2_2samp(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
+) -> PyResult<PyHotellingResult> {
     let xh = extract_design_2d(x)?;
     let yh = extract_design_2d(y)?;
     let xref = xh.as_mat_ref()?;
@@ -2170,17 +2287,17 @@ fn hotelling_t2_2samp<'py>(
     let res = py
         .detach(|| so_multivar::hotelling_t2_2samp(xref, yref))
         .map_err(so_err_to_py)?;
-    hotelling_to_dict(py, res)
+    Ok(PyHotellingResult::from_dict(hotelling_to_dict(py, res)?))
 }
 
 /// One-way Multivariate Analysis of Variance (MANOVA: Pillai, Wilks, Hotelling–Lawley, Roy).
 #[pyfunction]
 #[pyo3(signature = (x, groups))]
-fn manova<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    groups: &Bound<'py, PyAny>,
-) -> PyResult<Bound<'py, PyDict>> {
+fn manova(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    groups: &Bound<'_, PyAny>,
+) -> PyResult<PyManovaResult> {
     let xh = extract_design_2d(x)?;
     let xref = xh.as_mat_ref()?;
     let grps = extract_usize_vec(groups)?;
@@ -2207,7 +2324,7 @@ fn manova<'py>(
         manova_stat_to_dict(py, res.hotelling_lawley)?,
     )?;
     out.set_item("roy", manova_stat_to_dict(py, res.roy)?)?;
-    Ok(out)
+    Ok(PyManovaResult::from_dict(out))
 }
 
 /// Box's $M$ test for homogeneity of covariance matrices across groups.
@@ -2216,11 +2333,11 @@ fn manova<'py>(
 /// group label vector, or `(group_matrices, None)` where `x` is a sequence of 2D matrices.
 #[pyfunction]
 #[pyo3(signature = (x, groups = None))]
-fn box_m_test<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    groups: Option<&Bound<'py, PyAny>>,
-) -> PyResult<Bound<'py, PyDict>> {
+fn box_m_test(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    groups: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PyMultivarTestResult> {
     let res: BoxMResult = match groups {
         Some(g_obj) => {
             let xh = extract_design_2d(x)?;
@@ -2278,16 +2395,13 @@ fn box_m_test<'py>(
     out.set_item("f_df1", res.f_df1)?;
     out.set_item("f_df2", res.f_df2)?;
     out.set_item("f_p_value", res.f_p_value)?;
-    Ok(out)
+    Ok(PyMultivarTestResult::from_dict(out))
 }
 
 /// Mardia's (1970) multivariate skewness and kurtosis test for multivariate normality.
 #[pyfunction]
 #[pyo3(signature = (x,))]
-fn mardia_normality_test<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-) -> PyResult<Bound<'py, PyDict>> {
+fn mardia_normality_test(py: Python<'_>, x: &Bound<'_, PyAny>) -> PyResult<PyMultivarTestResult> {
     let xh = extract_design_2d(x)?;
     let xref = xh.as_mat_ref()?;
     let res: MardiaTestResult = py
@@ -2302,13 +2416,13 @@ fn mardia_normality_test<'py>(
     out.set_item("kurtosis", res.kurtosis)?;
     out.set_item("kurtosis_z", res.kurtosis_z)?;
     out.set_item("kurtosis_p_value", res.kurtosis_p_value)?;
-    Ok(out)
+    Ok(PyMultivarTestResult::from_dict(out))
 }
 
 /// Henze–Zirkler (1990) affine-invariant characteristic-function test for multivariate normality.
 #[pyfunction]
 #[pyo3(signature = (x,))]
-fn henze_zirkler_test<'py>(py: Python<'py>, x: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyDict>> {
+fn henze_zirkler_test(py: Python<'_>, x: &Bound<'_, PyAny>) -> PyResult<PyMultivarTestResult> {
     let xh = extract_design_2d(x)?;
     let xref = xh.as_mat_ref()?;
     let res: HenzeZirklerResult = py
@@ -2321,7 +2435,7 @@ fn henze_zirkler_test<'py>(py: Python<'py>, x: &Bound<'py, PyAny>) -> PyResult<B
     out.set_item("p_value", res.p_value)?;
     out.set_item("lognorm_mu", res.lognorm_mu)?;
     out.set_item("lognorm_sigma", res.lognorm_sigma)?;
-    Ok(out)
+    Ok(PyMultivarTestResult::from_dict(out))
 }
 
 // ============================================================================
@@ -2331,13 +2445,13 @@ fn henze_zirkler_test<'py>(py: Python<'py>, x: &Bound<'py, PyAny>) -> PyResult<B
 /// Fit Regularized Linear Discriminant Analysis with optional prediction on `x_new`.
 #[pyfunction]
 #[pyo3(signature = (x, y, x_new = None, shrinkage = None))]
-fn fit_lda<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    y: &Bound<'py, PyAny>,
-    x_new: Option<&Bound<'py, PyAny>>,
+fn fit_lda(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
+    x_new: Option<&Bound<'_, PyAny>>,
     shrinkage: Option<f64>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyDiscriminantResult> {
     let xh = extract_design_2d(x)?;
     let xref = xh.as_mat_ref()?;
     let labels = extract_usize_vec(y)?;
@@ -2381,19 +2495,19 @@ fn fit_lda<'py>(
         Some(m) => out.set_item("probabilities", mat_to_pyarray2(py, m.as_ref())?)?,
         None => out.set_item("probabilities", py.None())?,
     }
-    Ok(out)
+    Ok(PyDiscriminantResult::from_dict(out))
 }
 
 /// Fit Regularized Quadratic Discriminant Analysis with optional prediction on `x_new`.
 #[pyfunction]
 #[pyo3(signature = (x, y, x_new = None, reg_param = 0.0))]
-fn fit_qda<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    y: &Bound<'py, PyAny>,
-    x_new: Option<&Bound<'py, PyAny>>,
+fn fit_qda(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
+    x_new: Option<&Bound<'_, PyAny>>,
     reg_param: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyDiscriminantResult> {
     let xh = extract_design_2d(x)?;
     let xref = xh.as_mat_ref()?;
     let labels = extract_usize_vec(y)?;
@@ -2432,7 +2546,7 @@ fn fit_qda<'py>(
         Some(m) => out.set_item("probabilities", mat_to_pyarray2(py, m.as_ref())?)?,
         None => out.set_item("probabilities", py.None())?,
     }
-    Ok(out)
+    Ok(PyDiscriminantResult::from_dict(out))
 }
 
 /// Fit a Gaussian Mixture Model via deterministic $k$-means++ seeded EM.
@@ -2452,9 +2566,9 @@ fn fit_qda<'py>(
     clippy::too_many_arguments,
     reason = "matches full GmmConfig + optional out-of-sample prediction surface"
 )]
-fn fit_gmm<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
+fn fit_gmm(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
     n_components: usize,
     cov_type: &str,
     max_iter: usize,
@@ -2462,8 +2576,8 @@ fn fit_gmm<'py>(
     n_init: usize,
     seed: u64,
     reg_covar: f64,
-    x_new: Option<&Bound<'py, PyAny>>,
-) -> PyResult<Bound<'py, PyDict>> {
+    x_new: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PyGmmResult> {
     let xh = extract_design_2d(x)?;
     let xref = xh.as_mat_ref()?;
     let ctype = parse_gmm_cov_type(cov_type)?;
@@ -2527,7 +2641,7 @@ fn fit_gmm<'py>(
         Some(v) => out.set_item("new_sample_log_likelihood", vec_f64_to_pyarray1(py, v))?,
         None => out.set_item("new_sample_log_likelihood", py.None())?,
     }
-    Ok(out)
+    Ok(PyGmmResult::from_dict(out))
 }
 
 /// Evaluate per-observation Gaussian Mixture Model log-densities $\ln p(x_i)$
@@ -2659,11 +2773,11 @@ fn gmm_score_samples<'py>(
 /// — whereas `scikit-learn` reports `0.0` (both yield the identical matrix $\mu I_p$).
 #[pyfunction]
 #[pyo3(signature = (x, ddof = None))]
-fn ledoit_wolf_cov<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
+fn ledoit_wolf_cov(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
     ddof: Option<usize>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyShrinkageCovResult> {
     let xh = extract_design_2d(x)?;
     let xref = xh.as_mat_ref()?;
     let res = py
@@ -2672,7 +2786,9 @@ fn ledoit_wolf_cov<'py>(
             Some(d) => so_multivar::ledoit_wolf_cov_with_ddof(xref, d),
         })
         .map_err(so_err_to_py)?;
-    shrinkage_cov_to_dict(py, res)
+    Ok(PyShrinkageCovResult::from_dict(shrinkage_cov_to_dict(
+        py, res,
+    )?))
 }
 
 /// Compact $O(T^2 N)$ Ledoit–Wolf (2004) shrinkage covariance estimator returning the
@@ -2680,11 +2796,11 @@ fn ledoit_wolf_cov<'py>(
 /// without allocating an $N \times N$ covariance matrix.
 #[pyfunction]
 #[pyo3(signature = (x, ddof = None))]
-fn ledoit_wolf_cov_low_rank<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
+fn ledoit_wolf_cov_low_rank(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
     ddof: Option<usize>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyShrinkageCovResult> {
     let xh = extract_design_2d(x)?;
     let xref = xh.as_mat_ref()?;
     let res: LowRankLedoitWolfResult = py
@@ -2698,7 +2814,7 @@ fn ledoit_wolf_cov_low_rank<'py>(
     out.set_item("diag_shift", res.diag_shift)?;
     out.set_item("shrinkage", res.shrinkage)?;
     out.set_item("target_scale", res.target_scale)?;
-    Ok(out)
+    Ok(PyShrinkageCovResult::from_dict(out))
 }
 
 /// Compact $O(T N)$ centered sample-covariance factor $B \in \mathbb{R}^{T \times N}$
@@ -2723,13 +2839,13 @@ fn sample_cov_low_rank<'py>(
 /// off-diagonal `low_overlap` policy (`"error"` or `"zero_off_diag"`).
 #[pyfunction]
 #[pyo3(signature = (x, min_periods = 2, ddof = None, low_overlap = None))]
-fn ledoit_wolf_cov_pairwise_nan<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
+fn ledoit_wolf_cov_pairwise_nan(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
     min_periods: usize,
     ddof: Option<usize>,
     low_overlap: Option<&str>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyShrinkageCovResult> {
     let xh = extract_design_2d(x)?;
     let xref = xh.as_mat_ref()?;
     let policy = match low_overlap {
@@ -2747,7 +2863,9 @@ fn ledoit_wolf_cov_pairwise_nan<'py>(
             ),
         })
         .map_err(so_err_to_py)?;
-    shrinkage_cov_to_dict(py, res)
+    Ok(PyShrinkageCovResult::from_dict(shrinkage_cov_to_dict(
+        py, res,
+    )?))
 }
 
 /// Causal exponentially weighted moving-average (EWMA) covariance estimator with unbiased
@@ -2788,25 +2906,27 @@ fn ewma_cov<'py>(
 /// `scikit-learn` reports `0.0`; both yield $\hat{\Sigma} = \mu I_p$).
 #[pyfunction]
 #[pyo3(signature = (x,))]
-fn oas_cov<'py>(py: Python<'py>, x: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyDict>> {
+fn oas_cov(py: Python<'_>, x: &Bound<'_, PyAny>) -> PyResult<PyShrinkageCovResult> {
     let xh = extract_design_2d(x)?;
     let xref = xh.as_mat_ref()?;
     let res = py
         .detach(|| so_multivar::oas_cov(xref))
         .map_err(so_err_to_py)?;
-    shrinkage_cov_to_dict(py, res)
+    Ok(PyShrinkageCovResult::from_dict(shrinkage_cov_to_dict(
+        py, res,
+    )?))
 }
 
 /// Graphical Lasso sparse precision matrix estimation (Friedman, Hastie & Tibshirani 2008).
 #[pyfunction]
 #[pyo3(signature = (sample_cov, alpha, max_iter = 200, tol = 1e-5))]
-fn graphical_lasso<'py>(
-    py: Python<'py>,
-    sample_cov: &Bound<'py, PyAny>,
+fn graphical_lasso(
+    py: Python<'_>,
+    sample_cov: &Bound<'_, PyAny>,
     alpha: f64,
     max_iter: usize,
     tol: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyGraphicalLassoResult> {
     let sh = Array2F64::extract(sample_cov)?;
     let sref = sh.as_mat_ref()?;
     let res: GraphicalLassoResult = py
@@ -2820,7 +2940,7 @@ fn graphical_lasso<'py>(
     out.set_item("dual_gap", res.dual_gap)?;
     out.set_item("iterations", res.iterations)?;
     out.set_item("converged", res.converged)?;
-    Ok(out)
+    Ok(PyGraphicalLassoResult::from_dict(out))
 }
 
 // ============================================================================
@@ -2846,15 +2966,15 @@ fn pseudo_observations<'py>(
 /// `clayton`, `gumbel`, `frank`, or `joe`) via MLE or Kendall-tau inversion.
 #[pyfunction]
 #[pyo3(signature = (u, v, family = "clayton", method = "mle", n_samples = None, seed = 42))]
-fn fit_bivariate_copula<'py>(
-    py: Python<'py>,
-    u: &Bound<'py, PyAny>,
-    v: &Bound<'py, PyAny>,
+fn fit_bivariate_copula(
+    py: Python<'_>,
+    u: &Bound<'_, PyAny>,
+    v: &Bound<'_, PyAny>,
     family: &str,
     method: &str,
     n_samples: Option<usize>,
     seed: u64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyCopulaResult> {
     let uh = Array1F64::extract(u)?;
     let vh = Array1F64::extract(v)?;
     let us = uh.as_slice()?;
@@ -2913,7 +3033,7 @@ fn fit_bivariate_copula<'py>(
         Some(m) => out.set_item("samples", mat_to_pyarray2(py, m.as_ref())?)?,
         None => out.set_item("samples", py.None())?,
     }
-    Ok(out)
+    Ok(PyCopulaResult::from_dict(out))
 }
 
 /// Evaluate the bivariate copula conditional CDF ($h$-function)
@@ -3004,12 +3124,12 @@ fn bivariate_copula_h_inv<'py>(
 /// Fit a $d$-dimensional Gaussian Copula by normal-score MLE on pseudo-observations.
 #[pyfunction]
 #[pyo3(signature = (u, n_samples = None, seed = 42))]
-fn fit_gaussian_copula<'py>(
-    py: Python<'py>,
-    u: &Bound<'py, PyAny>,
+fn fit_gaussian_copula(
+    py: Python<'_>,
+    u: &Bound<'_, PyAny>,
     n_samples: Option<usize>,
     seed: u64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyCopulaResult> {
     let uh = Array2F64::extract(u)?;
     let uref = uh.as_mat_ref()?;
     let (cop, ll, samples): (GaussianCopula, f64, Option<Mat<f64>>) = py
@@ -3035,18 +3155,18 @@ fn fit_gaussian_copula<'py>(
         Some(m) => out.set_item("samples", mat_to_pyarray2(py, m.as_ref())?)?,
         None => out.set_item("samples", py.None())?,
     }
-    Ok(out)
+    Ok(PyCopulaResult::from_dict(out))
 }
 
 /// Fit a $d$-dimensional Student-$t$ Copula on pseudo-observations.
 #[pyfunction]
 #[pyo3(signature = (u, n_samples = None, seed = 42))]
-fn fit_student_t_copula<'py>(
-    py: Python<'py>,
-    u: &Bound<'py, PyAny>,
+fn fit_student_t_copula(
+    py: Python<'_>,
+    u: &Bound<'_, PyAny>,
     n_samples: Option<usize>,
     seed: u64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyCopulaResult> {
     let uh = Array2F64::extract(u)?;
     let uref = uh.as_mat_ref()?;
     let (cop, ll, samples): (StudentTCopula, f64, Option<Mat<f64>>) = py
@@ -3073,7 +3193,7 @@ fn fit_student_t_copula<'py>(
         Some(m) => out.set_item("samples", mat_to_pyarray2(py, m.as_ref())?)?,
         None => out.set_item("samples", py.None())?,
     }
-    Ok(out)
+    Ok(PyCopulaResult::from_dict(out))
 }
 
 /// Fit a C-Vine, D-Vine, or Dißmann R-Vine Copula with automatic pair-copula selection.
@@ -3086,15 +3206,15 @@ fn fit_student_t_copula<'py>(
     n_samples = None,
     seed = 42,
 ))]
-fn fit_vine_copula<'py>(
-    py: Python<'py>,
-    u: &Bound<'py, PyAny>,
+fn fit_vine_copula(
+    py: Python<'_>,
+    u: &Bound<'_, PyAny>,
     structure: &str,
     criterion: &str,
     families: Option<Vec<String>>,
     n_samples: Option<usize>,
     seed: u64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyCopulaResult> {
     let uh = Array2F64::extract(u)?;
     let uref = uh.as_mat_ref()?;
     let st = parse_vine_structure(structure)?;
@@ -3158,7 +3278,7 @@ fn fit_vine_copula<'py>(
         Some(m) => out.set_item("samples", mat_to_pyarray2(py, m.as_ref())?)?,
         None => out.set_item("samples", py.None())?,
     }
-    Ok(out)
+    Ok(PyCopulaResult::from_dict(out))
 }
 
 // ============================================================================
@@ -3168,14 +3288,14 @@ fn fit_vine_copula<'py>(
 /// Fit a Generalized Extreme Value (GEV) distribution to block maxima via MLE or PWM.
 #[pyfunction]
 #[pyo3(signature = (x, method = "mle", return_periods = None, alpha = 0.05, profile_ci = false))]
-fn fit_gev<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
+fn fit_gev(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
     method: &str,
-    return_periods: Option<&Bound<'py, PyAny>>,
+    return_periods: Option<&Bound<'_, PyAny>>,
     alpha: f64,
     profile_ci: bool,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyEvtFitResult> {
     let xh = Array1F64::extract(x)?;
     let xs = xh.as_slice()?;
     let m = parse_evt_method(method)?;
@@ -3235,20 +3355,20 @@ fn fit_gev<'py>(
         }
         None => out.set_item("return_levels", py.None())?,
     }
-    Ok(out)
+    Ok(PyEvtFitResult::from_dict(out))
 }
 
 /// Fit a Peaks-Over-Threshold Generalized Pareto Distribution (GPD) via MLE or PWM.
 #[pyfunction]
 #[pyo3(signature = (x, threshold, method = "mle", return_periods = None, alpha = 0.05))]
-fn fit_gpd<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
+fn fit_gpd(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
     threshold: f64,
     method: &str,
-    return_periods: Option<&Bound<'py, PyAny>>,
+    return_periods: Option<&Bound<'_, PyAny>>,
     alpha: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyEvtFitResult> {
     let xh = Array1F64::extract(x)?;
     let xs = xh.as_slice()?;
     let m = parse_evt_method(method)?;
@@ -3304,18 +3424,18 @@ fn fit_gpd<'py>(
         }
         None => out.set_item("return_levels", py.None())?,
     }
-    Ok(out)
+    Ok(PyEvtFitResult::from_dict(out))
 }
 
 /// Compute Mean Residual Life (mean excess) diagnostics across candidate thresholds.
 #[pyfunction]
 #[pyo3(signature = (x, thresholds, alpha = 0.05))]
-fn mean_residual_life<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    thresholds: &Bound<'py, PyAny>,
+fn mean_residual_life(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    thresholds: &Bound<'_, PyAny>,
     alpha: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyMeanResidualLifeResult> {
     let xh = Array1F64::extract(x)?;
     let th = Array1F64::extract(thresholds)?;
     let xs = xh.as_slice()?;
@@ -3358,39 +3478,35 @@ fn mean_residual_life<'py>(
     out.set_item("ci_lower", vec_f64_to_pyarray1(py, lo_out))?;
     out.set_item("ci_upper", vec_f64_to_pyarray1(py, hi_out))?;
     out.set_item("points", py_pts)?;
-    Ok(out)
+    Ok(PyMeanResidualLifeResult::from_dict(out))
 }
 
 /// Nonparametric Hill (1975) tail-index estimator for heavy-tailed distributions.
 #[pyfunction]
 #[pyo3(signature = (x, k))]
-fn hill_estimator<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    k: usize,
-) -> PyResult<Bound<'py, PyDict>> {
+fn hill_estimator(py: Python<'_>, x: &Bound<'_, PyAny>, k: usize) -> PyResult<PyTailIndexResult> {
     let xh = Array1F64::extract(x)?;
     let xs = xh.as_slice()?;
     let res = py
         .detach(|| so_multivar::hill_estimator(xs, k))
         .map_err(so_err_to_py)?;
-    tail_index_to_dict(py, res)
+    Ok(PyTailIndexResult::from_dict(tail_index_to_dict(py, res)?))
 }
 
 /// Nonparametric Pickands (1975) tail-index estimator across all extreme-value domains.
 #[pyfunction]
 #[pyo3(signature = (x, k))]
-fn pickands_estimator<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
+fn pickands_estimator(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
     k: usize,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyTailIndexResult> {
     let xh = Array1F64::extract(x)?;
     let xs = xh.as_slice()?;
     let res = py
         .detach(|| so_multivar::pickands_estimator(xs, k))
         .map_err(so_err_to_py)?;
-    tail_index_to_dict(py, res)
+    Ok(PyTailIndexResult::from_dict(tail_index_to_dict(py, res)?))
 }
 
 // ============================================================================
@@ -7726,6 +7842,23 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     // Rich frozen model result handles
     sub.add_class::<PyPcaResult>()?;
     sub.add_class::<PySemResult>()?;
+    // Track 5C-3 renovated frozen mapping result handles
+    sub.add_class::<PyPcaVariantResult>()?;
+    sub.add_class::<PyFactorResult>()?;
+    sub.add_class::<PyCcaResult>()?;
+    sub.add_class::<PyPlsResult>()?;
+    sub.add_class::<PyFastIcaResult>()?;
+    sub.add_class::<PyHotellingResult>()?;
+    sub.add_class::<PyManovaResult>()?;
+    sub.add_class::<PyMultivarTestResult>()?;
+    sub.add_class::<PyDiscriminantResult>()?;
+    sub.add_class::<PyGmmResult>()?;
+    sub.add_class::<PyShrinkageCovResult>()?;
+    sub.add_class::<PyGraphicalLassoResult>()?;
+    sub.add_class::<PyCopulaResult>()?;
+    sub.add_class::<PyEvtFitResult>()?;
+    sub.add_class::<PyMeanResidualLifeResult>()?;
+    sub.add_class::<PyTailIndexResult>()?;
     sub.add_class::<PyPolychoricResult>()?;
     sub.add_class::<PyPolyserialResult>()?;
     sub.add_class::<PyPolychoricMatrixResult>()?;

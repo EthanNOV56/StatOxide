@@ -41,25 +41,35 @@ fn compile_and_run_generated_rust(test_id: &str, combined_rs: &str) {
     let bin_path = work_dir.join(format!("{test_id}_test_bin"));
     fs::write(&src_path, combined_rs).expect("write generated rust");
 
-    let mut cmd = Command::new("rustc");
-    cmd.arg("--edition")
-        .arg("2024")
-        .arg("--test")
-        .arg("-D")
-        .arg("warnings");
+    let mut rustc_args: Vec<String> = vec![
+        "--edition".to_owned(),
+        "2024".to_owned(),
+        "--test".to_owned(),
+        "-D".to_owned(),
+        "warnings".to_owned(),
+    ];
 
     for dir in &search_dirs {
-        cmd.arg("-L").arg(format!("dependency={}", dir.display()));
+        rustc_args.push("-L".to_owned());
+        rustc_args.push(format!("dependency={}", dir.display()));
     }
 
     for (krate, path) in &rlibs {
-        cmd.arg("--extern")
-            .arg(format!("{krate}={}", path.display()));
+        rustc_args.push("--extern".to_owned());
+        rustc_args.push(format!("{krate}={}", path.display()));
     }
 
-    cmd.arg(&src_path).arg("-o").arg(&bin_path);
+    rustc_args.push(src_path.display().to_string());
+    rustc_args.push("-o".to_owned());
+    rustc_args.push(bin_path.display().to_string());
 
-    let compile_out = cmd.output().expect("spawn rustc");
+    let rsp_path = work_dir.join("rustc_args.rsp");
+    fs::write(&rsp_path, rustc_args.join("\n")).expect("write rustc_args.rsp");
+
+    let compile_out = Command::new("rustc")
+        .arg(format!("@{}", rsp_path.display()))
+        .output()
+        .expect("spawn rustc");
     if !compile_out.status.success() {
         let stderr = String::from_utf8_lossy(&compile_out.stderr);
         let _ = fs::remove_dir_all(&work_dir);

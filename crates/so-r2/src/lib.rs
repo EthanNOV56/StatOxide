@@ -33,28 +33,44 @@
 )]
 
 use std::io::Write as _;
+use std::path::Path;
 use std::process::{Command, Stdio};
 
+pub mod audit;
 pub mod autodiff_pass;
 pub mod codegen;
 pub mod error;
 pub mod ir;
 pub mod lexer;
+pub mod package;
 pub mod parser;
+pub mod scaffold;
 pub mod tracer;
 
-pub use autodiff_pass::{AutodiffMode, AutodiffPassReport, run_autodiff_pass};
+pub use audit::{
+    AdEligibility, AuditReport, AuditSummary, AuditUnsupported, FunctionAudit,
+    HardeningOpportunity, HotspotKind, audit_path, audit_r_source, audit_r_sources,
+};
+pub use autodiff_pass::{
+    AutodiffMode, AutodiffPassReport, harden_expr, harden_module, run_autodiff_pass,
+};
 pub use codegen::{CodegenConfig, GeneratedArtifact, emit_rust_module, format_f64_lit};
 pub use error::{DiagnosticCode, DiagnosticSeverity, SoR2Diagnostic, SoR2Error, Span};
 pub use ir::{
-    AdLoweringPlan, BinaryMathOp, DistEvalKind, DistFamily, IrBinOp, IrClosure, IrExpr, IrExprKind,
-    IrFunction, IrModule, IrParam, IrStmt, IrStruct, IrType, LinAlgOp, OptimMethod, OptimOp,
-    ReduceOp, TypeOverrides, UnaryMathOp, lower_to_ir, to_pascal_case, to_rust_ident,
+    AdLoweringPlan, BinaryMathOp, DistEvalKind, DistFamily, GlmFamilyIr, IrBinOp, IrClosure,
+    IrExpr, IrExprKind, IrFunction, IrModule, IrParam, IrS3Method, IrStmt, IrStruct, IrType,
+    LinAlgOp, OptimMethod, OptimOp, ReduceOp, TypeOverrides, UnaryMathOp, lower_to_ir,
+    to_pascal_case, to_rust_ident,
 };
 pub use lexer::{Token, TokenKind, lex_r};
+pub use package::{
+    PackagePlan, S3MethodInfo, discover_package_r_files, lower_package_to_ir, parse_r_package_dir,
+    parse_r_package_sources,
+};
 pub use parser::{
     RArg, RBinOp, RExpr, RIndexArg, RModule, RParam, RStmt, RUnaryOp, parse_r_source,
 };
+pub use scaffold::{ScaffoldBundle, ScaffoldConfig, ScaffoldFile, generate_rpkg_scaffold};
 pub use tracer::{
     TRACE_SCHEMA_VERSION, TraceArtifact, TraceMetadata, TracedCall, TracedFloat, TracedValue,
     TracerConfig, trace_r_script, trace_r_sources,
@@ -73,6 +89,22 @@ pub fn compile_r_to_rust(
     trace: &TraceArtifact,
     cfg: &CodegenConfig,
 ) -> Result<GeneratedArtifact, Vec<SoR2Diagnostic>> {
+    let (_, artifact) = compile_r_to_ir_and_rust(source, filename, trace, cfg)?;
+    Ok(artifact)
+}
+
+/// Run Stages 2–5 offline and return both the lowered, AD-enriched [`IrModule`] and
+/// the emitted [`GeneratedArtifact`].
+///
+/// # Errors
+///
+/// Returns `Vec<SoR2Diagnostic>` on syntax, IR, AD, or inference-adapter validation errors.
+pub fn compile_r_to_ir_and_rust(
+    source: &str,
+    filename: &str,
+    trace: &TraceArtifact,
+    cfg: &CodegenConfig,
+) -> Result<(IrModule, GeneratedArtifact), Vec<SoR2Diagnostic>> {
     let ast = parse_r_source(source, filename)?;
     let mut ir_mod = lower_to_ir(&ast, source, trace, &cfg.overrides)?;
     let ad_report = run_autodiff_pass(&mut ir_mod, source, cfg.ad_mode, cfg.require_ad)?;
@@ -90,7 +122,83 @@ pub fn compile_r_to_rust(
             artifact.oracle_test_source = formatted;
         }
     }
-    Ok(artifact)
+    Ok((ir_mod, artifact))
+}
+
+/// Compile a multi-file R package (`(filename, source)` slices) with topological call-graph
+/// resolution, cycle rejection, S3 method lowering into inherent `impl <Cls>` blocks,
+/// automatic numerical hardening, and autodiff lowering.
+///
+/// # Errors
+///
+/// Returns `Vec<SoR2Diagnostic>` on syntax errors, cyclic recursion, IR errors, or AD errors.
+pub fn compile_r_package_sources(
+    files: &[(&str, &str)],
+    trace: &TraceArtifact,
+    cfg: &CodegenConfig,
+) -> Result<(IrModule, GeneratedArtifact), Vec<SoR2Diagnostic>> {
+    let plan = parse_r_package_sources(files)?;
+    let mut ir_mod = lower_package_to_ir(&plan, trace, &cfg.overrides)?;
+    let ad_report = run_autodiff_pass(
+        &mut ir_mod,
+        &plan.combined_source,
+        cfg.ad_mode,
+        cfg.require_ad,
+    )?;
+    ir_mod.warnings.extend(ad_report.warnings);
+    if cfg.emit_infer_adapter {
+        codegen::validate_infer_adapters(&ir_mod, &plan.combined_source, trace, cfg)?;
+    }
+
+    let mut artifact = emit_rust_module(&ir_mod, trace, cfg, ad_report.strategy_used);
+    if cfg.run_rustfmt {
+        if let Some(formatted) = try_rustfmt(&artifact.rust_source) {
+            artifact.rust_source = formatted;
+        }
+        if let Some(formatted) = try_rustfmt(&artifact.oracle_test_source) {
+            artifact.oracle_test_source = formatted;
+        }
+    }
+    Ok((ir_mod, artifact))
+}
+
+/// Compile an R package directory (`R/*.R` or `*.R`) on disk into an [`IrModule`] and
+/// [`GeneratedArtifact`].
+///
+/// # Errors
+///
+/// Returns [`SoR2Error::Io`] on filesystem failure or [`SoR2Error::CompileFailed`] on diagnostics.
+pub fn compile_r_package_dir(
+    dir: &Path,
+    trace: &TraceArtifact,
+    cfg: &CodegenConfig,
+) -> Result<(IrModule, GeneratedArtifact), SoR2Error> {
+    let plan = parse_r_package_dir(dir)?;
+    let mut ir_mod =
+        lower_package_to_ir(&plan, trace, &cfg.overrides).map_err(SoR2Error::CompileFailed)?;
+    let ad_report = run_autodiff_pass(
+        &mut ir_mod,
+        &plan.combined_source,
+        cfg.ad_mode,
+        cfg.require_ad,
+    )
+    .map_err(SoR2Error::CompileFailed)?;
+    ir_mod.warnings.extend(ad_report.warnings);
+    if cfg.emit_infer_adapter {
+        codegen::validate_infer_adapters(&ir_mod, &plan.combined_source, trace, cfg)
+            .map_err(SoR2Error::CompileFailed)?;
+    }
+
+    let mut artifact = emit_rust_module(&ir_mod, trace, cfg, ad_report.strategy_used);
+    if cfg.run_rustfmt {
+        if let Some(formatted) = try_rustfmt(&artifact.rust_source) {
+            artifact.rust_source = formatted;
+        }
+        if let Some(formatted) = try_rustfmt(&artifact.oracle_test_source) {
+            artifact.oracle_test_source = formatted;
+        }
+    }
+    Ok((ir_mod, artifact))
 }
 
 /// Format Rust source code through `rustfmt` if available on `PATH`, returning `None` on failure.

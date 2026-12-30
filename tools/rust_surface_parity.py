@@ -1435,6 +1435,11 @@ def scan_pyi_and_so_py_sync(repo_root: Path) -> dict[str, Any]:
                 src,
             )
         }
+        for m in re.finditer(
+            r'define_frozen_mapping_handle!\(\s*([A-Za-z0-9_]+)\s*,\s*name\s*=\s*"([^"]+)"',
+            src,
+        ):
+            cls_renames[m.group(1)] = m.group(2)
         reg_attrs = set(re.findall(r'sub\.add\(\s*"([^"]+)"\s*,', src))
         py_exposed = (
             {fn_renames.get(f, f) for f in reg_fns}

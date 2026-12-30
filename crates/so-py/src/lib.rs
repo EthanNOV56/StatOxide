@@ -45,8 +45,145 @@ mod tsa;
 
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList};
+use pyo3::types::{PyBool, PyDict, PyList, PyNotImplemented};
 use so_core::{ColumnView, ConfInt, HacKernel, HypothesisTest, SoError};
+
+/// Emit `from_dict`, [`result_common::PyReadonlyMapping`], and the single `#[pymethods]`
+/// read-only `Mapping` + attribute-access (`__getattr__`, `__dir__`, `__repr__`) block for a
+/// `#[pyclass(frozen, mapping, ...)]` struct holding `data: Py<PyDict>`.
+///
+/// Keeping the `#[pyclass(frozen, mapping, name = "...", module = "...")]` struct declaration
+/// outside the macro preserves literal source visibility for surface-sync checks.
+macro_rules! impl_frozen_dict_handle {
+    (
+        $rust_ty:ident,
+        $py_name:literal
+        $(, { $($extra:tt)* })?
+        $(,)?
+    ) => {
+        impl $rust_ty {
+            #[inline]
+            fn from_dict(dict: ::pyo3::Bound<'_, ::pyo3::types::PyDict>) -> Self {
+                Self {
+                    data: dict.unbind(),
+                }
+            }
+        }
+
+        impl crate::result_common::PyReadonlyMapping for $rust_ty {
+            fn mapping_dict<'py>(
+                &self,
+                py: ::pyo3::Python<'py>,
+            ) -> ::pyo3::PyResult<::pyo3::Bound<'py, ::pyo3::types::PyDict>> {
+                self.data.bind(py).copy()
+            }
+        }
+
+        #[::pyo3::pymethods]
+        impl $rust_ty {
+            $($($extra)*)?
+
+            fn to_dict<'py>(
+                &self,
+                py: ::pyo3::Python<'py>,
+            ) -> ::pyo3::PyResult<::pyo3::Bound<'py, ::pyo3::types::PyDict>> {
+                self.data.bind(py).copy()
+            }
+
+            fn __getitem__<'py>(
+                &self,
+                py: ::pyo3::Python<'py>,
+                key: &::pyo3::Bound<'py, ::pyo3::PyAny>,
+            ) -> ::pyo3::PyResult<::pyo3::Bound<'py, ::pyo3::PyAny>> {
+                match self.data.bind(py).get_item(key)? {
+                    ::core::option::Option::Some(val) => ::core::result::Result::Ok(val),
+                    ::core::option::Option::None => {
+                        ::core::result::Result::Err(::pyo3::exceptions::PyKeyError::new_err((
+                            key.clone().unbind(),
+                        )))
+                    }
+                }
+            }
+
+            fn __contains__(
+                &self,
+                py: ::pyo3::Python<'_>,
+                key: &::pyo3::Bound<'_, ::pyo3::PyAny>,
+            ) -> ::pyo3::PyResult<bool> {
+                self.data.bind(py).contains(key)
+            }
+
+            fn __len__(&self, py: ::pyo3::Python<'_>) -> usize {
+                self.data.bind(py).len()
+            }
+
+            fn __iter__<'py>(
+                &self,
+                py: ::pyo3::Python<'py>,
+            ) -> ::pyo3::PyResult<::pyo3::Bound<'py, ::pyo3::types::PyIterator>> {
+                self.data.bind(py).keys().try_iter()
+            }
+
+            fn keys<'py>(
+                &self,
+                py: ::pyo3::Python<'py>,
+            ) -> ::pyo3::Bound<'py, ::pyo3::types::PyList> {
+                self.data.bind(py).keys()
+            }
+
+            fn values<'py>(
+                &self,
+                py: ::pyo3::Python<'py>,
+            ) -> ::pyo3::Bound<'py, ::pyo3::types::PyList> {
+                self.data.bind(py).values()
+            }
+
+            fn items<'py>(
+                &self,
+                py: ::pyo3::Python<'py>,
+            ) -> ::pyo3::Bound<'py, ::pyo3::types::PyList> {
+                self.data.bind(py).items()
+            }
+
+            #[pyo3(signature = (key, default = None))]
+            fn get<'py>(
+                &self,
+                py: ::pyo3::Python<'py>,
+                key: &::pyo3::Bound<'py, ::pyo3::PyAny>,
+                default: ::core::option::Option<&::pyo3::Bound<'py, ::pyo3::PyAny>>,
+            ) -> ::pyo3::PyResult<::pyo3::Bound<'py, ::pyo3::PyAny>> {
+                match self.data.bind(py).get_item(key)? {
+                    ::core::option::Option::Some(val) => ::core::result::Result::Ok(val),
+                    ::core::option::Option::None => ::core::result::Result::Ok(match default {
+                        ::core::option::Option::Some(d) => d.clone(),
+                        ::core::option::Option::None => py.None().into_bound(py),
+                    }),
+                }
+            }
+
+            fn __getattr__<'py>(
+                &self,
+                py: ::pyo3::Python<'py>,
+                name: &str,
+            ) -> ::pyo3::PyResult<::pyo3::Bound<'py, ::pyo3::PyAny>> {
+                crate::result_common::frozen_dict_getattr(self.data.bind(py), $py_name, name)
+            }
+
+            fn __dir__<'py>(
+                &self,
+                py: ::pyo3::Python<'py>,
+            ) -> ::pyo3::PyResult<::pyo3::Bound<'py, ::pyo3::types::PyList>> {
+                crate::result_common::frozen_dict_dir(py, self.data.bind(py))
+            }
+
+            fn __repr__(&self, py: ::pyo3::Python<'_>) -> ::std::string::String {
+                crate::result_common::frozen_dict_repr($py_name, self.data.bind(py))
+            }
+        }
+    };
+}
+
+pub(crate) use impl_frozen_dict_handle;
 
 pyo3::create_exception!(
     statoxide,
@@ -371,15 +508,35 @@ fn version() -> &'static str {
     so_core::VERSION
 }
 
+/// Frozen rich result handle returned by `ingest_table_summary`.
+#[pyclass(frozen, mapping, name = "TableSummaryResult", module = "statoxide")]
+struct PyTableSummaryResult {
+    data: Py<PyDict>,
+}
+
+impl_frozen_dict_handle!(PyTableSummaryResult, "TableSummaryResult", {
+    fn __eq__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        if let Ok(other_handle) = other.cast::<Self>() {
+            let eq = self
+                .data
+                .bind(py)
+                .as_any()
+                .eq(other_handle.get().data.bind(py))?;
+            return Ok(PyBool::new(py, eq).to_owned().into_any().unbind());
+        }
+        Ok(PyNotImplemented::get(py).to_owned().into_any().unbind())
+    }
+});
+
 /// Ingest any supported tabular object (Polars/PyArrow/Pandas DataFrame via Arrow PyCapsule
-/// or Python dict of NumPy arrays/sequences) and return a diagnostic summary dict.
+/// or Python dict of NumPy arrays/sequences) and return a diagnostic summary handle.
 ///
 /// Keys: `nrows`, `ncols`, `columns`, `dtypes`, `null_counts`, `categories`.
 #[pyfunction]
 fn ingest_table_summary<'py>(
     py: Python<'py>,
     data: &Bound<'py, PyAny>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyTableSummaryResult> {
     let table = arrow_bridge::extract_table(py, data)?;
     let view = table.as_view();
 
@@ -408,7 +565,7 @@ fn ingest_table_summary<'py>(
     out.set_item("dtypes", dtypes)?;
     out.set_item("null_counts", null_counts)?;
     out.set_item("categories", categories)?;
-    Ok(out)
+    Ok(PyTableSummaryResult::from_dict(out))
 }
 
 /// Python extension module: `statoxide._core`.
@@ -417,6 +574,8 @@ fn _core(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", so_core::VERSION)?;
     m.add("StatOxideError", py.get_type::<StatOxideError>())?;
     m.add_class::<result_common::PySummaryTable>()?;
+    m.add_class::<result_common::PyHypothesisTestResult>()?;
+    m.add_class::<PyTableSummaryResult>()?;
     m.add_function(wrap_pyfunction!(result_common::etable, m)?)?;
     m.add_function(wrap_pyfunction!(version, m)?)?;
     m.add_function(wrap_pyfunction!(ingest_table_summary, m)?)?;

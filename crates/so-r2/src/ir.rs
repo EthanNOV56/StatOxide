@@ -44,8 +44,18 @@ pub enum IrType {
     Optimize1dResult,
     /// Return value of R's `svd(X)` call (`$u`, `$d`, `$v`).
     SvdResult,
+    /// Return value of R's `eigen(X, symmetric = TRUE)` call (`$values`, `$vectors`).
+    EigenResult,
     /// Return value of R's `qr(X)` call.
     QrResult,
+    /// Return value of R's `lm.fit(x, y)` call (`$coefficients`, `$residuals`, `$fitted.values`, `$rank`, `$df.residual`).
+    LmFitResult,
+    /// Return value of R's `glm.fit(x, y, family = ...)` call (`$coefficients`, `$residuals`, `$fitted.values`, `$deviance`, `$aic`, `$converged`).
+    GlmFitResult,
+    /// Return value of R's `integrate(f, lower, upper)` call (`$value`, `$abs.error`).
+    IntegrateResult,
+    /// Tabular data frame / `so_core::TableView<'_>` input (used by `model.matrix(formula, data)`).
+    Table,
     /// Deparsed R formula string.
     Formula,
     /// Optional value widened from `NULL` + `T`.
@@ -72,9 +82,10 @@ impl IrType {
             "vec_i64" | "vec<i64>" | "&[i64]" => Ok(Self::VecI64),
             "vec_bool" | "vec<bool>" | "&[bool]" => Ok(Self::VecBool),
             "mat_f64" | "mat" | "matrix" | "matref" => Ok(Self::MatF64),
+            "table" | "data.frame" | "dataframe" | "table_view" => Ok(Self::Table),
             "formula" => Ok(Self::Formula),
             other => Err(SoR2Error::InvalidArgument(format!(
-                "unknown override type `{other}` (expected f64, i64, bool, str, vec_f64, vec_i64, vec_bool, mat_f64, or formula)"
+                "unknown override type `{other}` (expected f64, i64, bool, str, vec_f64, vec_i64, vec_bool, mat_f64, table, or formula)"
             ))),
         }
     }
@@ -165,6 +176,22 @@ pub struct IrStruct {
     pub name: String,
     /// Ordered struct fields: `(rust_field_name, original_r_name, field_type)`.
     pub fields: Vec<(String, String, IrType)>,
+    /// Optional S3 class tag discovered from `structure(..., class = "...")` or `class(x) <- "..."`.
+    pub s3_class: Option<String>,
+}
+
+/// Metadata attaching an S3 method function (e.g. `predict.<cls>`) to an inherent
+/// `impl <TargetStruct>` block in generated Rust.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IrS3Method {
+    /// Generic name (e.g. `"predict"`, `"vcov"`, `"summary"`, `"confint"`).
+    pub generic: String,
+    /// Original R S3 class name (e.g. `"ridge_fit"`).
+    pub class_name: String,
+    /// Target synthesized [`IrStruct`] name (e.g. `"RidgeFitResult"`).
+    pub target_struct: String,
+    /// Sanitized Rust inherent method name (e.g. `"predict"`).
+    pub method_name: String,
 }
 
 /// Typed formal parameter of an IR function.
@@ -187,7 +214,7 @@ pub struct IrModule {
     pub filename: String,
     /// Synthesized public return structs.
     pub structs: Vec<IrStruct>,
-    /// Lowered top-level functions.
+    /// Lowered top-level functions (and S3 methods attached to synthesized structs).
     pub functions: Vec<IrFunction>,
     /// Non-fatal compiler warnings accumulated during lowering (e.g. `W002`).
     pub warnings: Vec<SoR2Diagnostic>,
@@ -210,6 +237,11 @@ pub struct IrFunction {
     pub body: Vec<IrStmt>,
     /// Final return expression (if the block terminates with an expression).
     pub return_expr: Option<IrExpr>,
+    /// Optional S3 method attachment lowering this function into `impl <TargetStruct>`.
+    pub s3_method: Option<IrS3Method>,
+    /// `true` if this function (or any transitive callee) invokes `rnorm`/`runif` and
+    /// therefore accepts `rng: &mut so_core::SoRng`.
+    pub uses_rng: bool,
     /// Source span.
     pub span: Span,
 }
@@ -349,6 +381,13 @@ pub enum LinAlgOp {
     QrObjSolve(Box<IrExpr>, Box<IrExpr>),
     /// `svd(X)` -> `SvdSolver::factor(X)?`.
     Svd(Box<IrExpr>),
+    /// `eigen(X, symmetric = TRUE, only.values = ...)` -> `SymEigSolver::factor(X)?`.
+    SymEigen {
+        /// Symmetric matrix expression.
+        mat: Box<IrExpr>,
+        /// When `true`, skip eigenvector extraction.
+        only_values: bool,
+    },
     /// `diag(n)` -> $I_n$.
     DiagIdentity(Box<IrExpr>),
     /// `diag(val, n)` -> $\text{val} \cdot I_n$.
@@ -423,6 +462,8 @@ pub enum UnaryMathOp {
     Logit,
     /// `log(1 + exp(x))` / `log1p(exp(x))` -> `so_special::softplus`
     Softplus,
+    /// `log(1 - exp(x))` -> `so_special::log1mexp`
+    Log1mexp,
     /// `lgamma` -> `so_special::lgamma`
     Lgamma,
     /// `gamma` -> `so_special::tgamma`
@@ -594,13 +635,34 @@ pub enum DistFamily {
     },
 }
 
+/// GLM exponential-dispersion family mapped to `so_reg::GlmFamily`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GlmFamilyIr {
+    /// `gaussian()` -> `so_reg::GlmFamily::Gaussian`
+    Gaussian,
+    /// `binomial()` -> `so_reg::GlmFamily::Binomial`
+    Binomial,
+    /// `poisson()` -> `so_reg::GlmFamily::Poisson`
+    Poisson,
+    /// `Gamma()` -> `so_reg::GlmFamily::Gamma`
+    Gamma,
+    /// `inverse.gaussian()` -> `so_reg::GlmFamily::InverseGaussian`
+    InverseGaussian,
+}
+
 /// Optimization method lowered to `so-optim`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OptimMethod {
     /// `method = "BFGS"` -> `so_optim::minimize_bfgs` (or `minimize_lbfgs_b`).
     Bfgs,
-    /// `method = "L-BFGS-B"` -> `so_optim::minimize_lbfgs_b` with `Bounds`.
+    /// Unconstrained L-BFGS (`nlm(f, p)`) -> `so_optim::minimize_lbfgs`.
+    Lbfgs,
+    /// `method = "L-BFGS-B"` / `nlminb` -> `so_optim::minimize_lbfgs_b` with `Bounds`.
     LbfgsB,
+    /// Second-order trust-region Newton-CG (`nlminb` with Hessian / `HyperDualNewton`) -> `so_optim::minimize_trust_region_ncg`.
+    TrustRegionNcg,
+    /// Linearly constrained barrier optimization (`constrOptim`) -> adaptive log-barrier + L-BFGS.
+    ConstrOptimBarrier,
     /// `method = "Nelder-Mead"` -> `so_optim::nelder_mead`.
     NelderMead,
 }
@@ -618,6 +680,9 @@ pub enum AdLoweringPlan {
     ReverseGraph,
     /// Lower objective to `so_autodiff::Dual` + `so_autodiff::forward_grad`.
     ForwardDual,
+    /// Lower objective to exact 2nd-order `so_autodiff::HyperDual` implementing
+    /// `so_optim::TwiceDiffObjective` (`minimize_trust_region_ncg` + exact observed Fisher Hessian).
+    HyperDualNewton,
     /// Fall back to `so_optim::FiniteDiffObjective` (with `W001`).
     FiniteDiffFallback,
 }
@@ -639,7 +704,7 @@ pub struct IrClosure {
     pub span: Span,
 }
 
-/// Typed `optim(...)` invocation node.
+/// Typed `optim(...)` / `nlminb(...)` / `nlm(...)` / `constrOptim(...)` invocation node.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OptimOp {
     /// Initial parameter vector (`VecF64`).
@@ -648,12 +713,18 @@ pub struct OptimOp {
     pub objective: IrClosure,
     /// Optional user-provided analytical gradient closure `gr(par) -> Vec<f64>`.
     pub grad_fn: Option<IrClosure>,
+    /// Optional user-provided Hessian closure `hessian(par) -> Mat<f64>` (for `nlminb`).
+    pub hessian_fn: Option<IrClosure>,
     /// Selected optimization algorithm.
     pub method: OptimMethod,
     /// Optional lower box bound (`ScalarF64` or `VecF64`).
     pub lower: Option<Box<IrExpr>>,
     /// Optional upper box bound (`ScalarF64` or `VecF64`).
     pub upper: Option<Box<IrExpr>>,
+    /// Optional linear inequality matrix `ui` (`ui %*% theta >= ci`, for `constrOptim`).
+    pub linear_ui: Option<Box<IrExpr>>,
+    /// Optional linear inequality RHS vector `ci` (`ui %*% theta >= ci`, for `constrOptim`).
+    pub linear_ci: Option<Box<IrExpr>>,
     /// `true` when `control = list(fnscale = -1)` requests maximization.
     pub maximize: bool,
     /// Optional maximum iteration count from `control = list(maxit = ...)`.
@@ -662,7 +733,7 @@ pub struct OptimOp {
     pub compute_hessian: bool,
     /// Differentiation strategy filled by Stage 4 (`autodiff_pass`).
     pub ad_plan: AdLoweringPlan,
-    /// Source span of the `optim(...)` call.
+    /// Source span of the optimization call.
     pub span: Span,
 }
 
@@ -973,6 +1044,82 @@ pub enum IrExprKind {
         /// Lowered positional arguments matching callee's formal order.
         args: Vec<IrExpr>,
     },
+    /// Missing-value check `is.na(x)` (scalar `f64` -> `bool`, vector -> `Vec<bool>`).
+    IsNa(Box<IrExpr>),
+    /// Missing-value filter `na.omit(x)` (drops `NaN` elements or rows containing `NaN`).
+    NaOmit(Box<IrExpr>),
+    /// Matrix margin functional `apply(X, MARGIN, FUN)` (`MARGIN = 1` rows, `2` cols).
+    Apply {
+        /// Target matrix.
+        mat: Box<IrExpr>,
+        /// Margin (`1` for rows, `2` for columns).
+        margin: i64,
+        /// Slice mapping closure `FUN(v) -> f64 | Vec<f64>`.
+        func: Box<IrClosure>,
+    },
+    /// Elementwise functional `sapply(X, FUN)` / `lapply(X, FUN)` / `vapply(X, FUN, ...)`.
+    Sapply {
+        /// Input sequence/vector to iterate over.
+        iter: Box<IrExpr>,
+        /// Element mapping closure `FUN(x) -> f64 | bool | Vec<f64>`.
+        func: Box<IrClosure>,
+    },
+    /// Design matrix compilation `model.matrix(formula, data)` -> `so_formula::Formula::parse(...).materialize(...)`.
+    ModelMatrix {
+        /// Formula string expression (`IrType::Formula` or `IrType::ScalarStr`).
+        formula: Box<IrExpr>,
+        /// Table view expression (`IrType::Table`).
+        data: Box<IrExpr>,
+    },
+    /// OLS fit `lm.fit(x, y)` -> `so_reg::OlsModel::fit(x, y, None)?`.
+    LmFit {
+        /// Design matrix.
+        x: Box<IrExpr>,
+        /// Response vector.
+        y: Box<IrExpr>,
+    },
+    /// GLM fit `glm.fit(x, y, family = ...)` -> `so_reg::GlmModel::fit(...)`.
+    GlmFit {
+        /// Design matrix.
+        x: Box<IrExpr>,
+        /// Response vector.
+        y: Box<IrExpr>,
+        /// Exponential-dispersion family.
+        family: GlmFamilyIr,
+    },
+    /// Adaptive 1D Gauss-Kronrod quadrature `integrate(f, lower, upper, ...)` -> `so_special::quad_adaptive`.
+    Integrate {
+        /// Integrand closure `f(x) -> f64`.
+        func: Box<IrClosure>,
+        /// Lower integration bound.
+        lower: Box<IrExpr>,
+        /// Upper integration bound.
+        upper: Box<IrExpr>,
+        /// Optional absolute tolerance (`abs.tol`).
+        abs_tol: Option<Box<IrExpr>>,
+        /// Optional relative tolerance (`rel.tol`).
+        rel_tol: Option<Box<IrExpr>>,
+        /// Optional max subdivisions (`subdivisions`).
+        subdivisions: Option<Box<IrExpr>>,
+    },
+    /// Deterministic Gaussian draw `rnorm(n, mean, sd)` via `&mut so_core::SoRng`.
+    Rnorm {
+        /// Sample count `n`.
+        n: Box<IrExpr>,
+        /// Mean parameter.
+        mean: Box<IrExpr>,
+        /// Standard deviation parameter.
+        sd: Box<IrExpr>,
+    },
+    /// Deterministic uniform draw `runif(n, min, max)` via `&mut so_core::SoRng`.
+    Runif {
+        /// Sample count `n`.
+        n: Box<IrExpr>,
+        /// Lower bound.
+        min: Box<IrExpr>,
+        /// Upper bound.
+        max: Box<IrExpr>,
+    },
 }
 
 /// Convert an R identifier (potentially dotted or camelCase) into a valid Rust `snake_case` identifier.
@@ -1089,7 +1236,7 @@ fn expr_uses_ident_as_vector(expr: &RExpr, name: &str) -> bool {
             if let Some(
                 "sum" | "mean" | "var" | "sd" | "median" | "mad" | "length" | "crossprod"
                 | "tcrossprod" | "outer" | "seq_along" | "cumsum" | "rev" | "sort" | "order"
-                | "which" | "any" | "all",
+                | "which" | "any" | "all" | "is.na" | "na.omit",
             ) = fn_name
             {
                 for arg in args {
@@ -1188,6 +1335,8 @@ struct Lowerer<'a> {
     top_fns: IndexMap<String, TopLevelFnAst>,
     fn_sigs: HashMap<String, (Vec<IrParam>, IrType)>,
     structs: IndexMap<String, IrStruct>,
+    s3_generics: HashSet<String>,
+    class_to_struct: IndexMap<String, String>,
     diagnostics: Vec<SoR2Diagnostic>,
     warnings: Vec<SoR2Diagnostic>,
 }
@@ -1269,6 +1418,20 @@ const FFI_FORBIDDEN_FNS: &[&str] = &[
     ".Primitive",
 ];
 
+const KNOWN_S3_GENERICS: &[&str] = &[
+    "predict",
+    "vcov",
+    "summary",
+    "confint",
+    "coef",
+    "fitted",
+    "residuals",
+    "logLik",
+    "AIC",
+    "BIC",
+    "print",
+];
+
 impl<'a> Lowerer<'a> {
     fn new(
         source: &'a str,
@@ -1276,6 +1439,10 @@ impl<'a> Lowerer<'a> {
         trace: &'a TraceArtifact,
         overrides: &'a TypeOverrides,
     ) -> Self {
+        let mut s3_generics = HashSet::new();
+        for &g in KNOWN_S3_GENERICS {
+            s3_generics.insert(g.to_owned());
+        }
         Self {
             source,
             filename,
@@ -1284,6 +1451,8 @@ impl<'a> Lowerer<'a> {
             top_fns: IndexMap::new(),
             fn_sigs: HashMap::new(),
             structs: IndexMap::new(),
+            s3_generics,
+            class_to_struct: IndexMap::new(),
             diagnostics: Vec::new(),
             warnings: Vec::new(),
         }
@@ -1351,6 +1520,11 @@ impl<'a> Lowerer<'a> {
                         },
                     ) = (target.as_ref(), value.as_ref())
                     {
+                        if let Some(generic_name) = extract_use_method_generic(body) {
+                            self.s3_generics.insert(generic_name);
+                            self.s3_generics.insert(fn_name.clone());
+                            continue;
+                        }
                         self.top_fns.insert(
                             fn_name.clone(),
                             TopLevelFnAst {
@@ -1375,21 +1549,70 @@ impl<'a> Lowerer<'a> {
             }
         }
 
-        // Pre-resolve formal parameter types for all top-level functions.
+        // Partition regular functions (Pass 2a) vs S3 method functions (Pass 2b) so
+        // constructor structs and `s3_class` tags are populated before S3 methods resolve `object`.
         let fn_list: Vec<TopLevelFnAst> = self.top_fns.values().cloned().collect();
-        for f in &fn_list {
-            let params = self.resolve_fn_params(f);
+        let mut regular_fns = Vec::new();
+        let mut s3_method_fns = Vec::new();
+        for f in fn_list {
+            if split_s3_method_name(&f.r_name, &self.s3_generics).is_some() {
+                s3_method_fns.push(f);
+            } else {
+                regular_fns.push(f);
+            }
+        }
+
+        // Pre-resolve formal parameter types for regular functions.
+        for f in &regular_fns {
+            let params = self.resolve_fn_params(f, None);
             let ret_hint = self.resolve_traced_return_type(&f.r_name);
             self.fn_sigs.insert(f.r_name.clone(), (params, ret_hint));
         }
 
-        // Pass 2: Lower each top-level function body.
-        let mut ir_functions = Vec::with_capacity(fn_list.len());
-        for f in &fn_list {
-            if let Some(ir_fn) = self.lower_top_fn(f) {
+        // Pass 2a: Lower regular top-level functions (populates `self.structs` and `class_to_struct`).
+        let mut ir_functions = Vec::with_capacity(regular_fns.len() + s3_method_fns.len());
+        for f in &regular_fns {
+            if let Some(ir_fn) = self.lower_top_fn(f, None) {
+                if let IrType::Struct(ref sname) = ir_fn.return_ty {
+                    self.class_to_struct
+                        .entry(ir_fn.r_name.clone())
+                        .or_insert_with(|| sname.clone());
+                }
                 ir_functions.push(ir_fn);
             }
         }
+
+        // Pass 2b: Resolve and lower S3 methods (`predict.<cls>`, `vcov.<cls>`, `summary.<cls>`, `confint.<cls>`, ...).
+        for f in &s3_method_fns {
+            let s3_attach =
+                split_s3_method_name(&f.r_name, &self.s3_generics).and_then(|(generic, cls)| {
+                    let target_struct = self.class_to_struct.get(&cls).cloned().or_else(|| {
+                        let cand = format!("{}Result", to_pascal_case(&cls));
+                        if self.structs.contains_key(&cand) {
+                            Some(cand)
+                        } else {
+                            let plain = to_pascal_case(&cls);
+                            self.structs.contains_key(&plain).then_some(plain)
+                        }
+                    })?;
+                    Some(IrS3Method {
+                        method_name: to_rust_ident(&generic),
+                        generic,
+                        class_name: cls,
+                        target_struct,
+                    })
+                });
+            let first_param_struct = s3_attach.as_ref().map(|m| m.target_struct.as_str());
+            let params = self.resolve_fn_params(f, first_param_struct);
+            let ret_hint = self.resolve_traced_return_type(&f.r_name);
+            self.fn_sigs.insert(f.r_name.clone(), (params, ret_hint));
+            if let Some(ir_fn) = self.lower_top_fn(f, s3_attach) {
+                ir_functions.push(ir_fn);
+            }
+        }
+
+        // Propagate `uses_rng` transitively across intra-module user calls.
+        propagate_uses_rng(&mut ir_functions);
 
         if self.diagnostics.is_empty() {
             Ok(IrModule {
@@ -1414,18 +1637,38 @@ impl<'a> Lowerer<'a> {
         acc
     }
 
-    fn resolve_fn_params(&mut self, f: &TopLevelFnAst) -> Vec<IrParam> {
+    fn resolve_fn_params(
+        &mut self,
+        f: &TopLevelFnAst,
+        s3_self_struct: Option<&str>,
+    ) -> Vec<IrParam> {
         let calls = self.trace.calls_for(&f.r_name);
         let mut resolved = Vec::with_capacity(f.params.len());
 
-        for p in &f.params {
+        for (param_idx, p) in f.params.iter().enumerate() {
             if p.name == "..." {
+                // Skip trailing `...` on S3 methods (standard R signature like `predict.cls(object, newdata, ...)`).
+                if s3_self_struct.is_some() {
+                    continue;
+                }
                 self.emit_err(
                     DiagnosticCode::E005,
                     p.span,
                     "variadic `...` parameters are not supported in compiled estimators",
                     Some("declare explicit named parameters instead of `...`".to_owned()),
                 );
+                continue;
+            }
+
+            if param_idx == 0
+                && let Some(target_struct) = s3_self_struct
+            {
+                resolved.push(IrParam {
+                    r_name: p.name.clone(),
+                    rust_name: to_rust_ident(&p.name),
+                    ty: IrType::Struct(target_struct.to_owned()),
+                    span: p.span,
+                });
                 continue;
             }
 
@@ -1488,7 +1731,11 @@ impl<'a> Lowerer<'a> {
         resolved
     }
 
-    fn lower_top_fn(&mut self, f: &TopLevelFnAst) -> Option<IrFunction> {
+    fn lower_top_fn(
+        &mut self,
+        f: &TopLevelFnAst,
+        s3_method: Option<IrS3Method>,
+    ) -> Option<IrFunction> {
         let params = self
             .fn_sigs
             .get(&f.r_name)
@@ -1516,6 +1763,8 @@ impl<'a> Lowerer<'a> {
             *sig_ret = return_ty.clone();
         }
 
+        let uses_rng = stmts_use_rng(&stmts) || ret_expr.as_ref().is_some_and(expr_uses_rng);
+
         Some(IrFunction {
             r_name: f.r_name.clone(),
             rust_name: f.rust_name.clone(),
@@ -1524,6 +1773,8 @@ impl<'a> Lowerer<'a> {
             return_ty,
             body: stmts,
             return_expr: ret_expr,
+            s3_method,
+            uses_rng,
             span: f.span,
         })
     }
@@ -1715,6 +1966,22 @@ impl<'a> Lowerer<'a> {
                                     ),
                                 );
                             }
+                        }
+                    }
+                    RExpr::Call {
+                        callee: call_callee,
+                        args: call_args,
+                        ..
+                    } if extract_builtin_name(call_callee).as_deref() == Some("class") => {
+                        if let (Some(RExpr::Ident(var_name, _)), RExpr::Str(cls_name, _)) = (
+                            positional_arg(call_args, 0).map(unwrap_group),
+                            unwrap_group(value),
+                        ) && let Some((_, IrType::Struct(sname))) = scope.vars.get(var_name)
+                        {
+                            if let Some(st) = self.structs.get_mut(sname) {
+                                st.s3_class = Some(cls_name.clone());
+                            }
+                            self.class_to_struct.insert(cls_name.clone(), sname.clone());
                         }
                     }
                     _ => {
@@ -2517,14 +2784,28 @@ impl<'a> Lowerer<'a> {
     ) -> Option<IrExpr> {
         let t_ir = self.lower_expr(target, scope)?;
         let field_ty = match (&t_ir.ty, field) {
-            (IrType::OptimResult, "par") => IrType::VecF64,
-            (IrType::OptimResult, "value") => IrType::ScalarF64,
-            (IrType::OptimResult, "convergence") => IrType::ScalarI64,
+            (IrType::OptimResult, "par" | "estimate") => IrType::VecF64,
+            (IrType::OptimResult, "value" | "objective" | "minimum" | "barrier.value") => {
+                IrType::ScalarF64
+            }
+            (IrType::OptimResult, "convergence" | "code") => IrType::ScalarI64,
             (IrType::OptimResult, "hessian") => IrType::MatF64,
             (IrType::UnirootResult, "root" | "f.root") => IrType::ScalarF64,
             (IrType::Optimize1dResult, "minimum" | "maximum" | "objective") => IrType::ScalarF64,
             (IrType::SvdResult, "u" | "v") => IrType::MatF64,
             (IrType::SvdResult, "d") => IrType::VecF64,
+            (IrType::EigenResult, "values") => IrType::VecF64,
+            (IrType::EigenResult, "vectors") => IrType::MatF64,
+            (IrType::LmFitResult, "coefficients" | "residuals" | "fitted.values") => IrType::VecF64,
+            (IrType::LmFitResult, "rank") => IrType::ScalarI64,
+            (IrType::LmFitResult, "df.residual") => IrType::ScalarF64,
+            (
+                IrType::GlmFitResult,
+                "coefficients" | "residuals" | "fitted.values" | "linear.predictors",
+            ) => IrType::VecF64,
+            (IrType::GlmFitResult, "deviance" | "aic" | "df.residual") => IrType::ScalarF64,
+            (IrType::GlmFitResult, "converged") => IrType::ScalarBool,
+            (IrType::IntegrateResult, "value" | "abs.error") => IrType::ScalarF64,
             (IrType::Struct(sname), _) => {
                 let norm = to_rust_ident(field);
                 self.structs
@@ -2621,20 +2902,60 @@ impl<'a> Lowerer<'a> {
             return None;
         }
 
-        // Handle `list(...)` struct synthesis.
+        // Handle `list(...)` struct synthesis and `structure(list(...), class = "...")` S3 tagging.
         if fn_name == "list" {
             return self.lower_list_struct(args, span, scope);
         }
+        if fn_name == "structure" {
+            return self.lower_structure(args, span, scope);
+        }
 
-        // Handle `optim(...)`, `uniroot(...)`, `optimize(...)`.
+        // Handle optimizers (`optim`, `nlminb`, `nlm`, `constrOptim`), 1D solvers, and quadrature.
         if fn_name == "optim" {
             return self.lower_optim(args, span, scope);
+        }
+        if fn_name == "nlminb" {
+            return self.lower_nlminb(args, span, scope);
+        }
+        if fn_name == "nlm" {
+            return self.lower_nlm(args, span, scope);
+        }
+        if fn_name == "constrOptim" {
+            return self.lower_constr_optim(args, span, scope);
         }
         if fn_name == "uniroot" {
             return self.lower_uniroot(args, span, scope);
         }
         if fn_name == "optimize" || fn_name == "optimise" {
             return self.lower_optimize_1d(args, span, scope);
+        }
+        if fn_name == "integrate" {
+            return self.lower_integrate(args, span, scope);
+        }
+
+        // Handle functionals (`apply`, `sapply`, `lapply`, `vapply`).
+        if fn_name == "apply" {
+            return self.lower_apply(args, span, scope);
+        }
+        if matches!(fn_name.as_str(), "sapply" | "lapply" | "vapply") {
+            return self.lower_sapply(args, span, scope);
+        }
+
+        // Handle statistical/design/RNG primitives (`model.matrix`, `lm.fit`, `glm.fit`, `rnorm`, `runif`).
+        if fn_name == "model.matrix" {
+            return self.lower_model_matrix(args, span, scope);
+        }
+        if fn_name == "lm.fit" {
+            return self.lower_lm_fit(args, span, scope);
+        }
+        if fn_name == "glm.fit" {
+            return self.lower_glm_fit(args, span, scope);
+        }
+        if fn_name == "rnorm" {
+            return self.lower_rnorm(args, span, scope);
+        }
+        if fn_name == "runif" {
+            return self.lower_runif(args, span, scope);
         }
 
         // Handle probability distributions (`d`/`p`/`q` * norm/t/chisq/f/gamma/beta/exp/lnorm/weibull/unif/cauchy/pois/binom).
@@ -2710,11 +3031,16 @@ impl<'a> Lowerer<'a> {
         }
 
         let struct_name = scope.result_struct_name.clone();
+        let existing_s3 = self
+            .structs
+            .get(&struct_name)
+            .and_then(|s| s.s3_class.clone());
         self.structs.insert(
             struct_name.clone(),
             IrStruct {
                 name: struct_name.clone(),
                 fields: struct_fields,
+                s3_class: existing_s3,
             },
         );
         Some(IrExpr {
@@ -2725,6 +3051,26 @@ impl<'a> Lowerer<'a> {
             ty: IrType::Struct(struct_name),
             span,
         })
+    }
+
+    fn lower_structure(
+        &mut self,
+        args: &[RArg],
+        _span: Span,
+        scope: &mut FnScope,
+    ) -> Option<IrExpr> {
+        let inner_ast = find_arg(args, ".Data", 0)?;
+        let inner_ir = self.lower_expr(inner_ast, scope)?;
+        if let Some(cls_ast) = find_named_arg(args, "class")
+            && let RExpr::Str(cls_name, _) = unwrap_group(cls_ast)
+            && let IrType::Struct(ref sname) = inner_ir.ty
+        {
+            if let Some(st) = self.structs.get_mut(sname) {
+                st.s3_class = Some(cls_name.clone());
+            }
+            self.class_to_struct.insert(cls_name.clone(), sname.clone());
+        }
+        Some(inner_ir)
     }
 
     fn resolve_closure_ast(
@@ -2781,7 +3127,11 @@ impl<'a> Lowerer<'a> {
         };
 
         let mut child_scope = FnScope::new(format!("{}_obj", outer_scope.fn_r_name));
-        child_scope.outer_vars = Some(outer_scope.vars.clone());
+        let mut merged_outer = outer_scope.outer_vars.clone().unwrap_or_default();
+        for (k, v) in &outer_scope.vars {
+            merged_outer.insert(k.clone(), v.clone());
+        }
+        child_scope.outer_vars = Some(merged_outer);
         child_scope.in_closure_captures = Some(IndexMap::new());
         let param_rust = to_rust_ident(&first_param.name);
         child_scope.vars.insert(
@@ -2889,9 +3239,12 @@ impl<'a> Lowerer<'a> {
                 par_init: Box::new(par_init),
                 objective,
                 grad_fn,
+                hessian_fn: None,
                 method,
                 lower: lower.map(Box::new),
                 upper: upper.map(Box::new),
+                linear_ui: None,
+                linear_ci: None,
                 maximize,
                 max_iter,
                 compute_hessian,
@@ -2899,6 +3252,413 @@ impl<'a> Lowerer<'a> {
                 span,
             })),
             ty: IrType::OptimResult,
+            span,
+        })
+    }
+
+    fn lower_nlminb(&mut self, args: &[RArg], span: Span, scope: &mut FnScope) -> Option<IrExpr> {
+        let par_ast = find_arg(args, "start", 0)?;
+        let fn_ast = find_arg(args, "objective", 1)?;
+
+        let par_init = self.lower_expr(par_ast, scope)?;
+        let objective = self.lower_closure(fn_ast, IrType::VecF64, scope)?;
+
+        let gr_ast =
+            find_arg(args, "gradient", 2).filter(|e| !matches!(unwrap_group(e), RExpr::Null(_)));
+        let grad_fn = match gr_ast {
+            Some(g) => Some(self.lower_closure(g, IrType::VecF64, scope)?),
+            None => None,
+        };
+
+        let hess_ast =
+            find_arg(args, "hessian", 3).filter(|e| !matches!(unwrap_group(e), RExpr::Null(_)));
+        let hessian_fn = match hess_ast {
+            Some(h) => Some(self.lower_closure(h, IrType::VecF64, scope)?),
+            None => None,
+        };
+
+        let lower = find_named_arg(args, "lower").and_then(|e| self.lower_expr(e, scope));
+        let upper = find_named_arg(args, "upper").and_then(|e| self.lower_expr(e, scope));
+        let has_bounds = lower.is_some() || upper.is_some();
+
+        let mut max_iter = None;
+        if let Some(ctrl) = find_named_arg(args, "control")
+            && let RExpr::Call {
+                callee,
+                args: ctrl_args,
+                ..
+            } = unwrap_group(ctrl)
+            && extract_builtin_name(callee).as_deref() == Some("list")
+            && let Some(itmax) =
+                find_named_arg(ctrl_args, "iter.max").or_else(|| find_named_arg(ctrl_args, "maxit"))
+        {
+            max_iter = self.lower_expr(itmax, scope).map(Box::new);
+        }
+
+        let method = if has_bounds {
+            OptimMethod::LbfgsB
+        } else if hessian_fn.is_some() {
+            OptimMethod::TrustRegionNcg
+        } else {
+            OptimMethod::LbfgsB
+        };
+
+        let initial_plan = if grad_fn.is_some() {
+            AdLoweringPlan::UserGradient
+        } else {
+            AdLoweringPlan::Pending
+        };
+
+        Some(IrExpr {
+            kind: IrExprKind::Optim(Box::new(OptimOp {
+                par_init: Box::new(par_init),
+                objective,
+                grad_fn,
+                hessian_fn,
+                method,
+                lower: lower.map(Box::new),
+                upper: upper.map(Box::new),
+                linear_ui: None,
+                linear_ci: None,
+                maximize: false,
+                max_iter,
+                compute_hessian: true,
+                ad_plan: initial_plan,
+                span,
+            })),
+            ty: IrType::OptimResult,
+            span,
+        })
+    }
+
+    fn lower_nlm(&mut self, args: &[RArg], span: Span, scope: &mut FnScope) -> Option<IrExpr> {
+        // R signature: nlm(f, p, ..., hessian = FALSE, iterlim = 100)
+        let fn_ast = find_arg(args, "f", 0)?;
+        let par_ast = find_arg(args, "p", 1)?;
+
+        let objective = self.lower_closure(fn_ast, IrType::VecF64, scope)?;
+        let par_init = self.lower_expr(par_ast, scope)?;
+        let compute_hessian = find_named_arg(args, "hessian")
+            .is_some_and(|e| matches!(unwrap_group(e), RExpr::Bool(true, _)));
+        let max_iter = find_named_arg(args, "iterlim")
+            .and_then(|e| self.lower_expr(e, scope))
+            .map(Box::new);
+
+        Some(IrExpr {
+            kind: IrExprKind::Optim(Box::new(OptimOp {
+                par_init: Box::new(par_init),
+                objective,
+                grad_fn: None,
+                hessian_fn: None,
+                method: OptimMethod::Lbfgs,
+                lower: None,
+                upper: None,
+                linear_ui: None,
+                linear_ci: None,
+                maximize: false,
+                max_iter,
+                compute_hessian,
+                ad_plan: AdLoweringPlan::Pending,
+                span,
+            })),
+            ty: IrType::OptimResult,
+            span,
+        })
+    }
+
+    fn lower_constr_optim(
+        &mut self,
+        args: &[RArg],
+        span: Span,
+        scope: &mut FnScope,
+    ) -> Option<IrExpr> {
+        // R signature: constrOptim(theta, f, grad, ui, ci, ...)
+        let theta_ast = find_arg(args, "theta", 0)?;
+        let f_ast = find_arg(args, "f", 1)?;
+        let grad_ast =
+            find_arg(args, "grad", 2).filter(|e| !matches!(unwrap_group(e), RExpr::Null(_)));
+        let ui_ast = find_arg(args, "ui", 3)?;
+        let ci_ast = find_arg(args, "ci", 4)?;
+
+        let par_init = self.lower_expr(theta_ast, scope)?;
+        let objective = self.lower_closure(f_ast, IrType::VecF64, scope)?;
+        let grad_fn = match grad_ast {
+            Some(g) => Some(self.lower_closure(g, IrType::VecF64, scope)?),
+            None => None,
+        };
+        let ui_ir = self.lower_expr(ui_ast, scope)?;
+        let ci_ir = self.lower_expr(ci_ast, scope)?;
+
+        let initial_plan = if grad_fn.is_some() {
+            AdLoweringPlan::UserGradient
+        } else {
+            AdLoweringPlan::Pending
+        };
+
+        Some(IrExpr {
+            kind: IrExprKind::Optim(Box::new(OptimOp {
+                par_init: Box::new(par_init),
+                objective,
+                grad_fn,
+                hessian_fn: None,
+                method: OptimMethod::ConstrOptimBarrier,
+                lower: None,
+                upper: None,
+                linear_ui: Some(Box::new(ui_ir)),
+                linear_ci: Some(Box::new(ci_ir)),
+                maximize: false,
+                max_iter: None,
+                compute_hessian: false,
+                ad_plan: initial_plan,
+                span,
+            })),
+            ty: IrType::OptimResult,
+            span,
+        })
+    }
+
+    fn lower_integrate(
+        &mut self,
+        args: &[RArg],
+        span: Span,
+        scope: &mut FnScope,
+    ) -> Option<IrExpr> {
+        let f_ast = find_arg(args, "f", 0)?;
+        let lo_ast = find_arg(args, "lower", 1)?;
+        let hi_ast = find_arg(args, "upper", 2)?;
+
+        let func = self.lower_closure(f_ast, IrType::ScalarF64, scope)?;
+        let lower = self.lower_expr(lo_ast, scope)?;
+        let upper = self.lower_expr(hi_ast, scope)?;
+        let rel_tol = find_named_arg(args, "rel.tol")
+            .and_then(|e| self.lower_expr(e, scope))
+            .map(Box::new);
+        let abs_tol = find_named_arg(args, "abs.tol")
+            .and_then(|e| self.lower_expr(e, scope))
+            .map(Box::new);
+        let subdivisions = find_named_arg(args, "subdivisions")
+            .and_then(|e| self.lower_expr(e, scope))
+            .map(Box::new);
+
+        Some(IrExpr {
+            kind: IrExprKind::Integrate {
+                func: Box::new(func),
+                lower: Box::new(lower),
+                upper: Box::new(upper),
+                abs_tol,
+                rel_tol,
+                subdivisions,
+            },
+            ty: IrType::IntegrateResult,
+            span,
+        })
+    }
+
+    fn lower_functional_closure(
+        &mut self,
+        fun_ast: &RExpr,
+        elem_ty: IrType,
+        scope: &FnScope,
+    ) -> Option<IrClosure> {
+        // Support inline closures, local/top-level functions, AND base-R builtin names (`mean`, `sum`, `sd`, `var`, `min`, `max`, `median`, `prod`).
+        if let RExpr::Ident(builtin, bspan) = unwrap_group(fun_ast)
+            && !scope.local_fns.contains_key(builtin)
+            && !self.top_fns.contains_key(builtin)
+        {
+            let synthetic_param = "__v".to_owned();
+            let synthetic_body = RExpr::Call {
+                callee: Box::new(RExpr::Ident(builtin.clone(), *bspan)),
+                args: vec![RArg::Positional(RExpr::Ident(
+                    synthetic_param.clone(),
+                    *bspan,
+                ))],
+                span: *bspan,
+            };
+            let synthetic_fn = RExpr::Function {
+                params: vec![RParam {
+                    name: synthetic_param,
+                    default: None,
+                    span: *bspan,
+                }],
+                body: Box::new(synthetic_body),
+                span: *bspan,
+            };
+            return self.lower_closure(&synthetic_fn, elem_ty, scope);
+        }
+        self.lower_closure(fun_ast, elem_ty, scope)
+    }
+
+    fn lower_apply(&mut self, args: &[RArg], span: Span, scope: &mut FnScope) -> Option<IrExpr> {
+        let mat_ast = find_arg(args, "X", 0)?;
+        let margin_ast = find_arg(args, "MARGIN", 1)?;
+        let fun_ast = find_arg(args, "FUN", 2)?;
+
+        let mat = self.lower_expr(mat_ast, scope)?;
+        let margin = eval_const_f64(margin_ast)
+            .map(|v| v.round() as i64)
+            .unwrap_or(2);
+        let func = self.lower_functional_closure(fun_ast, IrType::VecF64, scope)?;
+        let out_ty = match func.return_expr.ty {
+            IrType::VecF64 => IrType::MatF64,
+            IrType::ScalarBool => IrType::VecBool,
+            _ => IrType::VecF64,
+        };
+        Some(IrExpr {
+            kind: IrExprKind::Apply {
+                mat: Box::new(mat),
+                margin,
+                func: Box::new(func),
+            },
+            ty: out_ty,
+            span,
+        })
+    }
+
+    fn lower_sapply(&mut self, args: &[RArg], span: Span, scope: &mut FnScope) -> Option<IrExpr> {
+        let iter_ast = find_arg(args, "X", 0)?;
+        let fun_ast = find_arg(args, "FUN", 1)?;
+
+        let iter_ir = self.lower_expr(iter_ast, scope)?;
+        let elem_ty = match iter_ir.ty {
+            IrType::VecI64 => IrType::ScalarI64,
+            IrType::VecBool => IrType::ScalarBool,
+            _ => IrType::ScalarF64,
+        };
+        let func = self.lower_functional_closure(fun_ast, elem_ty, scope)?;
+        let out_ty = match func.return_expr.ty {
+            IrType::VecF64 => IrType::MatF64,
+            IrType::ScalarBool => IrType::VecBool,
+            _ => IrType::VecF64,
+        };
+        Some(IrExpr {
+            kind: IrExprKind::Sapply {
+                iter: Box::new(iter_ir),
+                func: Box::new(func),
+            },
+            ty: out_ty,
+            span,
+        })
+    }
+
+    fn lower_model_matrix(
+        &mut self,
+        args: &[RArg],
+        span: Span,
+        scope: &mut FnScope,
+    ) -> Option<IrExpr> {
+        let fml_ast = find_arg(args, "object", 0)?;
+        let data_ast = find_arg(args, "data", 1)?;
+        let formula_ir = match unwrap_group(fml_ast) {
+            RExpr::Binary {
+                op: RBinOp::Formula,
+                ..
+            }
+            | RExpr::Unary {
+                op: RUnaryOp::Formula,
+                ..
+            } => IrExpr {
+                kind: IrExprKind::Str(render_formula_ast(fml_ast)),
+                ty: IrType::Formula,
+                span: fml_ast.span(),
+            },
+            _ => self.lower_expr(fml_ast, scope)?,
+        };
+        let data_ir = self.lower_expr(data_ast, scope)?;
+        Some(IrExpr {
+            kind: IrExprKind::ModelMatrix {
+                formula: Box::new(formula_ir),
+                data: Box::new(data_ir),
+            },
+            ty: IrType::MatF64,
+            span,
+        })
+    }
+
+    fn lower_lm_fit(&mut self, args: &[RArg], span: Span, scope: &mut FnScope) -> Option<IrExpr> {
+        let x_ir = self.lower_expr(find_arg(args, "x", 0)?, scope)?;
+        let y_ir = self.lower_expr(find_arg(args, "y", 1)?, scope)?;
+        Some(IrExpr {
+            kind: IrExprKind::LmFit {
+                x: Box::new(x_ir),
+                y: Box::new(y_ir),
+            },
+            ty: IrType::LmFitResult,
+            span,
+        })
+    }
+
+    fn lower_glm_fit(&mut self, args: &[RArg], span: Span, scope: &mut FnScope) -> Option<IrExpr> {
+        let x_ir = self.lower_expr(find_arg(args, "x", 0)?, scope)?;
+        let y_ir = self.lower_expr(find_arg(args, "y", 1)?, scope)?;
+        let family = find_named_arg(args, "family")
+            .or_else(|| positional_arg(args, 2))
+            .map(parse_glm_family_arg)
+            .unwrap_or(GlmFamilyIr::Gaussian);
+        Some(IrExpr {
+            kind: IrExprKind::GlmFit {
+                x: Box::new(x_ir),
+                y: Box::new(y_ir),
+                family,
+            },
+            ty: IrType::GlmFitResult,
+            span,
+        })
+    }
+
+    fn lower_rnorm(&mut self, args: &[RArg], span: Span, scope: &mut FnScope) -> Option<IrExpr> {
+        let n_ir = self.lower_expr(find_arg(args, "n", 0)?, scope)?;
+        let mean_ir = match find_arg(args, "mean", 1) {
+            Some(e) => self.lower_expr(e, scope)?,
+            None => IrExpr {
+                kind: IrExprKind::Float(0.0),
+                ty: IrType::ScalarF64,
+                span,
+            },
+        };
+        let sd_ir = match find_arg(args, "sd", 2) {
+            Some(e) => self.lower_expr(e, scope)?,
+            None => IrExpr {
+                kind: IrExprKind::Float(1.0),
+                ty: IrType::ScalarF64,
+                span,
+            },
+        };
+        Some(IrExpr {
+            kind: IrExprKind::Rnorm {
+                n: Box::new(n_ir),
+                mean: Box::new(mean_ir),
+                sd: Box::new(sd_ir),
+            },
+            ty: IrType::VecF64,
+            span,
+        })
+    }
+
+    fn lower_runif(&mut self, args: &[RArg], span: Span, scope: &mut FnScope) -> Option<IrExpr> {
+        let n_ir = self.lower_expr(find_arg(args, "n", 0)?, scope)?;
+        let min_ir = match find_arg(args, "min", 1) {
+            Some(e) => self.lower_expr(e, scope)?,
+            None => IrExpr {
+                kind: IrExprKind::Float(0.0),
+                ty: IrType::ScalarF64,
+                span,
+            },
+        };
+        let max_ir = match find_arg(args, "max", 2) {
+            Some(e) => self.lower_expr(e, scope)?,
+            None => IrExpr {
+                kind: IrExprKind::Float(1.0),
+                ty: IrType::ScalarF64,
+                span,
+            },
+        };
+        Some(IrExpr {
+            kind: IrExprKind::Runif {
+                n: Box::new(n_ir),
+                min: Box::new(min_ir),
+                max: Box::new(max_ir),
+            },
+            ty: IrType::VecF64,
             span,
         })
     }
@@ -3208,7 +3968,11 @@ impl<'a> Lowerer<'a> {
             _ => return None,
         };
 
-        let res_ty = if x_ir.ty.is_numeric_vec() {
+        let has_vec_param = match &family {
+            DistFamily::Normal { mean, sd } => mean.ty.is_numeric_vec() || sd.ty.is_numeric_vec(),
+            _ => false,
+        };
+        let res_ty = if x_ir.ty.is_numeric_vec() || has_vec_param {
             IrType::VecF64
         } else {
             IrType::ScalarF64
@@ -3371,6 +4135,19 @@ impl<'a> Lowerer<'a> {
                 Some(Some(IrExpr {
                     kind: IrExprKind::LinAlg(LinAlgOp::Svd(Box::new(x))),
                     ty: IrType::SvdResult,
+                    span,
+                }))
+            }
+            "eigen" => {
+                let x = self.lower_expr(find_arg(args, "x", 0)?, scope)?;
+                let only_values = find_named_arg(args, "only.values")
+                    .is_some_and(|e| matches!(unwrap_group(e), RExpr::Bool(true, _)));
+                Some(Some(IrExpr {
+                    kind: IrExprKind::LinAlg(LinAlgOp::SymEigen {
+                        mat: Box::new(x),
+                        only_values,
+                    }),
+                    ty: IrType::EigenResult,
                     span,
                 }))
             }
@@ -3799,6 +4576,30 @@ impl<'a> Lowerer<'a> {
                     span,
                 }))
             }
+            "is.na" => {
+                let arg = self.lower_expr(positional_arg(args, 0)?, scope)?;
+                let ty = match arg.ty {
+                    IrType::VecF64 | IrType::VecI64 | IrType::VecBool => IrType::VecBool,
+                    _ => IrType::ScalarBool,
+                };
+                Some(Some(IrExpr {
+                    kind: IrExprKind::IsNa(Box::new(arg)),
+                    ty,
+                    span,
+                }))
+            }
+            "na.omit" => {
+                let arg = self.lower_expr(positional_arg(args, 0)?, scope)?;
+                let ty = match arg.ty {
+                    IrType::MatF64 => IrType::MatF64,
+                    _ => IrType::VecF64,
+                };
+                Some(Some(IrExpr {
+                    kind: IrExprKind::NaOmit(Box::new(arg)),
+                    ty,
+                    span,
+                }))
+            }
             "seq_len" => {
                 let end = self.lower_expr(positional_arg(args, 0)?, scope)?;
                 let start = IrExpr {
@@ -4171,6 +4972,437 @@ fn match_sum_exp(expr: &RExpr) -> Option<&RExpr> {
         return match_exp_call(arg0);
     }
     None
+}
+
+fn extract_use_method_generic(body: &RExpr) -> Option<String> {
+    let target = match body {
+        RExpr::Block(stmts, _) => match stmts.as_slice() {
+            [only] => unwrap_group(&only.expr),
+            _ => return None,
+        },
+        other => unwrap_group(other),
+    };
+    if let RExpr::Call { callee, args, .. } = target
+        && extract_builtin_name(callee).as_deref() == Some("UseMethod")
+        && let Some(RExpr::Str(gen_name, _)) = positional_arg(args, 0).map(unwrap_group)
+    {
+        return Some(gen_name.clone());
+    }
+    None
+}
+
+fn split_s3_method_name(r_name: &str, generics: &HashSet<String>) -> Option<(String, String)> {
+    let (generic, class_name) = r_name.split_once('.')?;
+    if !class_name.is_empty() && generics.contains(generic) {
+        Some((generic.to_owned(), class_name.to_owned()))
+    } else {
+        None
+    }
+}
+
+fn parse_glm_family_arg(expr: &RExpr) -> GlmFamilyIr {
+    let name = match unwrap_group(expr) {
+        RExpr::Call { callee, .. } => extract_builtin_name(callee).unwrap_or_default(),
+        RExpr::Ident(id, _) | RExpr::Str(id, _) => id.clone(),
+        _ => String::new(),
+    };
+    match name.to_ascii_lowercase().as_str() {
+        "binomial" | "quasibinomial" => GlmFamilyIr::Binomial,
+        "poisson" | "quasipoisson" => GlmFamilyIr::Poisson,
+        "gamma" => GlmFamilyIr::Gamma,
+        "inverse.gaussian" | "inverse_gaussian" => GlmFamilyIr::InverseGaussian,
+        _ => GlmFamilyIr::Gaussian,
+    }
+}
+
+fn render_formula_ast(expr: &RExpr) -> String {
+    match expr {
+        RExpr::Ident(id, _) => id.clone(),
+        RExpr::Int(i, _) => i.to_string(),
+        RExpr::Float(f, _) => format!("{f}"),
+        RExpr::Str(s, _) => s.clone(),
+        RExpr::Group(inner, _) => format!("({})", render_formula_ast(inner)),
+        RExpr::Unary { op, expr, .. } => match op {
+            RUnaryOp::Formula => format!("~ {}", render_formula_ast(expr)),
+            RUnaryOp::Neg => format!("-{}", render_formula_ast(expr)),
+            RUnaryOp::Pos => format!("+{}", render_formula_ast(expr)),
+            RUnaryOp::Not => format!("!{}", render_formula_ast(expr)),
+        },
+        RExpr::Binary { op, lhs, rhs, .. } => {
+            let sym = match op {
+                RBinOp::Formula => "~",
+                RBinOp::Add => "+",
+                RBinOp::Sub => "-",
+                RBinOp::Mul => "*",
+                RBinOp::Div => "/",
+                RBinOp::Pow => "^",
+                RBinOp::Seq => ":",
+                RBinOp::BitOr => "|",
+                _ => "+",
+            };
+            format!(
+                "{} {sym} {}",
+                render_formula_ast(lhs),
+                render_formula_ast(rhs)
+            )
+        }
+        RExpr::Call { callee, args, .. } => {
+            let cname = extract_builtin_name(callee).unwrap_or_else(|| "f".to_owned());
+            let parts: Vec<String> = args
+                .iter()
+                .map(|a| match a {
+                    RArg::Positional(e) => render_formula_ast(e),
+                    RArg::Named { name, value, .. } => {
+                        format!("{name} = {}", render_formula_ast(value))
+                    }
+                })
+                .collect();
+            format!("{cname}({})", parts.join(", "))
+        }
+        _ => "1".to_owned(),
+    }
+}
+
+pub(crate) fn stmts_use_rng(stmts: &[IrStmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        IrStmt::Let { value, .. } | IrStmt::Assign { value, .. } | IrStmt::Expr(value) => {
+            expr_uses_rng(value)
+        }
+        IrStmt::AssignVecElem1To0 { index, value, .. } => {
+            expr_uses_rng(index) || expr_uses_rng(value)
+        }
+        IrStmt::AssignMatElem1To0 {
+            row, col, value, ..
+        } => expr_uses_rng(row) || expr_uses_rng(col) || expr_uses_rng(value),
+        IrStmt::AssignMatCol1To0 { col, value, .. } => expr_uses_rng(col) || expr_uses_rng(value),
+        IrStmt::AssignMatRow1To0 { row, value, .. } => expr_uses_rng(row) || expr_uses_rng(value),
+        IrStmt::If {
+            cond,
+            then_body,
+            else_body,
+        } => expr_uses_rng(cond) || stmts_use_rng(then_body) || stmts_use_rng(else_body),
+        IrStmt::ForRange {
+            start, end, body, ..
+        } => expr_uses_rng(start) || expr_uses_rng(end) || stmts_use_rng(body),
+        IrStmt::While { cond, body } => expr_uses_rng(cond) || stmts_use_rng(body),
+        IrStmt::Return(Some(e)) => expr_uses_rng(e),
+        IrStmt::Return(None) | IrStmt::Break | IrStmt::Continue => false,
+    })
+}
+
+pub(crate) fn expr_uses_rng(expr: &IrExpr) -> bool {
+    match &expr.kind {
+        IrExprKind::Rnorm { .. } | IrExprKind::Runif { .. } => true,
+        IrExprKind::Neg(a)
+        | IrExprKind::Not(a)
+        | IrExprKind::CastF64(a)
+        | IrExprKind::AsVecF64(a)
+        | IrExprKind::UnaryMath { arg: a, .. }
+        | IrExprKind::Reduce { arg: a, .. }
+        | IrExprKind::ZerosVec(a)
+        | IrExprKind::CumSum(a)
+        | IrExprKind::Rev(a)
+        | IrExprKind::Order { arg: a, .. }
+        | IrExprKind::Sort { arg: a, .. }
+        | IrExprKind::Which(a)
+        | IrExprKind::IsNa(a)
+        | IrExprKind::NaOmit(a)
+        | IrExprKind::Scale { mat: a, .. }
+        | IrExprKind::FieldAccess { target: a, .. }
+        | IrExprKind::Dist { x: a, .. } => expr_uses_rng(a),
+        IrExprKind::Mad {
+            arg,
+            center,
+            constant,
+        } => {
+            expr_uses_rng(arg)
+                || center.as_deref().is_some_and(expr_uses_rng)
+                || expr_uses_rng(constant)
+        }
+        IrExprKind::Binary { lhs, rhs, .. }
+        | IrExprKind::BinaryMath { lhs, rhs, .. }
+        | IrExprKind::Rep {
+            value: lhs,
+            times: rhs,
+        }
+        | IrExprKind::SeqRange {
+            start: lhs,
+            end: rhs,
+        }
+        | IrExprKind::IndexVec1To0 {
+            target: lhs,
+            index: rhs,
+        }
+        | IrExprKind::IndexVecByIdx1To0 {
+            target: lhs,
+            indices: rhs,
+        }
+        | IrExprKind::IndexVecByMask {
+            target: lhs,
+            mask: rhs,
+        }
+        | IrExprKind::IndexMatCol1To0 {
+            target: lhs,
+            col: rhs,
+        }
+        | IrExprKind::IndexMatRow1To0 {
+            target: lhs,
+            row: rhs,
+        }
+        | IrExprKind::IndexMatRows1To0 {
+            target: lhs,
+            rows: rhs,
+        }
+        | IrExprKind::IndexMatRowsByMask {
+            target: lhs,
+            mask: rhs,
+        }
+        | IrExprKind::IndexMatCols1To0 {
+            target: lhs,
+            cols: rhs,
+        }
+        | IrExprKind::Sweep {
+            mat: lhs,
+            stats: rhs,
+            ..
+        }
+        | IrExprKind::ModelMatrix {
+            formula: lhs,
+            data: rhs,
+        }
+        | IrExprKind::LmFit { x: lhs, y: rhs }
+        | IrExprKind::GlmFit { x: lhs, y: rhs, .. } => expr_uses_rng(lhs) || expr_uses_rng(rhs),
+        IrExprKind::IndexMatElem1To0 { target, row, col } => {
+            expr_uses_rng(target) || expr_uses_rng(row) || expr_uses_rng(col)
+        }
+        IrExprKind::IfElse { cond, yes, no } => {
+            expr_uses_rng(cond) || expr_uses_rng(yes) || expr_uses_rng(no)
+        }
+        IrExprKind::IfExpr {
+            cond,
+            then_expr,
+            else_expr,
+        } => expr_uses_rng(cond) || expr_uses_rng(then_expr) || expr_uses_rng(else_expr),
+        IrExprKind::VecConcat(items) | IrExprKind::UserCall { args: items, .. } => {
+            items.iter().any(expr_uses_rng)
+        }
+        IrExprKind::StructInit { fields, .. } => fields.iter().any(|(_, e)| expr_uses_rng(e)),
+        IrExprKind::Apply { mat, func, .. } => {
+            expr_uses_rng(mat) || stmts_use_rng(&func.body) || expr_uses_rng(&func.return_expr)
+        }
+        IrExprKind::Sapply { iter, func } => {
+            expr_uses_rng(iter) || stmts_use_rng(&func.body) || expr_uses_rng(&func.return_expr)
+        }
+        IrExprKind::Integrate {
+            func, lower, upper, ..
+        } => {
+            expr_uses_rng(lower)
+                || expr_uses_rng(upper)
+                || stmts_use_rng(&func.body)
+                || expr_uses_rng(&func.return_expr)
+        }
+        IrExprKind::Optim(opt) => {
+            expr_uses_rng(&opt.par_init)
+                || stmts_use_rng(&opt.objective.body)
+                || expr_uses_rng(&opt.objective.return_expr)
+        }
+        IrExprKind::Uniroot {
+            func, lower, upper, ..
+        }
+        | IrExprKind::Optimize1d {
+            func, lower, upper, ..
+        } => {
+            expr_uses_rng(lower)
+                || expr_uses_rng(upper)
+                || stmts_use_rng(&func.body)
+                || expr_uses_rng(&func.return_expr)
+        }
+        IrExprKind::LinAlg(_)
+        | IrExprKind::Float(_)
+        | IrExprKind::Int(_)
+        | IrExprKind::Bool(_)
+        | IrExprKind::Str(_)
+        | IrExprKind::Var(_) => false,
+    }
+}
+
+fn collect_called_user_fns_stmts(stmts: &[IrStmt], out: &mut HashSet<String>) {
+    for stmt in stmts {
+        match stmt {
+            IrStmt::Let { value, .. } | IrStmt::Assign { value, .. } | IrStmt::Expr(value) => {
+                collect_called_user_fns_expr(value, out);
+            }
+            IrStmt::AssignVecElem1To0 { index, value, .. } => {
+                collect_called_user_fns_expr(index, out);
+                collect_called_user_fns_expr(value, out);
+            }
+            IrStmt::AssignMatElem1To0 {
+                row, col, value, ..
+            } => {
+                collect_called_user_fns_expr(row, out);
+                collect_called_user_fns_expr(col, out);
+                collect_called_user_fns_expr(value, out);
+            }
+            IrStmt::AssignMatCol1To0 { col, value, .. } => {
+                collect_called_user_fns_expr(col, out);
+                collect_called_user_fns_expr(value, out);
+            }
+            IrStmt::AssignMatRow1To0 { row, value, .. } => {
+                collect_called_user_fns_expr(row, out);
+                collect_called_user_fns_expr(value, out);
+            }
+            IrStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                collect_called_user_fns_expr(cond, out);
+                collect_called_user_fns_stmts(then_body, out);
+                collect_called_user_fns_stmts(else_body, out);
+            }
+            IrStmt::ForRange {
+                start, end, body, ..
+            } => {
+                collect_called_user_fns_expr(start, out);
+                collect_called_user_fns_expr(end, out);
+                collect_called_user_fns_stmts(body, out);
+            }
+            IrStmt::While { cond, body } => {
+                collect_called_user_fns_expr(cond, out);
+                collect_called_user_fns_stmts(body, out);
+            }
+            IrStmt::Return(Some(e)) => collect_called_user_fns_expr(e, out),
+            IrStmt::Return(None) | IrStmt::Break | IrStmt::Continue => {}
+        }
+    }
+}
+
+fn collect_called_user_fns_expr(expr: &IrExpr, out: &mut HashSet<String>) {
+    match &expr.kind {
+        IrExprKind::UserCall { func_name, args } => {
+            out.insert(func_name.clone());
+            for a in args {
+                collect_called_user_fns_expr(a, out);
+            }
+        }
+        IrExprKind::Neg(a)
+        | IrExprKind::Not(a)
+        | IrExprKind::CastF64(a)
+        | IrExprKind::AsVecF64(a)
+        | IrExprKind::UnaryMath { arg: a, .. }
+        | IrExprKind::Reduce { arg: a, .. }
+        | IrExprKind::ZerosVec(a)
+        | IrExprKind::CumSum(a)
+        | IrExprKind::Rev(a)
+        | IrExprKind::Order { arg: a, .. }
+        | IrExprKind::Sort { arg: a, .. }
+        | IrExprKind::Which(a)
+        | IrExprKind::IsNa(a)
+        | IrExprKind::NaOmit(a)
+        | IrExprKind::Scale { mat: a, .. }
+        | IrExprKind::FieldAccess { target: a, .. }
+        | IrExprKind::Dist { x: a, .. } => collect_called_user_fns_expr(a, out),
+        IrExprKind::Binary { lhs, rhs, .. }
+        | IrExprKind::BinaryMath { lhs, rhs, .. }
+        | IrExprKind::Rep {
+            value: lhs,
+            times: rhs,
+        }
+        | IrExprKind::SeqRange {
+            start: lhs,
+            end: rhs,
+        }
+        | IrExprKind::IndexVec1To0 {
+            target: lhs,
+            index: rhs,
+        }
+        | IrExprKind::IndexVecByIdx1To0 {
+            target: lhs,
+            indices: rhs,
+        }
+        | IrExprKind::IndexVecByMask {
+            target: lhs,
+            mask: rhs,
+        }
+        | IrExprKind::IndexMatCol1To0 {
+            target: lhs,
+            col: rhs,
+        }
+        | IrExprKind::IndexMatRow1To0 {
+            target: lhs,
+            row: rhs,
+        }
+        | IrExprKind::IndexMatRows1To0 {
+            target: lhs,
+            rows: rhs,
+        }
+        | IrExprKind::IndexMatRowsByMask {
+            target: lhs,
+            mask: rhs,
+        }
+        | IrExprKind::IndexMatCols1To0 {
+            target: lhs,
+            cols: rhs,
+        }
+        | IrExprKind::Sweep {
+            mat: lhs,
+            stats: rhs,
+            ..
+        }
+        | IrExprKind::LmFit { x: lhs, y: rhs }
+        | IrExprKind::GlmFit { x: lhs, y: rhs, .. } => {
+            collect_called_user_fns_expr(lhs, out);
+            collect_called_user_fns_expr(rhs, out);
+        }
+        IrExprKind::Apply { mat, func, .. } => {
+            collect_called_user_fns_expr(mat, out);
+            collect_called_user_fns_stmts(&func.body, out);
+            collect_called_user_fns_expr(&func.return_expr, out);
+        }
+        IrExprKind::Sapply { iter, func } => {
+            collect_called_user_fns_expr(iter, out);
+            collect_called_user_fns_stmts(&func.body, out);
+            collect_called_user_fns_expr(&func.return_expr, out);
+        }
+        IrExprKind::StructInit { fields, .. } => {
+            for (_, e) in fields {
+                collect_called_user_fns_expr(e, out);
+            }
+        }
+        IrExprKind::VecConcat(items) => {
+            for it in items {
+                collect_called_user_fns_expr(it, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn propagate_uses_rng(functions: &mut [IrFunction]) {
+    let mut rng_fns: HashSet<String> = functions
+        .iter()
+        .filter(|f| f.uses_rng)
+        .map(|f| f.rust_name.clone())
+        .collect();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for f in functions.iter_mut() {
+            if f.uses_rng {
+                continue;
+            }
+            let mut called = HashSet::new();
+            collect_called_user_fns_stmts(&f.body, &mut called);
+            if let Some(re) = &f.return_expr {
+                collect_called_user_fns_expr(re, &mut called);
+            }
+            if called.iter().any(|c| rng_fns.contains(c)) {
+                f.uses_rng = true;
+                rng_fns.insert(f.rust_name.clone());
+                changed = true;
+            }
+        }
+    }
 }
 
 /// Lower a parsed [`RModule`] into a typed [`IrModule`] using `trace` and `overrides`.

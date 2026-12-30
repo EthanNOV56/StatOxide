@@ -57,14 +57,15 @@ use crate::numpy_bridge::{
     vec_f64_to_pyarray1, vec_mat_to_pyarray3, vec_usize_to_pyarray1, vec_vec_f64_to_pyarray2,
 };
 use crate::result_common::{
-    PyReadonlyMapping, PySummaryTable, build_normal_summary_table, compute_confint_matrix,
-    dict_to_pandas, dict_to_polars, extract_array1_f64_no_bool, extract_design_2d_no_bool,
-    extract_f64_no_bool_py, extract_f64_vec_no_bool, extract_opt_f64_no_bool_py,
-    extract_opt_strict_bool_py, extract_opt_usize_no_bool, extract_opt_usize_no_bool_py,
-    extract_strict_bool_py, extract_u64_no_bool_py, extract_usize_no_bool_py,
-    extract_usize_tuple3_no_bool_py, extract_usize_tuple4_no_bool_py, extract_usize_vec_no_bool,
-    is_py_or_np_bool, mapping_contains, mapping_get, mapping_getitem, mapping_items, mapping_iter,
-    mapping_keys, mapping_len, mapping_values, reject_bool_sequence,
+    PyHypothesisTestResult, PyReadonlyMapping, PySummaryTable, build_normal_summary_table,
+    compute_confint_matrix, define_frozen_mapping_handle, dict_to_pandas, dict_to_polars,
+    extract_array1_f64_no_bool, extract_design_2d_no_bool, extract_f64_no_bool_py,
+    extract_f64_vec_no_bool, extract_opt_f64_no_bool_py, extract_opt_strict_bool_py,
+    extract_opt_usize_no_bool, extract_opt_usize_no_bool_py, extract_strict_bool_py,
+    extract_u64_no_bool_py, extract_usize_no_bool_py, extract_usize_tuple3_no_bool_py,
+    extract_usize_tuple4_no_bool_py, extract_usize_vec_no_bool, is_py_or_np_bool, mapping_contains,
+    mapping_get, mapping_getitem, mapping_items, mapping_iter, mapping_keys, mapping_len,
+    mapping_values, reject_bool_sequence,
 };
 use crate::{conf_ints_to_pylist, hypothesis_test_to_dict, parse_hac_kernel, so_err_to_py};
 
@@ -1826,18 +1827,197 @@ impl PyGarchResult {
 }
 
 // ============================================================================
+// Frozen Mapping-Compatible Rich Result Handles (Track 5C-3)
+// ============================================================================
+
+define_frozen_mapping_handle!(
+    PyAcfResult,
+    name = "AcfResult",
+    module = "statoxide.tsa",
+    doc = "Frozen sample autocorrelation function (ACF) result handle returned by `acf`."
+);
+
+define_frozen_mapping_handle!(
+    PyTsaTestResult,
+    name = "TsaTestResult",
+    module = "statoxide.tsa",
+    doc = "Frozen time-series diagnostic test result handle (`arch_lm_test`, `variance_ratio_test`, `bds_test`, `bns_jump_test`)."
+);
+
+define_frozen_mapping_handle!(
+    PyUnitRootTestResult,
+    name = "UnitRootTestResult",
+    module = "statoxide.tsa",
+    doc = "Frozen unit-root and stationarity test result handle (`adf_test`, `kpss_test`, `phillips_perron_test`, `df_gls_test`, `zivot_andrews_test`)."
+);
+
+define_frozen_mapping_handle!(
+    PyCointTestResult,
+    name = "CointTestResult",
+    module = "statoxide.tsa",
+    doc = "Frozen cointegration test result handle (`engle_granger_test`, `phillips_ouliaris_test`, `johansen_test`)."
+);
+
+define_frozen_mapping_handle!(
+    PyCointRegResult,
+    name = "CointRegResult",
+    module = "statoxide.tsa",
+    doc = "Frozen cointegrating regression result handle (`fit_dols`, `fit_fmols`, `fit_ccr`)."
+);
+
+define_frozen_mapping_handle!(
+    PyArEstimateResult,
+    name = "ArEstimateResult",
+    module = "statoxide.tsa",
+    doc = "Frozen AR/ARMA direct estimator result handle (`yule_walker`, `burg`, `hannan_rissanen_arma`)."
+);
+
+define_frozen_mapping_handle!(
+    PyDecompResult,
+    name = "DecompResult",
+    module = "statoxide.tsa",
+    doc = "Frozen seasonal decomposition result handle (`classical_decompose`, `stl_decompose`, `mstl_decompose`)."
+);
+
+define_frozen_mapping_handle!(
+    PyTrendCycleResult,
+    name = "TrendCycleResult",
+    module = "statoxide.tsa",
+    doc = "Frozen macroeconomic trend-cycle filter result handle (`hp_filter`, `cf_filter`, `hamilton_filter`)."
+);
+
+define_frozen_mapping_handle!(
+    PySpectralResult,
+    name = "SpectralResult",
+    module = "statoxide.tsa",
+    doc = "Frozen power spectral density result handle (`periodogram`, `welch_psd`)."
+);
+
+define_frozen_mapping_handle!(
+    PyStateSpaceResult,
+    name = "StateSpaceResult",
+    module = "statoxide.tsa",
+    doc = "Frozen state-space filter, smoother, UCM, or dynamic factor model result handle (`kalman_filter`, `kalman_smoother`, `simulation_smoother`, `fit_ucm`, `fit_dfm`)."
+);
+
+define_frozen_mapping_handle!(
+    PyForecastResult,
+    name = "ForecastResult",
+    module = "statoxide.tsa",
+    doc = "Frozen univariate forecast result handle returned by `seasonal_naive_forecast`."
+);
+
+define_frozen_mapping_handle!(
+    PyEtsResult,
+    name = "EtsResult",
+    module = "statoxide.tsa",
+    doc = "Frozen exponential smoothing (ETS) model result handle returned by `fit_ets`."
+);
+
+define_frozen_mapping_handle!(
+    PyThetaResult,
+    name = "ThetaResult",
+    module = "statoxide.tsa",
+    doc = "Frozen Theta forecasting model result handle returned by `fit_theta`."
+);
+
+define_frozen_mapping_handle!(
+    PyVarOrderResult,
+    name = "VarOrderResult",
+    module = "statoxide.tsa",
+    doc = "Frozen VAR lag-order selection result handle returned by `select_var_order`."
+);
+
+define_frozen_mapping_handle!(
+    PySvarResult,
+    name = "SvarResult",
+    module = "statoxide.tsa",
+    doc = "Frozen Structural VAR (SVAR) estimation result handle returned by `fit_svar`."
+);
+
+define_frozen_mapping_handle!(
+    PyVecmResult,
+    name = "VecmResult",
+    module = "statoxide.tsa",
+    doc = "Frozen Vector Error Correction Model (VECM) result handle returned by `fit_vecm`."
+);
+
+define_frozen_mapping_handle!(
+    PyLocalProjectionsResult,
+    name = "LocalProjectionsResult",
+    module = "statoxide.tsa",
+    doc = "Frozen Local Projections impulse-response result handle returned by `fit_local_projections`."
+);
+
+define_frozen_mapping_handle!(
+    PyMarkovSwitchingResult,
+    name = "MarkovSwitchingResult",
+    module = "statoxide.tsa",
+    doc = "Frozen Markov regime-switching model result handle returned by `fit_markov_switching`."
+);
+
+define_frozen_mapping_handle!(
+    PyDccGarchResult,
+    name = "DccGarchResult",
+    module = "statoxide.tsa",
+    doc = "Frozen Dynamic Conditional Correlation (DCC-GARCH) result handle returned by `fit_dcc_garch`."
+);
+
+define_frozen_mapping_handle!(
+    PyBlockBootstrapCiResult,
+    name = "BlockBootstrapCiResult",
+    module = "statoxide.tsa",
+    doc = "Frozen dependent block-bootstrap mean confidence interval result handle (`stationary_bootstrap_mean_ci`, `circular_block_bootstrap_mean_ci`, `moving_block_bootstrap_mean_ci`)."
+);
+
+define_frozen_mapping_handle!(
+    PySpaTestResult,
+    name = "SpaTestResult",
+    module = "statoxide.tsa",
+    doc = "Frozen Hansen Superior Predictive Ability (SPA) test result handle returned by `spa_test`."
+);
+
+define_frozen_mapping_handle!(
+    PyMcsResult,
+    name = "McsResult",
+    module = "statoxide.tsa",
+    doc = "Frozen Model Confidence Set (MCS) result handle returned by `model_confidence_set`."
+);
+
+define_frozen_mapping_handle!(
+    PyCscvResult,
+    name = "CscvResult",
+    module = "statoxide.tsa",
+    doc = "Frozen Combinatorially Symmetric Cross-Validation (CSCV) overfitting test result handle returned by `cscv_overfitting_test`."
+);
+
+define_frozen_mapping_handle!(
+    PyHawkesEvalResult,
+    name = "HawkesEvalResult",
+    module = "statoxide.tsa",
+    doc = "Frozen Hawkes log-likelihood and gradient evaluation handle returned by `hawkes_log_likelihood_and_grad`."
+);
+
+define_frozen_mapping_handle!(
+    PyHawkesSimResult,
+    name = "HawkesSimResult",
+    module = "statoxide.tsa",
+    doc = "Frozen Hawkes process simulation result handle returned by `simulate_hawkes`."
+);
+
+// ============================================================================
 // 1. Autocorrelation, Diagnostic & Unit-Root / Cointegration Tests
 // ============================================================================
 
 /// Compute sample Autocorrelation Function (ACF) with Bartlett standard errors and 95% bands.
 #[pyfunction]
 #[pyo3(signature = (x, nlags = 20, adjusted = false))]
-fn acf<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
+fn acf(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
     nlags: usize,
     adjusted: bool,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyAcfResult> {
     let xh = Array1F64::extract(x)?;
     let xs = xh.as_slice()?;
     let res: AcfResult = py
@@ -1854,7 +2034,7 @@ fn acf<'py>(
         "conf_int_upper",
         vec_f64_to_pyarray1(py, res.conf_int_upper),
     )?;
-    Ok(out)
+    Ok(PyAcfResult::from_dict(out))
 }
 
 /// Compute Partial Autocorrelation Function (PACF) via Yule–Walker / Durbin–Levinson.
@@ -1895,45 +2075,45 @@ fn ccf<'py>(
 /// Ljung–Box portmanteau white-noise test.
 #[pyfunction]
 #[pyo3(signature = (x, lags = 10, model_df = 0))]
-fn ljung_box_test<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
+fn ljung_box_test(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
     lags: usize,
     model_df: usize,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyHypothesisTestResult> {
     let xh = Array1F64::extract(x)?;
     let xs = xh.as_slice()?;
     let ht = py
         .detach(|| so_tsa::ljung_box_test(xs, lags, model_df))
         .map_err(so_err_to_py)?;
-    hypothesis_test_to_dict(py, ht)
+    Ok(PyHypothesisTestResult::new(ht))
 }
 
 /// Box–Pierce portmanteau white-noise test.
 #[pyfunction]
 #[pyo3(signature = (x, lags = 10, model_df = 0))]
-fn box_pierce_test<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
+fn box_pierce_test(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
     lags: usize,
     model_df: usize,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyHypothesisTestResult> {
     let xh = Array1F64::extract(x)?;
     let xs = xh.as_slice()?;
     let ht = py
         .detach(|| so_tsa::box_pierce_test(xs, lags, model_df))
         .map_err(so_err_to_py)?;
-    hypothesis_test_to_dict(py, ht)
+    Ok(PyHypothesisTestResult::new(ht))
 }
 
 /// Engle's ARCH-LM heteroskedasticity test on squared residuals.
 #[pyfunction]
 #[pyo3(signature = (resid, lags = 5))]
-fn arch_lm_test<'py>(
-    py: Python<'py>,
-    resid: &Bound<'py, PyAny>,
+fn arch_lm_test(
+    py: Python<'_>,
+    resid: &Bound<'_, PyAny>,
     lags: usize,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyTsaTestResult> {
     let rh = Array1F64::extract(resid)?;
     let rs = rh.as_slice()?;
     let res: ArchLmResult = py
@@ -1946,20 +2126,20 @@ fn arch_lm_test<'py>(
     out.set_item("f_p_value", res.f_p_value)?;
     out.set_item("lags", res.lags)?;
     out.set_item("n_obs", res.n_obs)?;
-    Ok(out)
+    Ok(PyTsaTestResult::from_dict(out))
 }
 
 /// Augmented Dickey–Fuller (ADF) unit-root test with MacKinnon critical values & p-values.
 #[pyfunction]
 #[pyo3(signature = (x, trend = "c", lag_rule = "aic", max_lags = None, lags = None))]
-fn adf_test<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
+fn adf_test(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
     trend: &str,
     lag_rule: &str,
     max_lags: Option<usize>,
     lags: Option<usize>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyUnitRootTestResult> {
     let xh = Array1F64::extract(x)?;
     let xs = xh.as_slice()?;
     let tr = parse_adf_trend(trend)?;
@@ -1978,18 +2158,18 @@ fn adf_test<'py>(
     )?;
     out.set_item("ic_best", res.ic_best)?;
     out.set_item("trend", adf_trend_str(res.trend))?;
-    Ok(out)
+    Ok(PyUnitRootTestResult::from_dict(out))
 }
 
 /// Kwiatkowski–Phillips–Schmidt–Shin (KPSS) stationarity test.
 #[pyfunction]
 #[pyo3(signature = (x, trend = "c", lags = None))]
-fn kpss_test<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
+fn kpss_test(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
     trend: &str,
     lags: Option<usize>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyUnitRootTestResult> {
     let xh = Array1F64::extract(x)?;
     let xs = xh.as_slice()?;
     let tr = parse_kpss_trend(trend)?;
@@ -2010,18 +2190,18 @@ fn kpss_test<'py>(
         kpss_crit_values_to_dict(py, res.critical_values)?,
     )?;
     out.set_item("trend", tr_str)?;
-    Ok(out)
+    Ok(PyUnitRootTestResult::from_dict(out))
 }
 
 /// Phillips–Perron (1988) nonparametric unit-root test (`Z_t` and `Z_alpha`).
 #[pyfunction]
 #[pyo3(signature = (x, trend = "c", lags = None))]
-fn phillips_perron_test<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
+fn phillips_perron_test(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
     trend: &str,
     lags: Option<usize>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyUnitRootTestResult> {
     let xh = Array1F64::extract(x)?;
     let xs = xh.as_slice()?;
     let tr = parse_adf_trend(trend)?;
@@ -2039,20 +2219,20 @@ fn phillips_perron_test<'py>(
         crit_values_to_dict(py, res.critical_values)?,
     )?;
     out.set_item("trend", adf_trend_str(res.trend))?;
-    Ok(out)
+    Ok(PyUnitRootTestResult::from_dict(out))
 }
 
 /// Elliott–Rothenberg–Stock DF-GLS unit-root test.
 #[pyfunction]
 #[pyo3(signature = (x, trend = "c", lag_rule = "aic", max_lags = None, lags = None))]
-fn df_gls_test<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
+fn df_gls_test(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
     trend: &str,
     lag_rule: &str,
     max_lags: Option<usize>,
     lags: Option<usize>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyUnitRootTestResult> {
     let xh = Array1F64::extract(x)?;
     let xs = xh.as_slice()?;
     let tr = parse_dfgls_trend(trend)?;
@@ -2074,21 +2254,21 @@ fn df_gls_test<'py>(
         crit_values_to_dict(py, res.critical_values)?,
     )?;
     out.set_item("trend", tr_str)?;
-    Ok(out)
+    Ok(PyUnitRootTestResult::from_dict(out))
 }
 
 /// Zivot–Andrews (1992) endogenous structural-break unit-root test.
 #[pyfunction]
 #[pyo3(signature = (x, break_kind = "c", lag_rule = "aic", max_lags = None, lags = None, trim = 0.15))]
-fn zivot_andrews_test<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
+fn zivot_andrews_test(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
     break_kind: &str,
     lag_rule: &str,
     max_lags: Option<usize>,
     lags: Option<usize>,
     trim: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyUnitRootTestResult> {
     let xh = Array1F64::extract(x)?;
     let xs = xh.as_slice()?;
     let bk = parse_za_break(break_kind)?;
@@ -2111,17 +2291,17 @@ fn zivot_andrews_test<'py>(
         crit_values_to_dict(py, res.critical_values)?,
     )?;
     out.set_item("break_kind", bk_str)?;
-    Ok(out)
+    Ok(PyUnitRootTestResult::from_dict(out))
 }
 
 /// Lo–MacKinlay (1988) Variance Ratio random-walk test (homoskedastic & heteroskedastic).
 #[pyfunction]
 #[pyo3(signature = (x, period = 2))]
-fn variance_ratio_test<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
+fn variance_ratio_test(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
     period: usize,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyTsaTestResult> {
     let xh = Array1F64::extract(x)?;
     let xs = xh.as_slice()?;
     let res: VarianceRatioResult = py
@@ -2135,21 +2315,21 @@ fn variance_ratio_test<'py>(
     out.set_item("p_heteroskedastic", res.p_heteroskedastic)?;
     out.set_item("period", res.period)?;
     out.set_item("n_obs", res.n_obs)?;
-    Ok(out)
+    Ok(PyTsaTestResult::from_dict(out))
 }
 
 /// Engle–Granger two-step residual-based cointegration test.
 #[pyfunction]
 #[pyo3(signature = (y, x, trend = "c", lag_rule = "aic", max_lags = None, lags = None))]
-fn engle_granger_test<'py>(
-    py: Python<'py>,
-    y: &Bound<'py, PyAny>,
-    x: &Bound<'py, PyAny>,
+fn engle_granger_test(
+    py: Python<'_>,
+    y: &Bound<'_, PyAny>,
+    x: &Bound<'_, PyAny>,
     trend: &str,
     lag_rule: &str,
     max_lags: Option<usize>,
     lags: Option<usize>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyCointTestResult> {
     let yh = Array1F64::extract(y)?;
     let xh = extract_design_2d(x)?;
     let ys = yh.as_slice()?;
@@ -2175,20 +2355,20 @@ fn engle_granger_test<'py>(
     out.set_item("n_vars", res.n_vars)?;
     out.set_item("n_obs", res.n_obs)?;
     out.set_item("trend", adf_trend_str(res.trend))?;
-    Ok(out)
+    Ok(PyCointTestResult::from_dict(out))
 }
 
 /// Brock–Dechert–Scheinkman–LeBaron (1996) BDS test for i.i.d. independence against linear
 /// or nonlinear serial dependence.
 #[pyfunction]
 #[pyo3(signature = (x, max_dim = 2, epsilon = None, distance = 1.5))]
-fn bds_test<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
+fn bds_test(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
     max_dim: usize,
     epsilon: Option<f64>,
     distance: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyTsaTestResult> {
     let xh = Array1F64::extract(x)?;
     let xs = xh.as_slice()?;
     let res: BdsResult = py
@@ -2204,42 +2384,42 @@ fn bds_test<'py>(
     )?;
     out.set_item("epsilon", res.epsilon)?;
     out.set_item("n_obs", res.n_obs)?;
-    Ok(out)
+    Ok(PyTsaTestResult::from_dict(out))
 }
 
 /// Estimate an AR(p) model via the Yule–Walker equations.
 #[pyfunction]
 #[pyo3(signature = (x, order = 1, adjusted = false, demean = true))]
-fn yule_walker<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
+fn yule_walker(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
     order: usize,
     adjusted: bool,
     demean: bool,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyArEstimateResult> {
     let xh = Array1F64::extract(x)?;
     let xs = xh.as_slice()?;
     let res = py
         .detach(|| so_tsa::yule_walker(xs, order, adjusted, demean))
         .map_err(so_err_to_py)?;
-    ar_estimate_to_dict(py, res)
+    Ok(PyArEstimateResult::from_dict(ar_estimate_to_dict(py, res)?))
 }
 
 /// Estimate a guaranteed-stationary AR(p) model via Burg's maximum-entropy recursion.
 #[pyfunction]
 #[pyo3(signature = (x, order = 1, demean = true))]
-fn burg<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
+fn burg(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
     order: usize,
     demean: bool,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyArEstimateResult> {
     let xh = Array1F64::extract(x)?;
     let xs = xh.as_slice()?;
     let res = py
         .detach(|| so_tsa::burg(xs, order, demean))
         .map_err(so_err_to_py)?;
-    ar_estimate_to_dict(py, res)
+    Ok(PyArEstimateResult::from_dict(ar_estimate_to_dict(py, res)?))
 }
 
 /// Andrews (1991) AR(1) plug-in automatic HAC bandwidth selection for a 1D or 2D residual array.
@@ -2260,16 +2440,16 @@ fn andrews_bandwidth(py: Python<'_>, u: &Bound<'_, PyAny>, kernel: &str) -> PyRe
     clippy::too_many_arguments,
     reason = "matches Phillips-Ouliaris cointegration test options including trend, test_type, kernel, and bandwidth/lags"
 )]
-fn phillips_ouliaris_test<'py>(
-    py: Python<'py>,
-    y: &Bound<'py, PyAny>,
-    x: &Bound<'py, PyAny>,
+fn phillips_ouliaris_test(
+    py: Python<'_>,
+    y: &Bound<'_, PyAny>,
+    x: &Bound<'_, PyAny>,
     trend: &str,
     test_type: &str,
     lags: Option<f64>,
     kernel: &str,
     bandwidth: Option<f64>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyCointTestResult> {
     if lags.is_some() && bandwidth.is_some() {
         return Err(PyValueError::new_err(
             "phillips_ouliaris_test accepts either `lags` or `bandwidth`, not both",
@@ -2306,7 +2486,7 @@ fn phillips_ouliaris_test<'py>(
     out.set_item("residuals", vec_f64_to_pyarray1(py, res.residuals))?;
     out.set_item("n_vars", res.n_vars)?;
     out.set_item("n_obs", res.n_obs)?;
-    Ok(out)
+    Ok(PyCointTestResult::from_dict(out))
 }
 
 /// Stock & Watson (1993) Dynamic OLS (DOLS) cointegrating regression estimator.
@@ -2326,10 +2506,10 @@ fn phillips_ouliaris_test<'py>(
     clippy::too_many_arguments,
     reason = "matches full CointRegConfig surface for Dynamic OLS"
 )]
-fn fit_dols<'py>(
-    py: Python<'py>,
-    y: &Bound<'py, PyAny>,
-    x: &Bound<'py, PyAny>,
+fn fit_dols(
+    py: Python<'_>,
+    y: &Bound<'_, PyAny>,
+    x: &Bound<'_, PyAny>,
     trend: &str,
     lags: Option<usize>,
     leads: Option<usize>,
@@ -2337,7 +2517,7 @@ fn fit_dols<'py>(
     bandwidth: Option<f64>,
     df_adjust: bool,
     alpha: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyCointRegResult> {
     let yh = Array1F64::extract(y)?;
     let xh = extract_design_2d(x)?;
     let ys = yh.as_slice()?;
@@ -2354,7 +2534,7 @@ fn fit_dols<'py>(
     let fit = py
         .detach(|| so_tsa::fit_dols(ys, xref, &cfg))
         .map_err(so_err_to_py)?;
-    coint_reg_fit_to_dict(py, fit)
+    Ok(PyCointRegResult::from_dict(coint_reg_fit_to_dict(py, fit)?))
 }
 
 /// Phillips & Hansen (1990) Fully Modified OLS (FMOLS) cointegrating regression estimator.
@@ -2372,16 +2552,16 @@ fn fit_dols<'py>(
     clippy::too_many_arguments,
     reason = "matches full CointRegConfig surface for Fully Modified OLS"
 )]
-fn fit_fmols<'py>(
-    py: Python<'py>,
-    y: &Bound<'py, PyAny>,
-    x: &Bound<'py, PyAny>,
+fn fit_fmols(
+    py: Python<'_>,
+    y: &Bound<'_, PyAny>,
+    x: &Bound<'_, PyAny>,
     trend: &str,
     kernel: &str,
     bandwidth: Option<f64>,
     df_adjust: bool,
     alpha: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyCointRegResult> {
     let yh = Array1F64::extract(y)?;
     let xh = extract_design_2d(x)?;
     let ys = yh.as_slice()?;
@@ -2398,7 +2578,7 @@ fn fit_fmols<'py>(
     let fit = py
         .detach(|| so_tsa::fit_fmols(ys, xref, &cfg))
         .map_err(so_err_to_py)?;
-    coint_reg_fit_to_dict(py, fit)
+    Ok(PyCointRegResult::from_dict(coint_reg_fit_to_dict(py, fit)?))
 }
 
 /// Park (1992) Canonical Cointegrating Regression (CCR) estimator.
@@ -2416,16 +2596,16 @@ fn fit_fmols<'py>(
     clippy::too_many_arguments,
     reason = "matches full CointRegConfig surface for Canonical Cointegrating Regression"
 )]
-fn fit_ccr<'py>(
-    py: Python<'py>,
-    y: &Bound<'py, PyAny>,
-    x: &Bound<'py, PyAny>,
+fn fit_ccr(
+    py: Python<'_>,
+    y: &Bound<'_, PyAny>,
+    x: &Bound<'_, PyAny>,
     trend: &str,
     kernel: &str,
     bandwidth: Option<f64>,
     df_adjust: bool,
     alpha: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyCointRegResult> {
     let yh = Array1F64::extract(y)?;
     let xh = extract_design_2d(x)?;
     let ys = yh.as_slice()?;
@@ -2442,7 +2622,7 @@ fn fit_ccr<'py>(
     let fit = py
         .detach(|| so_tsa::fit_ccr(ys, xref, &cfg))
         .map_err(so_err_to_py)?;
-    coint_reg_fit_to_dict(py, fit)
+    Ok(PyCointRegResult::from_dict(coint_reg_fit_to_dict(py, fit)?))
 }
 
 // ============================================================================
@@ -2452,19 +2632,19 @@ fn fit_ccr<'py>(
 /// Classical centered moving-average seasonal decomposition (additive or multiplicative).
 #[pyfunction]
 #[pyo3(signature = (x, period, kind = "additive"))]
-fn classical_decompose<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
+fn classical_decompose(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
     period: usize,
     kind: &str,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyDecompResult> {
     let xh = Array1F64::extract(x)?;
     let xs = xh.as_slice()?;
     let dk = parse_decompose_kind(kind)?;
     let res = py
         .detach(|| so_tsa::classical_decompose(xs, period, dk))
         .map_err(so_err_to_py)?;
-    decompose_to_dict(py, res)
+    Ok(PyDecompResult::from_dict(decompose_to_dict(py, res)?))
 }
 
 /// Cleveland et al. (1990) STL (Seasonal-Trend decomposition using LOESS).
@@ -2486,9 +2666,9 @@ fn classical_decompose<'py>(
     clippy::too_many_arguments,
     reason = "matches full StlConfig smoothing parameters"
 )]
-fn stl_decompose<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
+fn stl_decompose(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
     period: usize,
     seasonal: usize,
     trend: Option<usize>,
@@ -2499,7 +2679,7 @@ fn stl_decompose<'py>(
     robust: bool,
     inner_iter: Option<usize>,
     outer_iter: Option<usize>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyDecompResult> {
     let xh = Array1F64::extract(x)?;
     let xs = xh.as_slice()?;
     let cfg = StlConfig {
@@ -2517,20 +2697,20 @@ fn stl_decompose<'py>(
     let res = py
         .detach(|| so_tsa::stl_decompose(xs, &cfg))
         .map_err(so_err_to_py)?;
-    decompose_to_dict(py, res)
+    Ok(PyDecompResult::from_dict(decompose_to_dict(py, res)?))
 }
 
 /// Multiple-Seasonal STL (MSTL) decomposition for multi-period time series.
 #[pyfunction]
 #[pyo3(signature = (x, periods, iterate = 2, robust = true, seasonal = 7))]
-fn mstl_decompose<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    periods: &Bound<'py, PyAny>,
+fn mstl_decompose(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    periods: &Bound<'_, PyAny>,
     iterate: usize,
     robust: bool,
     seasonal: usize,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyDecompResult> {
     let xh = Array1F64::extract(x)?;
     let xs = xh.as_slice()?;
     let ps = extract_usize_vec(periods)?;
@@ -2547,23 +2727,19 @@ fn mstl_decompose<'py>(
     out.set_item("trend", vec_f64_to_pyarray1(py, res.trend))?;
     out.set_item("seasonals", vec_vec_f64_to_pyarray2(py, &res.seasonals)?)?;
     out.set_item("resid", vec_f64_to_pyarray1(py, res.resid))?;
-    Ok(out)
+    Ok(PyDecompResult::from_dict(out))
 }
 
 /// Exact banded O(T) Hodrick–Prescott (1997) trend-cycle filter.
 #[pyfunction]
 #[pyo3(signature = (x, lam = 1600.0))]
-fn hp_filter<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    lam: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+fn hp_filter(py: Python<'_>, x: &Bound<'_, PyAny>, lam: f64) -> PyResult<PyTrendCycleResult> {
     let xh = Array1F64::extract(x)?;
     let xs = xh.as_slice()?;
     let res = py
         .detach(|| so_tsa::hp_filter(xs, lam))
         .map_err(so_err_to_py)?;
-    trend_cycle_to_dict(py, res)
+    Ok(PyTrendCycleResult::from_dict(trend_cycle_to_dict(py, res)?))
 }
 
 /// Baxter–King (1999) fixed-length symmetric band-pass filter.
@@ -2587,30 +2763,30 @@ fn bk_filter<'py>(
 /// Christiano–Fitzgerald (2003) asymmetric random-walk band-pass filter.
 #[pyfunction]
 #[pyo3(signature = (x, low = 6.0, high = 32.0, drift = true))]
-fn cf_filter<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
+fn cf_filter(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
     low: f64,
     high: f64,
     drift: bool,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyTrendCycleResult> {
     let xh = Array1F64::extract(x)?;
     let xs = xh.as_slice()?;
     let res = py
         .detach(|| so_tsa::cf_filter(xs, low, high, drift))
         .map_err(so_err_to_py)?;
-    trend_cycle_to_dict(py, res)
+    Ok(PyTrendCycleResult::from_dict(trend_cycle_to_dict(py, res)?))
 }
 
 /// Hamilton (2018) OLS regression trend-cycle filter.
 #[pyfunction]
 #[pyo3(signature = (x, h = 8, p = 4))]
-fn hamilton_filter<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
+fn hamilton_filter(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
     h: usize,
     p: usize,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyTrendCycleResult> {
     let xh = Array1F64::extract(x)?;
     let xs = xh.as_slice()?;
     let res: HamiltonFilterResult = py
@@ -2621,35 +2797,35 @@ fn hamilton_filter<'py>(
     out.set_item("cycle", vec_f64_to_pyarray1(py, res.cycle))?;
     out.set_item("coefficients", vec_f64_to_pyarray1(py, res.coefficients))?;
     out.set_item("start_index", res.start_index)?;
-    Ok(out)
+    Ok(PyTrendCycleResult::from_dict(out))
 }
 
 /// One-sided FFT periodogram power spectral density.
 #[pyfunction]
-fn periodogram<'py>(py: Python<'py>, x: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyDict>> {
+fn periodogram(py: Python<'_>, x: &Bound<'_, PyAny>) -> PyResult<PySpectralResult> {
     let xh = Array1F64::extract(x)?;
     let xs = xh.as_slice()?;
     let res = py
         .detach(|| so_tsa::periodogram(xs))
         .map_err(so_err_to_py)?;
-    spectral_to_dict(py, res)
+    Ok(PySpectralResult::from_dict(spectral_to_dict(py, res)?))
 }
 
 /// Welch overlapped Hann-windowed power spectral density estimate.
 #[pyfunction]
 #[pyo3(signature = (x, nperseg = 256, noverlap = 128))]
-fn welch_psd<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
+fn welch_psd(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
     nperseg: usize,
     noverlap: usize,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PySpectralResult> {
     let xh = Array1F64::extract(x)?;
     let xs = xh.as_slice()?;
     let res = py
         .detach(|| so_tsa::welch_psd(xs, nperseg, noverlap))
         .map_err(so_err_to_py)?;
-    spectral_to_dict(py, res)
+    Ok(PySpectralResult::from_dict(spectral_to_dict(py, res)?))
 }
 
 // ============================================================================
@@ -2677,22 +2853,22 @@ fn welch_psd<'py>(
     clippy::too_many_arguments,
     reason = "maps complete StateSpaceSpec matrices, intercepts, and initialization options"
 )]
-fn kalman_filter<'py>(
-    py: Python<'py>,
-    y: &Bound<'py, PyAny>,
-    z: &Bound<'py, PyAny>,
-    t: &Bound<'py, PyAny>,
-    r: &Bound<'py, PyAny>,
-    q: &Bound<'py, PyAny>,
-    h: &Bound<'py, PyAny>,
-    d: Option<&Bound<'py, PyAny>>,
-    c: Option<&Bound<'py, PyAny>>,
+fn kalman_filter(
+    py: Python<'_>,
+    y: &Bound<'_, PyAny>,
+    z: &Bound<'_, PyAny>,
+    t: &Bound<'_, PyAny>,
+    r: &Bound<'_, PyAny>,
+    q: &Bound<'_, PyAny>,
+    h: &Bound<'_, PyAny>,
+    d: Option<&Bound<'_, PyAny>>,
+    c: Option<&Bound<'_, PyAny>>,
     init: &str,
-    init_mean: Option<&Bound<'py, PyAny>>,
-    init_cov: Option<&Bound<'py, PyAny>>,
+    init_mean: Option<&Bound<'_, PyAny>>,
+    init_cov: Option<&Bound<'_, PyAny>>,
     diffuse_kappa: f64,
     forecast_steps: usize,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyStateSpaceResult> {
     let yh = extract_design_2d(y)?;
     let yref = yh.as_mat_ref()?;
     let spec = extract_state_space_spec(
@@ -2721,7 +2897,9 @@ fn kalman_filter<'py>(
             },
         )
         .map_err(so_err_to_py)?;
-    kalman_filter_to_dict(py, res, fc)
+    Ok(PyStateSpaceResult::from_dict(kalman_filter_to_dict(
+        py, res, fc,
+    )?))
 }
 
 /// Exact Durbin–Koopman backward state & disturbance smoother.
@@ -2744,21 +2922,21 @@ fn kalman_filter<'py>(
     clippy::too_many_arguments,
     reason = "maps complete StateSpaceSpec matrices, intercepts, and initialization options"
 )]
-fn kalman_smoother<'py>(
-    py: Python<'py>,
-    y: &Bound<'py, PyAny>,
-    z: &Bound<'py, PyAny>,
-    t: &Bound<'py, PyAny>,
-    r: &Bound<'py, PyAny>,
-    q: &Bound<'py, PyAny>,
-    h: &Bound<'py, PyAny>,
-    d: Option<&Bound<'py, PyAny>>,
-    c: Option<&Bound<'py, PyAny>>,
+fn kalman_smoother(
+    py: Python<'_>,
+    y: &Bound<'_, PyAny>,
+    z: &Bound<'_, PyAny>,
+    t: &Bound<'_, PyAny>,
+    r: &Bound<'_, PyAny>,
+    q: &Bound<'_, PyAny>,
+    h: &Bound<'_, PyAny>,
+    d: Option<&Bound<'_, PyAny>>,
+    c: Option<&Bound<'_, PyAny>>,
     init: &str,
-    init_mean: Option<&Bound<'py, PyAny>>,
-    init_cov: Option<&Bound<'py, PyAny>>,
+    init_mean: Option<&Bound<'_, PyAny>>,
+    init_cov: Option<&Bound<'_, PyAny>>,
     diffuse_kappa: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyStateSpaceResult> {
     let yh = extract_design_2d(y)?;
     let yref = yh.as_mat_ref()?;
     let spec = extract_state_space_spec(
@@ -2796,7 +2974,7 @@ fn kalman_smoother<'py>(
         vec_vec_f64_to_pyarray2(py, &res.smoothed_obs_disturbances)?,
     )?;
     out.set_item("lag_one_covs", vec_mat_to_pyarray3(py, &res.lag_one_covs)?)?;
-    Ok(out)
+    Ok(PyStateSpaceResult::from_dict(out))
 }
 
 /// Durbin & Koopman (2002) exact Gaussian state-space posterior simulation smoother.
@@ -2821,23 +2999,23 @@ fn kalman_smoother<'py>(
     clippy::too_many_arguments,
     reason = "maps complete StateSpaceSpec matrices, initialization, intercepts, and posterior draw count"
 )]
-fn simulation_smoother<'py>(
-    py: Python<'py>,
-    y: &Bound<'py, PyAny>,
-    z: &Bound<'py, PyAny>,
-    t_mat: &Bound<'py, PyAny>,
-    r_mat: &Bound<'py, PyAny>,
-    q_mat: &Bound<'py, PyAny>,
-    h_mat: &Bound<'py, PyAny>,
+fn simulation_smoother(
+    py: Python<'_>,
+    y: &Bound<'_, PyAny>,
+    z: &Bound<'_, PyAny>,
+    t_mat: &Bound<'_, PyAny>,
+    r_mat: &Bound<'_, PyAny>,
+    q_mat: &Bound<'_, PyAny>,
+    h_mat: &Bound<'_, PyAny>,
     init: &str,
-    init_mean: Option<&Bound<'py, PyAny>>,
-    init_cov: Option<&Bound<'py, PyAny>>,
-    c: Option<&Bound<'py, PyAny>>,
-    d: Option<&Bound<'py, PyAny>>,
+    init_mean: Option<&Bound<'_, PyAny>>,
+    init_cov: Option<&Bound<'_, PyAny>>,
+    c: Option<&Bound<'_, PyAny>>,
+    d: Option<&Bound<'_, PyAny>>,
     n_draws: usize,
     seed: u64,
     diffuse_kappa: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyStateSpaceResult> {
     if n_draws == 0 {
         return Err(PyValueError::new_err(
             "simulation_smoother requires n_draws >= 1",
@@ -2883,21 +3061,21 @@ fn simulation_smoother<'py>(
     out.set_item("n_draws", n_draws)?;
     out.set_item("n_obs", t_len)?;
     out.set_item("state_dim", m_dim)?;
-    Ok(out)
+    Ok(PyStateSpaceResult::from_dict(out))
 }
 
 /// Fit Structural Time Series / Unobserved Components Model (UCM) via Kalman MLE.
 #[pyfunction]
 #[pyo3(signature = (y, level = "local_linear_trend", seasonal = None, cycle = false, max_iter = 200, forecast_steps = 0))]
-fn fit_ucm<'py>(
-    py: Python<'py>,
-    y: &Bound<'py, PyAny>,
+fn fit_ucm(
+    py: Python<'_>,
+    y: &Bound<'_, PyAny>,
     level: &str,
     seasonal: Option<usize>,
     cycle: bool,
     max_iter: usize,
     forecast_steps: usize,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyStateSpaceResult> {
     let yh = Array1F64::extract(y)?;
     let ys = yh.as_slice()?;
     let cfg = UcConfig {
@@ -2947,20 +3125,20 @@ fn fit_ucm<'py>(
         Some(f) => out.set_item("forecast", ss_forecast_to_dict(py, f)?)?,
         None => out.set_item("forecast", py.None())?,
     }
-    Ok(out)
+    Ok(PyStateSpaceResult::from_dict(out))
 }
 
 /// Fit Dynamic Factor Model (DFM) via Shumway–Stoffer EM + Durbin–Koopman smoother.
 #[pyfunction]
 #[pyo3(signature = (y, n_factors = 1, factor_order = 1, max_iter = 100, tol = 1e-6))]
-fn fit_dfm<'py>(
-    py: Python<'py>,
-    y: &Bound<'py, PyAny>,
+fn fit_dfm(
+    py: Python<'_>,
+    y: &Bound<'_, PyAny>,
     n_factors: usize,
     factor_order: usize,
     max_iter: usize,
     tol: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyStateSpaceResult> {
     let yh = Array2F64::extract(y)?;
     let yref = yh.as_mat_ref()?;
     let cfg = DfmConfig {
@@ -2987,7 +3165,7 @@ fn fit_dfm<'py>(
     out.set_item("bic", fit.bic)?;
     out.set_item("iterations", fit.iterations)?;
     out.set_item("converged", fit.converged)?;
-    Ok(out)
+    Ok(PyStateSpaceResult::from_dict(out))
 }
 
 // ============================================================================
@@ -3099,13 +3277,13 @@ fn is_ar_stationary(py: Python<'_>, phi: &Bound<'_, PyAny>) -> PyResult<bool> {
 /// Fast two-stage Hannan–Rissanen (1982) ARMA($p, q$) estimator via sequential pivoted QR.
 #[pyfunction]
 #[pyo3(signature = (y, p = 1, q = 1, enforce_stability = true))]
-fn hannan_rissanen_arma<'py>(
-    py: Python<'py>,
-    y: &Bound<'py, PyAny>,
+fn hannan_rissanen_arma(
+    py: Python<'_>,
+    y: &Bound<'_, PyAny>,
     p: usize,
     q: usize,
     enforce_stability: bool,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyArEstimateResult> {
     let yh = Array1F64::extract(y)?;
     let ys = yh.as_slice()?;
     let fit: HannanRissanenFit = py
@@ -3117,7 +3295,7 @@ fn hannan_rissanen_arma<'py>(
     out.set_item("intercept", fit.intercept)?;
     out.set_item("sigma2", fit.sigma2)?;
     out.set_item("residuals", vec_f64_to_pyarray1(py, fit.residuals))?;
-    Ok(out)
+    Ok(PyArEstimateResult::from_dict(out))
 }
 
 /// Hyndman–Khandakar (2008) stepwise automatic ARIMA / SARIMA order selection & fitting.
@@ -3209,9 +3387,9 @@ fn fit_auto_arima(
     clippy::too_many_arguments,
     reason = "matches EtsSpec + EtsConfig + forecast surface"
 )]
-fn fit_ets<'py>(
-    py: Python<'py>,
-    y: &Bound<'py, PyAny>,
+fn fit_ets(
+    py: Python<'_>,
+    y: &Bound<'_, PyAny>,
     error: &str,
     trend: &str,
     seasonal: &str,
@@ -3219,7 +3397,7 @@ fn fit_ets<'py>(
     max_iter: usize,
     forecast_steps: usize,
     alpha: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyEtsResult> {
     let yh = Array1F64::extract(y)?;
     let ys = yh.as_slice()?;
     let spec = parse_ets_spec(error, trend, seasonal, period)?;
@@ -3264,19 +3442,19 @@ fn fit_ets<'py>(
         Some(f) => out.set_item("forecast", forecast_result_to_dict(py, f)?)?,
         None => out.set_item("forecast", py.None())?,
     }
-    Ok(out)
+    Ok(PyEtsResult::from_dict(out))
 }
 
 /// Fit Assimakopoulos–Nikolopoulos (2000) Theta forecasting model (with optional seasonal adjustment).
 #[pyfunction]
 #[pyo3(signature = (y, period = 1, forecast_steps = 0, alpha = 0.05))]
-fn fit_theta<'py>(
-    py: Python<'py>,
-    y: &Bound<'py, PyAny>,
+fn fit_theta(
+    py: Python<'_>,
+    y: &Bound<'_, PyAny>,
     period: usize,
     forecast_steps: usize,
     alpha: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyThetaResult> {
     let yh = Array1F64::extract(y)?;
     let ys = yh.as_slice()?;
     let (fit, fc) = py
@@ -3308,7 +3486,7 @@ fn fit_theta<'py>(
         Some(f) => out.set_item("forecast", forecast_result_to_dict(py, f)?)?,
         None => out.set_item("forecast", py.None())?,
     }
-    Ok(out)
+    Ok(PyThetaResult::from_dict(out))
 }
 
 // ============================================================================
@@ -3419,12 +3597,12 @@ fn fit_var(
 /// Select VAR lag order over `1..=max_lags` using AIC, BIC, HQIC, and FPE on a common sample.
 #[pyfunction]
 #[pyo3(signature = (y, max_lags = 8, trend = "c"))]
-fn select_var_order<'py>(
-    py: Python<'py>,
-    y: &Bound<'py, PyAny>,
+fn select_var_order(
+    py: Python<'_>,
+    y: &Bound<'_, PyAny>,
     max_lags: usize,
     trend: &str,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyVarOrderResult> {
     let yh = Array2F64::extract(y)?;
     let yref = yh.as_mat_ref()?;
     let tr = parse_var_trend(trend)?;
@@ -3448,7 +3626,7 @@ fn select_var_order<'py>(
     out.set_item("best_hqic", res.best_hqic)?;
     out.set_item("best_fpe", res.best_fpe)?;
     out.set_item("n_obs", res.n_obs)?;
-    Ok(out)
+    Ok(PyVarOrderResult::from_dict(out))
 }
 
 /// Fit Structural VAR (Cholesky, AB-Model constraints, or Blanchard–Quah long-run identification).
@@ -3467,17 +3645,17 @@ fn select_var_order<'py>(
     clippy::too_many_arguments,
     reason = "matches SvarModel::fit + structural IRF/FEVD options"
 )]
-fn fit_svar<'py>(
-    py: Python<'py>,
-    y: &Bound<'py, PyAny>,
+fn fit_svar(
+    py: Python<'_>,
+    y: &Bound<'_, PyAny>,
     lags: usize,
     trend: &str,
     ident: &str,
-    a_mask: Option<&Bound<'py, PyAny>>,
-    b_mask: Option<&Bound<'py, PyAny>>,
+    a_mask: Option<&Bound<'_, PyAny>>,
+    b_mask: Option<&Bound<'_, PyAny>>,
     irf_steps: usize,
     fevd_steps: usize,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PySvarResult> {
     let yh = Array2F64::extract(y)?;
     let yref = yh.as_mat_ref()?;
     let tr = parse_var_trend(trend)?;
@@ -3541,18 +3719,18 @@ fn fit_svar<'py>(
         Some(mats) => out.set_item("fevd", vec_mat_to_pyarray3(py, &mats)?)?,
         None => out.set_item("fevd", py.None())?,
     }
-    Ok(out)
+    Ok(PySvarResult::from_dict(out))
 }
 
 /// Johansen (1991, 1995) reduced-rank cointegration trace & max-eigenvalue test.
 #[pyfunction]
 #[pyo3(signature = (y, lags = 1, det_order = "const"))]
-fn johansen_test<'py>(
-    py: Python<'py>,
-    y: &Bound<'py, PyAny>,
+fn johansen_test(
+    py: Python<'_>,
+    y: &Bound<'_, PyAny>,
     lags: usize,
     det_order: &str,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyCointTestResult> {
     let yh = Array2F64::extract(y)?;
     let yref = yh.as_mat_ref()?;
     let det = parse_johansen_det(det_order)?;
@@ -3577,20 +3755,20 @@ fn johansen_test<'py>(
     out.set_item("n_vars", res.n_vars)?;
     out.set_item("n_obs", res.n_obs)?;
     out.set_item("lags", res.lags)?;
-    Ok(out)
+    Ok(PyCointTestResult::from_dict(out))
 }
 
 /// Fit Vector Error Correction Model (VECM) via Johansen reduced-rank MLE.
 #[pyfunction]
 #[pyo3(signature = (y, lags = 1, coint_rank = 1, det_order = "const", forecast_steps = 0))]
-fn fit_vecm<'py>(
-    py: Python<'py>,
-    y: &Bound<'py, PyAny>,
+fn fit_vecm(
+    py: Python<'_>,
+    y: &Bound<'_, PyAny>,
     lags: usize,
     coint_rank: usize,
     det_order: &str,
     forecast_steps: usize,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyVecmResult> {
     let yh = Array2F64::extract(y)?;
     let yref = yh.as_mat_ref()?;
     let det = parse_johansen_det(det_order)?;
@@ -3622,21 +3800,21 @@ fn fit_vecm<'py>(
         Some(m) => out.set_item("forecast", mat_to_pyarray2(py, m.as_ref())?)?,
         None => out.set_item("forecast", py.None())?,
     }
-    Ok(out)
+    Ok(PyVecmResult::from_dict(out))
 }
 
 /// Jordà (2005) Local Projections impulse responses with Newey–West HAC standard errors.
 #[pyfunction]
 #[pyo3(signature = (y, shock, controls = None, max_horizon = 12, lags = 4, alpha = 0.05))]
-fn fit_local_projections<'py>(
-    py: Python<'py>,
-    y: &Bound<'py, PyAny>,
-    shock: &Bound<'py, PyAny>,
-    controls: Option<&Bound<'py, PyAny>>,
+fn fit_local_projections(
+    py: Python<'_>,
+    y: &Bound<'_, PyAny>,
+    shock: &Bound<'_, PyAny>,
+    controls: Option<&Bound<'_, PyAny>>,
     max_horizon: usize,
     lags: usize,
     alpha: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyLocalProjectionsResult> {
     let yh = Array1F64::extract(y)?;
     let sh = Array1F64::extract(shock)?;
     let ys = yh.as_slice()?;
@@ -3662,7 +3840,7 @@ fn fit_local_projections<'py>(
     out.set_item("upper", vec_f64_to_pyarray1(py, res.upper))?;
     out.set_item("n_obs", vec_usize_to_pyarray1(py, res.n_obs)?)?;
     out.set_item("alpha", res.alpha)?;
-    Ok(out)
+    Ok(PyLocalProjectionsResult::from_dict(out))
 }
 
 // ============================================================================
@@ -3686,10 +3864,10 @@ fn fit_local_projections<'py>(
     clippy::too_many_arguments,
     reason = "matches MarkovSwitchingModel::fit + MarkovSwitchingConfig surface"
 )]
-fn fit_markov_switching<'py>(
-    py: Python<'py>,
-    y: &Bound<'py, PyAny>,
-    x: Option<&Bound<'py, PyAny>>,
+fn fit_markov_switching(
+    py: Python<'_>,
+    y: &Bound<'_, PyAny>,
+    x: Option<&Bound<'_, PyAny>>,
     k_regimes: usize,
     ar_order: usize,
     switching_variance: bool,
@@ -3697,7 +3875,7 @@ fn fit_markov_switching<'py>(
     em_tol: f64,
     polish_lbfgs: bool,
     lbfgs_max_iter: usize,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyMarkovSwitchingResult> {
     let yh = Array1F64::extract(y)?;
     let ys = yh.as_slice()?;
     let xh = match x {
@@ -3754,7 +3932,7 @@ fn fit_markov_switching<'py>(
     out.set_item("bic", fit.bic)?;
     out.set_item("em_iterations", fit.em_iterations)?;
     out.set_item("converged", fit.converged)?;
-    Ok(out)
+    Ok(PyMarkovSwitchingResult::from_dict(out))
 }
 
 // ============================================================================
@@ -3858,9 +4036,9 @@ fn fit_garch(
     clippy::too_many_arguments,
     reason = "matches DccConfig marginal + correlation estimation surface"
 )]
-fn fit_dcc_garch<'py>(
-    py: Python<'py>,
-    returns: &Bound<'py, PyAny>,
+fn fit_dcc_garch(
+    py: Python<'_>,
+    returns: &Bound<'_, PyAny>,
     mean: &str,
     vol: &str,
     p: usize,
@@ -3868,7 +4046,7 @@ fn fit_dcc_garch<'py>(
     q: usize,
     dist: &str,
     max_iter: usize,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyDccGarchResult> {
     let rh = Array2F64::extract(returns)?;
     let rref = rh.as_mat_ref()?;
     let marginal = GarchConfig {
@@ -3898,7 +4076,7 @@ fn fit_dcc_garch<'py>(
     out.set_item("bic", fit.bic)?;
     out.set_item("n_obs", fit.n_obs)?;
     out.set_item("n_assets", fit.n_assets)?;
-    Ok(out)
+    Ok(PyDccGarchResult::from_dict(out))
 }
 
 /// Realized variance `sum(r_i^2)` from high-frequency intraday returns.
@@ -3921,10 +4099,7 @@ fn bipower_variation(py: Python<'_>, returns: &Bound<'_, PyAny>) -> PyResult<f64
 
 /// Barndorff-Nielsen & Shephard (2006) jump test comparing Realized Variance vs Bipower Variation.
 #[pyfunction]
-fn bns_jump_test<'py>(
-    py: Python<'py>,
-    returns: &Bound<'py, PyAny>,
-) -> PyResult<Bound<'py, PyDict>> {
+fn bns_jump_test(py: Python<'_>, returns: &Bound<'_, PyAny>) -> PyResult<PyTsaTestResult> {
     let rh = Array1F64::extract(returns)?;
     let rs = rh.as_slice()?;
     let res: BnsJumpTestResult = py
@@ -3938,7 +4113,7 @@ fn bns_jump_test<'py>(
     out.set_item("z_statistic", res.z_statistic)?;
     out.set_item("p_value", res.p_value)?;
     out.set_item("n_obs", res.n_obs)?;
-    Ok(out)
+    Ok(PyTsaTestResult::from_dict(out))
 }
 
 /// Barndorff-Nielsen et al. (2008) Parzen-kernel noise-robust Realized Kernel variance estimator.
@@ -4065,14 +4240,14 @@ where
 /// Politis–Romano (1994) Stationary Bootstrap confidence interval for the sample mean.
 #[pyfunction]
 #[pyo3(signature = (x, avg_block_len = 10.0, n_boot = 1000, alpha = 0.05, seed = 42))]
-fn stationary_bootstrap_mean_ci<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
+fn stationary_bootstrap_mean_ci(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
     avg_block_len: f64,
     n_boot: usize,
     alpha: f64,
     seed: u64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyBlockBootstrapCiResult> {
     let xh = Array1F64::extract(x)?;
     let xs = xh.as_slice()?;
     let (estimate, std_error, lower, upper, replicates) = py
@@ -4092,20 +4267,20 @@ fn stationary_bootstrap_mean_ci<'py>(
     out.set_item("avg_block_len", avg_block_len)?;
     out.set_item("n_boot", n_boot)?;
     out.set_item("replicates", vec_f64_to_pyarray1(py, replicates))?;
-    Ok(out)
+    Ok(PyBlockBootstrapCiResult::from_dict(out))
 }
 
 /// Politis–Romano (1992) Circular Block Bootstrap confidence interval for the sample mean.
 #[pyfunction]
 #[pyo3(signature = (x, block_len, n_boot = 1000, alpha = 0.05, seed = 42))]
-fn circular_block_bootstrap_mean_ci<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
+fn circular_block_bootstrap_mean_ci(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
     block_len: usize,
     n_boot: usize,
     alpha: f64,
     seed: u64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyBlockBootstrapCiResult> {
     let xh = Array1F64::extract(x)?;
     let xs = xh.as_slice()?;
     let (estimate, std_error, lower, upper, replicates) = py
@@ -4128,20 +4303,20 @@ fn circular_block_bootstrap_mean_ci<'py>(
     out.set_item("block_len", block_len)?;
     out.set_item("n_boot", n_boot)?;
     out.set_item("replicates", vec_f64_to_pyarray1(py, replicates))?;
-    Ok(out)
+    Ok(PyBlockBootstrapCiResult::from_dict(out))
 }
 
 /// Künsch (1989) Moving Block Bootstrap confidence interval for the sample mean.
 #[pyfunction]
 #[pyo3(signature = (x, block_len, n_boot = 1000, alpha = 0.05, seed = 42))]
-fn moving_block_bootstrap_mean_ci<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
+fn moving_block_bootstrap_mean_ci(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
     block_len: usize,
     n_boot: usize,
     alpha: f64,
     seed: u64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyBlockBootstrapCiResult> {
     let xh = Array1F64::extract(x)?;
     let xs = xh.as_slice()?;
     let (estimate, std_error, lower, upper, replicates) = py
@@ -4161,21 +4336,21 @@ fn moving_block_bootstrap_mean_ci<'py>(
     out.set_item("block_len", block_len)?;
     out.set_item("n_boot", n_boot)?;
     out.set_item("replicates", vec_f64_to_pyarray1(py, replicates))?;
-    Ok(out)
+    Ok(PyBlockBootstrapCiResult::from_dict(out))
 }
 
 /// Hansen (2005) Superior Predictive Ability (SPA) forecast comparison test.
 #[pyfunction]
 #[pyo3(signature = (benchmark_loss, model_losses, avg_block_len = 10.0, n_boot = 1000, studentized = true, seed = 42))]
-fn spa_test<'py>(
-    py: Python<'py>,
-    benchmark_loss: &Bound<'py, PyAny>,
-    model_losses: &Bound<'py, PyAny>,
+fn spa_test(
+    py: Python<'_>,
+    benchmark_loss: &Bound<'_, PyAny>,
+    model_losses: &Bound<'_, PyAny>,
     avg_block_len: f64,
     n_boot: usize,
     studentized: bool,
     seed: u64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PySpaTestResult> {
     let bh = Array1F64::extract(benchmark_loss)?;
     let mh = extract_design_2d(model_losses)?;
     let bs = bh.as_slice()?;
@@ -4199,21 +4374,21 @@ fn spa_test<'py>(
     out.set_item("best_model_index", res.best_model_index)?;
     out.set_item("n_obs", res.n_obs)?;
     out.set_item("n_models", res.n_models)?;
-    Ok(out)
+    Ok(PySpaTestResult::from_dict(out))
 }
 
 /// Hansen–Lunde–Nason (2011) Model Confidence Set (MCS) sequential elimination procedure.
 #[pyfunction]
 #[pyo3(signature = (losses, alpha = 0.05, avg_block_len = 10.0, n_boot = 1000, stat = "range", seed = 42))]
-fn model_confidence_set<'py>(
-    py: Python<'py>,
-    losses: &Bound<'py, PyAny>,
+fn model_confidence_set(
+    py: Python<'_>,
+    losses: &Bound<'_, PyAny>,
     alpha: f64,
     avg_block_len: f64,
     n_boot: usize,
     stat: &str,
     seed: u64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyMcsResult> {
     let lh = Array2F64::extract(losses)?;
     let lref = lh.as_mat_ref()?;
     let cfg = McsConfig {
@@ -4243,7 +4418,7 @@ fn model_confidence_set<'py>(
     out.set_item("stat", stat_str)?;
     out.set_item("n_obs", res.n_obs)?;
     out.set_item("n_models", res.n_models)?;
-    Ok(out)
+    Ok(PyMcsResult::from_dict(out))
 }
 
 /// Combinatorially Symmetric Cross-Validation (CSCV) model-selection overfitting test.
@@ -4253,16 +4428,16 @@ fn model_confidence_set<'py>(
     clippy::too_many_arguments,
     reason = "mirrors CscvConfig fields plus metric/ddof options as Python keyword arguments"
 )]
-fn cscv_overfitting_test<'py>(
-    py: Python<'py>,
-    scores: &Bound<'py, PyAny>,
+fn cscv_overfitting_test(
+    py: Python<'_>,
+    scores: &Bound<'_, PyAny>,
     n_blocks: usize,
     metric: &str,
     ddof: usize,
     max_combinations: Option<usize>,
     oos_threshold: f64,
     seed: u64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyCscvResult> {
     let sh = Array2F64::extract(scores)?;
     let sref = sh.as_mat_ref()?;
     let cfg = CscvConfig {
@@ -4311,7 +4486,7 @@ fn cscv_overfitting_test<'py>(
     out.set_item("n_models", res.n_models)?;
     out.set_item("subsampled", res.subsampled)?;
     out.set_item("oos_threshold", res.oos_threshold)?;
-    Ok(out)
+    Ok(PyCscvResult::from_dict(out))
 }
 
 // ============================================================================
@@ -8106,19 +8281,21 @@ fn fit_tbats(
 /// Seasonal naive baseline forecast `y_{T+h|T} = y_{T + ((h-1) mod period) - period}`.
 #[pyfunction]
 #[pyo3(signature = (y, period = 1, steps = 1, alpha = 0.05))]
-fn seasonal_naive_forecast<'py>(
-    py: Python<'py>,
-    y: &Bound<'py, PyAny>,
+fn seasonal_naive_forecast(
+    py: Python<'_>,
+    y: &Bound<'_, PyAny>,
     #[pyo3(from_py_with = extract_usize_no_bool_py)] period: usize,
     #[pyo3(from_py_with = extract_usize_no_bool_py)] steps: usize,
     #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyForecastResult> {
     let yh = Array1F64::extract(y)?;
     let ys = yh.as_slice()?;
     let fc = py
         .detach(|| so_tsa::seasonal_naive_forecast(ys, period, steps, alpha))
         .map_err(so_err_to_py)?;
-    forecast_result_to_dict(py, fc)
+    Ok(PyForecastResult::from_dict(forecast_result_to_dict(
+        py, fc,
+    )?))
 }
 
 /// Parallel Rayon batch panel forecaster across heterogeneous Tier-B model specifications.
@@ -9863,15 +10040,15 @@ fn fit_hawkes(
 /// Evaluate exact $O(N D^2 M)$ Hawkes recursive log-likelihood and analytic gradients.
 #[pyfunction]
 #[pyo3(signature = (times, t_end, baseline, alpha, beta, dims = None))]
-fn hawkes_log_likelihood_and_grad<'py>(
-    py: Python<'py>,
-    times: &Bound<'py, PyAny>,
+fn hawkes_log_likelihood_and_grad(
+    py: Python<'_>,
+    times: &Bound<'_, PyAny>,
     #[pyo3(from_py_with = extract_f64_no_bool_py)] t_end: f64,
-    baseline: &Bound<'py, PyAny>,
-    alpha: &Bound<'py, PyAny>,
-    beta: &Bound<'py, PyAny>,
-    dims: Option<&Bound<'py, PyAny>>,
-) -> PyResult<Bound<'py, PyDict>> {
+    baseline: &Bound<'_, PyAny>,
+    alpha: &Bound<'_, PyAny>,
+    beta: &Bound<'_, PyAny>,
+    dims: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PyHawkesEvalResult> {
     let th = extract_array1_f64_no_bool(times, "times")?;
     let ts = th.as_slice()?;
     let mu = extract_f64_scalar_or_vec(baseline, "baseline")?;
@@ -9888,29 +10065,29 @@ fn hawkes_log_likelihood_and_grad<'py>(
     out.set_item("grad_baseline", vec_f64_to_pyarray1(py, g_mu))?;
     out.set_item("grad_alpha", vec_mat_to_pyarray3(py, &g_alpha)?)?;
     out.set_item("grad_beta", vec_f64_to_pyarray1(py, g_beta))?;
-    Ok(out)
+    Ok(PyHawkesEvalResult::from_dict(out))
 }
 
 /// Simulate a $D$-variate $M$-exponential Hawkes process via exact $O(N_{\mathrm{sim}} D M)$
 /// Markov-state Ogata thinning.
 #[pyfunction]
 #[pyo3(signature = (baseline, alpha, beta, t_end, max_events = 100_000, seed = 42))]
-fn simulate_hawkes<'py>(
-    py: Python<'py>,
-    baseline: &Bound<'py, PyAny>,
-    alpha: &Bound<'py, PyAny>,
-    beta: &Bound<'py, PyAny>,
+fn simulate_hawkes(
+    py: Python<'_>,
+    baseline: &Bound<'_, PyAny>,
+    alpha: &Bound<'_, PyAny>,
+    beta: &Bound<'_, PyAny>,
     #[pyo3(from_py_with = extract_f64_no_bool_py)] t_end: f64,
     #[pyo3(from_py_with = extract_usize_no_bool_py)] max_events: usize,
     #[pyo3(from_py_with = extract_u64_no_bool_py)] seed: u64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyHawkesSimResult> {
     let mu = extract_f64_scalar_or_vec(baseline, "baseline")?;
     let a_mats = extract_hawkes_alpha(alpha)?;
     let b_vec = extract_f64_scalar_or_vec(beta, "beta")?;
     let sim = py
         .detach(|| HawkesProcess::simulate(&mu, &a_mats, &b_vec, t_end, max_events, seed))
         .map_err(so_err_to_py)?;
-    hawkes_sim_to_dict(py, sim)
+    Ok(PyHawkesSimResult::from_dict(hawkes_sim_to_dict(py, sim)?))
 }
 
 // ============================================================================
@@ -9924,6 +10101,32 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_class::<PyArimaResult>()?;
     sub.add_class::<PyGarchResult>()?;
     sub.add_class::<PyVarResult>()?;
+    // Track 5C-3 renovated frozen mapping result handles
+    sub.add_class::<PyAcfResult>()?;
+    sub.add_class::<PyTsaTestResult>()?;
+    sub.add_class::<PyUnitRootTestResult>()?;
+    sub.add_class::<PyCointTestResult>()?;
+    sub.add_class::<PyCointRegResult>()?;
+    sub.add_class::<PyArEstimateResult>()?;
+    sub.add_class::<PyDecompResult>()?;
+    sub.add_class::<PyTrendCycleResult>()?;
+    sub.add_class::<PySpectralResult>()?;
+    sub.add_class::<PyStateSpaceResult>()?;
+    sub.add_class::<PyForecastResult>()?;
+    sub.add_class::<PyEtsResult>()?;
+    sub.add_class::<PyThetaResult>()?;
+    sub.add_class::<PyVarOrderResult>()?;
+    sub.add_class::<PySvarResult>()?;
+    sub.add_class::<PyVecmResult>()?;
+    sub.add_class::<PyLocalProjectionsResult>()?;
+    sub.add_class::<PyMarkovSwitchingResult>()?;
+    sub.add_class::<PyDccGarchResult>()?;
+    sub.add_class::<PyBlockBootstrapCiResult>()?;
+    sub.add_class::<PySpaTestResult>()?;
+    sub.add_class::<PyMcsResult>()?;
+    sub.add_class::<PyCscvResult>()?;
+    sub.add_class::<PyHawkesEvalResult>()?;
+    sub.add_class::<PyHawkesSimResult>()?;
     // Wave B3 rich frozen handles
     sub.add_class::<PyIntermittentFitResult>()?;
     sub.add_class::<PyAutoCesResult>()?;

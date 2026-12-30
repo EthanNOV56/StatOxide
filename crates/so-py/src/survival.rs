@@ -44,14 +44,14 @@ use crate::numpy_bridge::{
     vec_usize_to_pyarray1, vec_vec_f64_to_pyarray2,
 };
 use crate::result_common::{
-    ParsedVcovOverride, PyReadonlyMapping, PyRichFit, PySummaryTable, compute_confint_matrix,
-    extract_array1_f64_no_bool, extract_design_2d_no_bool, extract_f64_no_bool_py,
-    extract_f64_vec_no_bool, extract_opt_f64_no_bool_py, extract_opt_usize_no_bool,
-    extract_opt_usize_no_bool_py, extract_strict_bool_py, extract_u64_no_bool_py,
-    extract_usize_no_bool_py, extract_usize_vec_no_bool, is_py_or_np_bool, mapping_contains,
-    mapping_get, mapping_getitem, mapping_items, mapping_iter, mapping_keys, mapping_len,
-    mapping_values, parse_opt_missing_policy, predictor_only_encoding, reject_bool_sequence,
-    weight_kind_label,
+    ParsedVcovOverride, PyHypothesisTestResult, PyReadonlyMapping, PyRichFit, PySummaryTable,
+    compute_confint_matrix, define_frozen_mapping_handle, extract_array1_f64_no_bool,
+    extract_design_2d_no_bool, extract_f64_no_bool_py, extract_f64_vec_no_bool,
+    extract_opt_f64_no_bool_py, extract_opt_usize_no_bool, extract_opt_usize_no_bool_py,
+    extract_strict_bool_py, extract_u64_no_bool_py, extract_usize_no_bool_py,
+    extract_usize_vec_no_bool, is_py_or_np_bool, mapping_contains, mapping_get, mapping_getitem,
+    mapping_items, mapping_iter, mapping_keys, mapping_len, mapping_values,
+    parse_opt_missing_policy, predictor_only_encoding, reject_bool_sequence, weight_kind_label,
 };
 use crate::{
     conf_int_to_dict, conf_ints_to_pylist, hypothesis_test_to_dict, parse_typed_weights,
@@ -1678,6 +1678,60 @@ impl PyReadonlyMapping for PyAftResult {
 }
 
 // ============================================================================
+// Frozen Rich Handles for Legacy Survival Endpoints (Track 5C)
+// ============================================================================
+
+define_frozen_mapping_handle!(
+    PySurvivalCurveResult,
+    name = "SurvivalCurveResult",
+    module = "statoxide.survival",
+    doc = "Frozen non-parametric survival / hazard / CIF curve handle returned by `kaplan_meier`, `nelson_aalen`, `fleming_harrington`, and `aalen_johansen`."
+);
+
+define_frozen_mapping_handle!(
+    PyLogRankTestResult,
+    name = "LogRankTestResult",
+    module = "statoxide.survival",
+    doc = "Frozen K-sample weighted log-rank test handle returned by `logrank_test`."
+);
+
+define_frozen_mapping_handle!(
+    PyCoxTimeVaryingResult,
+    name = "CoxTimeVaryingResult",
+    module = "statoxide.survival",
+    doc = "Frozen Andersen-Gill time-varying Cox regression handle returned by `fit_cox_time_varying`."
+);
+
+define_frozen_mapping_handle!(
+    PyCoxZphResult,
+    name = "CoxZphResult",
+    module = "statoxide.survival",
+    doc = "Frozen Grambsch-Therneau proportional hazards test handle returned by `cox_zph_test`."
+);
+
+define_frozen_mapping_handle!(
+    PyRoystonParmarResult,
+    name = "RoystonParmarResult",
+    module = "statoxide.survival",
+    doc = "Frozen Royston-Parmar flexible spline survival model handle returned by `fit_royston_parmar`."
+);
+
+define_frozen_mapping_handle!(
+    PyFineGrayResult,
+    name = "FineGrayResult",
+    module = "statoxide.survival",
+    doc = "Frozen Fine-Gray competing-risks subdistribution hazard handle returned by `fit_fine_gray`."
+);
+
+define_frozen_mapping_handle!(
+    PyConcordanceResult,
+    name = "ConcordanceResult",
+    module = "statoxide.survival",
+    doc =
+        "Frozen Harrell concordance index details handle returned by `concordance_index_details`."
+);
+
+// ============================================================================
 // Non-parametric Survival Estimators
 // ============================================================================
 
@@ -1701,18 +1755,18 @@ impl PyReadonlyMapping for PyAftResult {
     clippy::too_many_arguments,
     reason = "matches full Kaplan-Meier options including CI method, eval grid, RMST horizon, typed weights, and missing policy"
 )]
-fn kaplan_meier<'py>(
-    py: Python<'py>,
-    time: &Bound<'py, PyAny>,
-    event: &Bound<'py, PyAny>,
-    weights: Option<&Bound<'py, PyAny>>,
+fn kaplan_meier(
+    py: Python<'_>,
+    time: &Bound<'_, PyAny>,
+    event: &Bound<'_, PyAny>,
+    weights: Option<&Bound<'_, PyAny>>,
     alpha: f64,
     ci_method: &str,
-    eval_times: Option<&Bound<'py, PyAny>>,
+    eval_times: Option<&Bound<'_, PyAny>>,
     rmst_tau: Option<f64>,
     weight_type: Option<&str>,
     missing: Option<&str>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PySurvivalCurveResult> {
     let th = Array1F64::extract(time)?;
     let ts = th.as_slice()?;
     let ev = extract_bool_vec(event)?;
@@ -1797,7 +1851,7 @@ fn kaplan_meier<'py>(
     out.set_item("weight_kind", weight_kind_label(fit.weight_kind))?;
     out.set_item("total_weight", fit.total_weight)?;
     out.set_item("total_events", fit.total_events)?;
-    Ok(out)
+    Ok(PySurvivalCurveResult::from_dict(out))
 }
 
 /// Compute the full structured actuarial Kaplan–Meier life table across all distinct
@@ -1875,16 +1929,16 @@ fn kaplan_meier_life_table<'py>(
     clippy::too_many_arguments,
     reason = "matches Nelson-Aalen options including typed weights and missing policy"
 )]
-fn nelson_aalen<'py>(
-    py: Python<'py>,
-    time: &Bound<'py, PyAny>,
-    event: &Bound<'py, PyAny>,
-    weights: Option<&Bound<'py, PyAny>>,
+fn nelson_aalen(
+    py: Python<'_>,
+    time: &Bound<'_, PyAny>,
+    event: &Bound<'_, PyAny>,
+    weights: Option<&Bound<'_, PyAny>>,
     alpha: f64,
-    eval_times: Option<&Bound<'py, PyAny>>,
+    eval_times: Option<&Bound<'_, PyAny>>,
     weight_type: Option<&str>,
     missing: Option<&str>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PySurvivalCurveResult> {
     let th = Array1F64::extract(time)?;
     let ts = th.as_slice()?;
     let ev = extract_bool_vec(event)?;
@@ -1952,7 +2006,7 @@ fn nelson_aalen<'py>(
         },
     )?;
     out.set_item("weight_kind", weight_kind_label(fit.weight_kind))?;
-    Ok(out)
+    Ok(PySurvivalCurveResult::from_dict(out))
 }
 
 /// Fit the tie-adjusted Fleming–Harrington cumulative hazard and survival estimator.
@@ -1970,16 +2024,16 @@ fn nelson_aalen<'py>(
     clippy::too_many_arguments,
     reason = "matches Fleming-Harrington options including typed weights and missing policy"
 )]
-fn fleming_harrington<'py>(
-    py: Python<'py>,
-    time: &Bound<'py, PyAny>,
-    event: &Bound<'py, PyAny>,
-    weights: Option<&Bound<'py, PyAny>>,
+fn fleming_harrington(
+    py: Python<'_>,
+    time: &Bound<'_, PyAny>,
+    event: &Bound<'_, PyAny>,
+    weights: Option<&Bound<'_, PyAny>>,
     alpha: f64,
-    eval_times: Option<&Bound<'py, PyAny>>,
+    eval_times: Option<&Bound<'_, PyAny>>,
     weight_type: Option<&str>,
     missing: Option<&str>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PySurvivalCurveResult> {
     let th = Array1F64::extract(time)?;
     let ts = th.as_slice()?;
     let ev = extract_bool_vec(event)?;
@@ -2044,7 +2098,7 @@ fn fleming_harrington<'py>(
         },
     )?;
     out.set_item("weight_kind", weight_kind_label(fit.weight_kind))?;
-    Ok(out)
+    Ok(PySurvivalCurveResult::from_dict(out))
 }
 
 // ============================================================================
@@ -2067,16 +2121,16 @@ fn fleming_harrington<'py>(
     clippy::too_many_arguments,
     reason = "matches K-sample stratified weighted log-rank and Fleming-Harrington G(rho, gamma) surface"
 )]
-fn logrank_test<'py>(
-    py: Python<'py>,
-    time: &Bound<'py, PyAny>,
-    event: &Bound<'py, PyAny>,
-    groups: &Bound<'py, PyAny>,
+fn logrank_test(
+    py: Python<'_>,
+    time: &Bound<'_, PyAny>,
+    event: &Bound<'_, PyAny>,
+    groups: &Bound<'_, PyAny>,
     weight: &str,
     rho: f64,
     gamma: f64,
-    strata: Option<&Bound<'py, PyAny>>,
-) -> PyResult<Bound<'py, PyDict>> {
+    strata: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PyLogRankTestResult> {
     let th = Array1F64::extract(time)?;
     let ts = th.as_slice()?;
     let ev = extract_bool_vec(event)?;
@@ -2108,7 +2162,7 @@ fn logrank_test<'py>(
     out.set_item("covariance", mat_to_pyarray2(py, res.covariance.as_ref())?)?;
     out.set_item("n_strata", res.n_strata)?;
     out.set_item("test", hypothesis_test_to_dict(py, res.test)?)?;
-    Ok(out)
+    Ok(PyLogRankTestResult::from_dict(out))
 }
 
 /// Perform Tarone's (1975) 1-df ordered weighted log-rank trend test across $K \ge 2$ groups.
@@ -2127,17 +2181,17 @@ fn logrank_test<'py>(
     clippy::too_many_arguments,
     reason = "matches Tarone ordered weighted log-rank trend test with optional scores, strata, and G(rho, gamma) weights"
 )]
-fn logrank_trend_test<'py>(
-    py: Python<'py>,
-    durations: &Bound<'py, PyAny>,
-    events: &Bound<'py, PyAny>,
-    groups: &Bound<'py, PyAny>,
-    scores: Option<&Bound<'py, PyAny>>,
-    strata: Option<&Bound<'py, PyAny>>,
+fn logrank_trend_test(
+    py: Python<'_>,
+    durations: &Bound<'_, PyAny>,
+    events: &Bound<'_, PyAny>,
+    groups: &Bound<'_, PyAny>,
+    scores: Option<&Bound<'_, PyAny>>,
+    strata: Option<&Bound<'_, PyAny>>,
     weight: &str,
     rho: f64,
     gamma: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyHypothesisTestResult> {
     let dh = Array1F64::extract(durations)?;
     let ds = dh.as_slice()?;
     let ev = extract_bool_vec(events)?;
@@ -2161,7 +2215,7 @@ fn logrank_trend_test<'py>(
             so_survival::logrank_trend_test(ds, &ev, &grps, ss, strata_vec.as_deref(), w_scheme)
         })
         .map_err(so_err_to_py)?;
-    hypothesis_test_to_dict(py, ht)
+    Ok(PyHypothesisTestResult::new(ht))
 }
 
 // ============================================================================
@@ -2426,16 +2480,16 @@ fn fit_cox_ph_formula(
     clippy::too_many_arguments,
     reason = "matches full Andersen-Gill time-varying Cox configuration surface"
 )]
-fn fit_cox_time_varying<'py>(
-    py: Python<'py>,
-    start: &Bound<'py, PyAny>,
-    stop: &Bound<'py, PyAny>,
-    event: &Bound<'py, PyAny>,
-    x: &Bound<'py, PyAny>,
+fn fit_cox_time_varying(
+    py: Python<'_>,
+    start: &Bound<'_, PyAny>,
+    stop: &Bound<'_, PyAny>,
+    event: &Bound<'_, PyAny>,
+    x: &Bound<'_, PyAny>,
     ties: &str,
-    strata: Option<&Bound<'py, PyAny>>,
-    weights: Option<&Bound<'py, PyAny>>,
-    clusters: Option<&Bound<'py, PyAny>>,
+    strata: Option<&Bound<'_, PyAny>>,
+    weights: Option<&Bound<'_, PyAny>>,
+    clusters: Option<&Bound<'_, PyAny>>,
     #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha: f64,
     l1_ratio: f64,
     penalizer: f64,
@@ -2445,7 +2499,7 @@ fn fit_cox_time_varying<'py>(
     feature_names: Option<Vec<String>>,
     weight_type: Option<&str>,
     missing: Option<&str>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyCoxTimeVaryingResult> {
     let sh = Array1F64::extract(start)?;
     let ss = sh.as_slice()?;
     let eh = Array1F64::extract(stop)?;
@@ -2474,7 +2528,9 @@ fn fit_cox_time_varying<'py>(
         .detach(|| CoxTimeVarying::fit(xref, ss, es, &ev, id_vec.as_deref(), &cfg))
         .map_err(so_err_to_py)?;
 
-    cox_tv_fit_to_dict(py, fit)
+    Ok(PyCoxTimeVaryingResult::from_dict(cox_tv_fit_to_dict(
+        py, fit,
+    )?))
 }
 
 /// Run the Grambsch–Therneau (1994) proportional hazards assumption test (`cox.zph`).
@@ -2496,20 +2552,20 @@ fn fit_cox_time_varying<'py>(
     clippy::too_many_arguments,
     reason = "matches Grambsch-Therneau cox_zph_test surface with tie/strata/transform/typed weights/missing options"
 )]
-fn cox_zph_test<'py>(
-    py: Python<'py>,
-    time: &Bound<'py, PyAny>,
-    event: &Bound<'py, PyAny>,
-    x: &Bound<'py, PyAny>,
-    coef: Option<&Bound<'py, PyAny>>,
+fn cox_zph_test(
+    py: Python<'_>,
+    time: &Bound<'_, PyAny>,
+    event: &Bound<'_, PyAny>,
+    x: &Bound<'_, PyAny>,
+    coef: Option<&Bound<'_, PyAny>>,
     ties: &str,
     transform: &str,
-    strata: Option<&Bound<'py, PyAny>>,
-    weights: Option<&Bound<'py, PyAny>>,
+    strata: Option<&Bound<'_, PyAny>>,
+    weights: Option<&Bound<'_, PyAny>>,
     feature_names: Option<Vec<String>>,
     weight_type: Option<&str>,
     missing: Option<&str>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyCoxZphResult> {
     let th = Array1F64::extract(time)?;
     let ts = th.as_slice()?;
     let ev = extract_bool_vec(event)?;
@@ -2574,7 +2630,7 @@ fn cox_zph_test<'py>(
     out.set_item("global_p_value", res.global_test.p_value)?;
     out.set_item("global_test", hypothesis_test_to_dict(py, res.global_test)?)?;
     out.set_item("covariates", covs)?;
-    Ok(out)
+    Ok(PyCoxZphResult::from_dict(out))
 }
 
 // ============================================================================
@@ -2867,18 +2923,18 @@ fn fit_aft_formula(
     clippy::too_many_arguments,
     reason = "matches RoystonParmarConfig + optional prediction evaluation surface"
 )]
-fn fit_royston_parmar<'py>(
-    py: Python<'py>,
-    time: &Bound<'py, PyAny>,
-    event: &Bound<'py, PyAny>,
-    x: &Bound<'py, PyAny>,
+fn fit_royston_parmar(
+    py: Python<'_>,
+    time: &Bound<'_, PyAny>,
+    event: &Bound<'_, PyAny>,
+    x: &Bound<'_, PyAny>,
     df: usize,
     scale: &str,
     alpha: f64,
     feature_names: Option<Vec<String>>,
-    predict_x: Option<&Bound<'py, PyAny>>,
-    predict_times: Option<&Bound<'py, PyAny>>,
-) -> PyResult<Bound<'py, PyDict>> {
+    predict_x: Option<&Bound<'_, PyAny>>,
+    predict_times: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PyRoystonParmarResult> {
     let th = Array1F64::extract(time)?;
     let ts = th.as_slice()?;
     let ev = extract_bool_vec(event)?;
@@ -2957,7 +3013,7 @@ fn fit_royston_parmar<'py>(
         Some(m) => out.set_item("predicted_hazard", mat_to_pyarray2(py, m.as_ref())?)?,
         None => out.set_item("predicted_hazard", py.None())?,
     }
-    Ok(out)
+    Ok(PyRoystonParmarResult::from_dict(out))
 }
 
 // ============================================================================
@@ -2968,14 +3024,14 @@ fn fit_royston_parmar<'py>(
 /// for `event_of_interest >= 1` (`0` denotes right-censoring).
 #[pyfunction]
 #[pyo3(signature = (time, event, event_of_interest = 1, alpha = 0.05, eval_times = None))]
-fn aalen_johansen<'py>(
-    py: Python<'py>,
-    time: &Bound<'py, PyAny>,
-    event: &Bound<'py, PyAny>,
+fn aalen_johansen(
+    py: Python<'_>,
+    time: &Bound<'_, PyAny>,
+    event: &Bound<'_, PyAny>,
     event_of_interest: usize,
     alpha: f64,
-    eval_times: Option<&Bound<'py, PyAny>>,
-) -> PyResult<Bound<'py, PyDict>> {
+    eval_times: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PySurvivalCurveResult> {
     let th = Array1F64::extract(time)?;
     let ts = th.as_slice()?;
     let ev = extract_usize_vec(event)?;
@@ -3024,7 +3080,7 @@ fn aalen_johansen<'py>(
     }
     out.set_item("alpha", fit.alpha)?;
     out.set_item("n_obs", fit.n_obs)?;
-    Ok(out)
+    Ok(PySurvivalCurveResult::from_dict(out))
 }
 
 /// Fit a Fine & Gray (1999) proportional subdistribution hazard competing-risks model.
@@ -3047,11 +3103,11 @@ fn aalen_johansen<'py>(
     clippy::too_many_arguments,
     reason = "matches FineGrayConfig + optional CIF prediction surface"
 )]
-fn fit_fine_gray<'py>(
-    py: Python<'py>,
-    time: &Bound<'py, PyAny>,
-    event: &Bound<'py, PyAny>,
-    x: &Bound<'py, PyAny>,
+fn fit_fine_gray(
+    py: Python<'_>,
+    time: &Bound<'_, PyAny>,
+    event: &Bound<'_, PyAny>,
+    x: &Bound<'_, PyAny>,
     event_of_interest: usize,
     alpha: f64,
     penalizer: f64,
@@ -3059,9 +3115,9 @@ fn fit_fine_gray<'py>(
     max_iter: usize,
     tol: f64,
     feature_names: Option<Vec<String>>,
-    predict_x: Option<&Bound<'py, PyAny>>,
-    predict_times: Option<&Bound<'py, PyAny>>,
-) -> PyResult<Bound<'py, PyDict>> {
+    predict_x: Option<&Bound<'_, PyAny>>,
+    predict_times: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PyFineGrayResult> {
     let th = Array1F64::extract(time)?;
     let ts = th.as_slice()?;
     let ev = extract_usize_vec(event)?;
@@ -3158,7 +3214,7 @@ fn fit_fine_gray<'py>(
         Some(m) => out.set_item("predicted_cif", mat_to_pyarray2(py, m.as_ref())?)?,
         None => out.set_item("predicted_cif", py.None())?,
     }
-    Ok(out)
+    Ok(PyFineGrayResult::from_dict(out))
 }
 
 // ============================================================================
@@ -3197,12 +3253,12 @@ fn concordance_index(
 /// (higher = higher hazard / shorter survival).
 #[pyfunction]
 #[pyo3(signature = (time, event, predicted_scores))]
-fn concordance_index_details<'py>(
-    py: Python<'py>,
-    time: &Bound<'py, PyAny>,
-    event: &Bound<'py, PyAny>,
-    predicted_scores: &Bound<'py, PyAny>,
-) -> PyResult<Bound<'py, PyDict>> {
+fn concordance_index_details(
+    py: Python<'_>,
+    time: &Bound<'_, PyAny>,
+    event: &Bound<'_, PyAny>,
+    predicted_scores: &Bound<'_, PyAny>,
+) -> PyResult<PyConcordanceResult> {
     let th = Array1F64::extract(time)?;
     let ts = th.as_slice()?;
     let ev = extract_bool_vec(event)?;
@@ -3218,7 +3274,7 @@ fn concordance_index_details<'py>(
     out.set_item("discordant", res.discordant)?;
     out.set_item("tied_risk", res.tied_risk)?;
     out.set_item("comparable", res.comparable)?;
-    Ok(out)
+    Ok(PyConcordanceResult::from_dict(out))
 }
 
 /// Compute Uno et al. (2011) IPCW-weighted concordance index
@@ -7089,6 +7145,14 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_class::<PyMultiStateCoxResult>()?;
     sub.add_class::<PyRecurrentEventResult>()?;
     sub.add_class::<PyMcfResult>()?;
+    // Track 5C: Frozen rich handles for legacy survival endpoints
+    sub.add_class::<PySurvivalCurveResult>()?;
+    sub.add_class::<PyLogRankTestResult>()?;
+    sub.add_class::<PyCoxTimeVaryingResult>()?;
+    sub.add_class::<PyCoxZphResult>()?;
+    sub.add_class::<PyRoystonParmarResult>()?;
+    sub.add_class::<PyFineGrayResult>()?;
+    sub.add_class::<PyConcordanceResult>()?;
     // Non-parametric estimators & K-sample tests
     sub.add_function(wrap_pyfunction!(kaplan_meier, &sub)?)?;
     sub.add_function(wrap_pyfunction!(kaplan_meier_life_table, &sub)?)?;

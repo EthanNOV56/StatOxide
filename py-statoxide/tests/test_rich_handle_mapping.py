@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -974,6 +976,261 @@ def test_track4_slice_4c_stats_rich_handles_readonly_mapping() -> None:
     c_bb = (pts_b[:, None] - pts_b[None, :]) ** 2
     _assert_readonly_mapping_contract(so.stats.sinkhorn_ot(a_w, b_w, c_ab, reg=0.1))
     _assert_readonly_mapping_contract(so.stats.sinkhorn_divergence(a_w, b_w, c_ab, c_aa, c_bb, reg=0.1))
+
+
+_TRACK5_5C_RENOVATED_HANDLES: tuple[tuple[str, str], ...] = (
+    # Root `statoxide` (2)
+    ("statoxide", "HypothesisTestResult"),
+    ("statoxide", "TableSummaryResult"),
+    # `bayes` (13)
+    ("bayes", "BayesFactorResult"),
+    ("bayes", "BayesFitResult"),
+    ("bayes", "BhCalibrationResult"),
+    ("bayes", "GpObjectiveGradResult"),
+    ("bayes", "LooPitResult"),
+    ("bayes", "MarginalLaplaceEvalResult"),
+    ("bayes", "MarginalLaplaceResult"),
+    ("bayes", "ModelComparisonResult"),
+    ("bayes", "PsisLooResult"),
+    ("bayes", "PsisSmoothResult"),
+    ("bayes", "SavageDickeyResult"),
+    ("bayes", "SbcResult"),
+    ("bayes", "WaicResult"),
+    # `causal` (15)
+    ("causal", "BenchmarkConfounderResult"),
+    ("causal", "BlpTestResult"),
+    ("causal", "CausalEffectResult"),
+    ("causal", "CiTestResult"),
+    ("causal", "CinelliHazlettResult"),
+    ("causal", "CovariateBalanceResult"),
+    ("causal", "DmlResult"),
+    ("causal", "DmlSensitivityResult"),
+    ("causal", "EValueResult"),
+    ("causal", "GatesTestResult"),
+    ("causal", "MatchingResult"),
+    ("causal", "MultiplierBootstrapResult"),
+    ("causal", "OverlapMaskResult"),
+    ("causal", "RefutationResult"),
+    ("causal", "UpliftRateResult"),
+    # `dist` (4)
+    ("dist", "BijectorForwardResult"),
+    ("dist", "ContinuousEvalResult"),
+    ("dist", "DiscreteEvalResult"),
+    ("dist", "MultivariateEvalResult"),
+    # `formula` (2)
+    ("formula", "ContrastMatrixResult"),
+    ("formula", "MultiFormulaResult"),
+    # `infer` (1)
+    ("infer", "HacMeanTestResult"),
+    # `linalg` (5)
+    ("linalg", "CholeskyJitterResult"),
+    ("linalg", "EquilibratedQrResult"),
+    ("linalg", "HdfeDemeanResult"),
+    ("linalg", "QrLsResult"),
+    ("linalg", "SvdResult"),
+    # `multivar` (16)
+    ("multivar", "CcaResult"),
+    ("multivar", "CopulaResult"),
+    ("multivar", "DiscriminantResult"),
+    ("multivar", "EvtFitResult"),
+    ("multivar", "FactorResult"),
+    ("multivar", "FastIcaResult"),
+    ("multivar", "GmmResult"),
+    ("multivar", "GraphicalLassoResult"),
+    ("multivar", "HotellingResult"),
+    ("multivar", "ManovaResult"),
+    ("multivar", "MeanResidualLifeResult"),
+    ("multivar", "MultivarTestResult"),
+    ("multivar", "PcaVariantResult"),
+    ("multivar", "PlsResult"),
+    ("multivar", "ShrinkageCovResult"),
+    ("multivar", "TailIndexResult"),
+    # `optim` (8)
+    ("optim", "ElasticNetCdResult"),
+    ("optim", "ElasticNetPathResult"),
+    ("optim", "LogBarrierQpResult"),
+    ("optim", "LpResult"),
+    ("optim", "OptimResult"),
+    ("optim", "QpResult"),
+    ("optim", "QuantileLpResult"),
+    ("optim", "WoodburyAdmmQpResult"),
+    # `panel` (11)
+    ("panel", "CallawaySantAnnaResult"),
+    ("panel", "DynamicPanelGmmResult"),
+    ("panel", "EventStudyResult"),
+    ("panel", "FamaMacBethResult"),
+    ("panel", "HonestDidResult"),
+    ("panel", "PanelLinearResult"),
+    ("panel", "RandomEffectsResult"),
+    ("panel", "RddDensityTestResult"),
+    ("panel", "RddResult"),
+    ("panel", "SyntheticControlResult"),
+    ("panel", "SystemRegressionResult"),
+    # `reg` (22)
+    ("reg", "AnovaLmResult"),
+    ("reg", "BetaRegResult"),
+    ("reg", "BinaryChoiceResult"),
+    ("reg", "CountModelResult"),
+    ("reg", "Cr2VcovResult"),
+    ("reg", "DebiasedLassoResult"),
+    ("reg", "DeltaMethodResult"),
+    ("reg", "DiagnosticTestResult"),
+    ("reg", "DiscreteChoiceResult"),
+    ("reg", "DynamicOlsResult"),
+    ("reg", "ElasticNetResult"),
+    ("reg", "GamFormulaResult"),
+    ("reg", "GeeResult"),
+    ("reg", "GlsarResult"),
+    ("reg", "InfluenceDiagnosticsResult"),
+    ("reg", "NonparametricRegResult"),
+    ("reg", "QuantRegResult"),
+    ("reg", "RestrictedLsResult"),
+    ("reg", "RidgeResult"),
+    ("reg", "RlmResult"),
+    ("reg", "SelectionModelResult"),
+    ("reg", "WildBootstrapResult"),
+    # `stats` (23)
+    ("stats", "AndersonKsampResult"),
+    ("stats", "ApsResult"),
+    ("stats", "BootstrapResult"),
+    ("stats", "Chi2ContingencyResult"),
+    ("stats", "ConfIntResult"),
+    ("stats", "ConformalIntervalsResult"),
+    ("stats", "CupedResult"),
+    ("stats", "DescribeResult"),
+    ("stats", "DunnettTestResult"),
+    ("stats", "EcdfResult"),
+    ("stats", "JackknifeResult"),
+    ("stats", "KappaResult"),
+    ("stats", "KdeResult"),
+    ("stats", "LogRankSampleSizeResult"),
+    ("stats", "MetaAnalysisResult"),
+    ("stats", "MsprtResult"),
+    ("stats", "MultipleTestingResult"),
+    ("stats", "OddsRatioResult"),
+    ("stats", "Ols1dResult"),
+    ("stats", "PowerTransformResult"),
+    ("stats", "RatioMetricResult"),
+    ("stats", "RelativeRiskResult"),
+    ("stats", "TostResult"),
+    # `survival` (7)
+    ("survival", "ConcordanceResult"),
+    ("survival", "CoxTimeVaryingResult"),
+    ("survival", "CoxZphResult"),
+    ("survival", "FineGrayResult"),
+    ("survival", "LogRankTestResult"),
+    ("survival", "RoystonParmarResult"),
+    ("survival", "SurvivalCurveResult"),
+    # `tsa` (25)
+    ("tsa", "AcfResult"),
+    ("tsa", "ArEstimateResult"),
+    ("tsa", "BlockBootstrapCiResult"),
+    ("tsa", "CointRegResult"),
+    ("tsa", "CointTestResult"),
+    ("tsa", "CscvResult"),
+    ("tsa", "DccGarchResult"),
+    ("tsa", "DecompResult"),
+    ("tsa", "EtsResult"),
+    ("tsa", "ForecastResult"),
+    ("tsa", "HawkesEvalResult"),
+    ("tsa", "HawkesSimResult"),
+    ("tsa", "LocalProjectionsResult"),
+    ("tsa", "MarkovSwitchingResult"),
+    ("tsa", "McsResult"),
+    ("tsa", "SpaTestResult"),
+    ("tsa", "SpectralResult"),
+    ("tsa", "StateSpaceResult"),
+    ("tsa", "SvarResult"),
+    ("tsa", "ThetaResult"),
+    ("tsa", "TrendCycleResult"),
+    ("tsa", "TsaTestResult"),
+    ("tsa", "UnitRootTestResult"),
+    ("tsa", "VarOrderResult"),
+    ("tsa", "VecmResult"),
+)
+
+
+def test_track5_5c_all_154_renovated_handles_mapping_and_spot_checks() -> None:
+    """Verify all 154 Track 5C renovated handles are registered `Mapping` subclasses + live checks."""
+    assert len(_TRACK5_5C_RENOVATED_HANDLES) == 154
+    for mod_name, cls_name in _TRACK5_5C_RENOVATED_HANDLES:
+        target = so if mod_name == "statoxide" else getattr(so, mod_name)
+        cls = getattr(target, cls_name)
+        assert issubclass(cls, Mapping), f"{mod_name}.{cls_name} is not registered with Mapping"
+        assert not issubclass(cls, dict), f"{mod_name}.{cls_name} must be frozen, not a dict"
+
+    rng = np.random.default_rng(202651)
+    x = rng.normal(loc=2.0, scale=1.0, size=40)
+    y = 1.0 + 0.8 * x + rng.normal(scale=0.5, size=40)
+
+    # Root HypothesisTestResult & TableSummaryResult
+    tt = so.stats.t_test_1samp(x, popmean=0.0)
+    assert isinstance(tt, so.HypothesisTestResult)
+    _assert_readonly_mapping_contract(tt)
+    assert tt.reject(0.05) is True
+    assert tt.p_value == tt["p_value"]
+
+    ts = so.ingest_table_summary({"x": x, "y": y})
+    assert isinstance(ts, so.TableSummaryResult)
+    _assert_readonly_mapping_contract(ts)
+
+    # Trailing-`_` keyword / Mapping-method attribute fallback (`lambda_`, `values_`)
+    bc = so.stats.boxcox_transform(np.exp(0.2 * x))
+    assert isinstance(bc, so.stats.PowerTransformResult)
+    _assert_readonly_mapping_contract(bc)
+    assert bc.lambda_ == bc["lambda"]
+
+    ec = so.stats.ecdf(x)
+    assert isinstance(ec, so.stats.EcdfResult)
+    _assert_readonly_mapping_contract(ec)
+    np.testing.assert_array_equal(ec.values_, ec["values"])
+
+    # Representative live handle checks across remaining renovated submodules
+    _assert_readonly_mapping_contract(so.stats.describe(x))
+    _assert_readonly_mapping_contract(so.reg.fit_ridge(np.column_stack([np.ones(40), x]), y, lam=1.0))
+    _assert_readonly_mapping_contract(so.survival.kaplan_meier(np.abs(x) + 0.1, np.ones(40)))
+    _assert_readonly_mapping_contract(so.infer.hac_mean_test(x))
+    _assert_readonly_mapping_contract(so.tsa.acf(x, nlags=5))
+    _assert_readonly_mapping_contract(so.multivar.ledoit_wolf_cov(np.column_stack([x, y])))
+    _assert_readonly_mapping_contract(so.formula.parse_multi("y ~ x1 + x2"))
+    _assert_readonly_mapping_contract(so.linalg.svd(np.column_stack([x, y])))
+    _assert_readonly_mapping_contract(so.dist.eval_continuous("normal", {"mu": 0.0, "sigma": 1.0}, x[:5]))
+    _assert_readonly_mapping_contract(so.optim.solve_lp(np.array([-1.0, -2.0]), np.array([[1.0, 1.0]]), np.array([4.0])))
+    _assert_readonly_mapping_contract(so.causal.e_value(2.5))
+    _assert_readonly_mapping_contract(so.bayes.bayes_factor(-10.0, -12.0))
+
+
+def test_track5_5c_zero_legacy_pydict_pyfunctions_guard() -> None:
+    """Permanent ratchet: 0 fixed-schema `PyDict`-returning `#[pyfunction]`s in `crates/so-py/src`."""
+    so_py_src = Path(__file__).resolve().parents[2] / "crates" / "so-py" / "src"
+    allowed_dynamic_dicts = {("post.rs", "datagrid")}
+    found: set[tuple[str, str]] = set()
+
+    for rs_path in sorted(so_py_src.glob("*.rs")):
+        lines = rs_path.read_text(encoding="utf-8").splitlines()
+        for idx, line in enumerate(lines):
+            if not line.strip().startswith("#[pyfunction"):
+                continue
+            sig_parts: list[str] = []
+            fn_name: str | None = None
+            for j in range(idx, min(idx + 60, len(lines))):
+                sig_parts.append(lines[j].strip())
+                m = re.search(r"\bfn\s+([A-Za-z0-9_]+)", lines[j])
+                if m and fn_name is None:
+                    fn_name = m.group(1)
+                if "{" in lines[j] and fn_name is not None:
+                    break
+            sig = " ".join(sig_parts)
+            ret_m = re.search(r"->\s*(.+?)\s*\{", sig)
+            if fn_name is not None and ret_m is not None and "PyDict" in ret_m.group(1):
+                found.add((rs_path.name, fn_name))
+
+    unexpected = sorted(found - allowed_dynamic_dicts)
+    assert not unexpected, (
+        f"Unexpected legacy PyDict-returning #[pyfunction] endpoints in crates/so-py/src/: "
+        f"{unexpected}. Wrap fixed-schema outputs in a frozen Mapping rich handle."
+    )
+    assert found == allowed_dynamic_dicts
 
 
 

@@ -9,7 +9,7 @@
 #   surface (2) -> public Rust umbrella (`statoxide`) and thin Python extension (`so-py`)
 # Dependency edges must be acyclic (including within the same tier) and monotonic:
 # rank(crate) >= rank(dependency).
-no_build_rs = ["so-core", "so-special", "so-linalg", "so-autodiff", "so-optim", "so-dist", "so-formula", "so-infer", "so-r2", "so-bench"]
+no_build_rs = ["so-core", "so-special", "so-linalg", "so-autodiff", "so-optim", "so-dist", "so-formula", "so-infer", "so-r2", "so-wasm", "so-bench"]
 zero_workspace_deps = ["so-core", "so-special"]
 
 # Independent sibling crates must not depend on each other in either direction.
@@ -18,7 +18,7 @@ zero_workspace_deps = ["so-core", "so-special"]
 # benchmark harness mutually independent siblings.
 # Orthogonal domain crates will be added here as later waves land.
 independent_siblings = [
-    ["statoxide", "so-py", "so-r2", "so-bench"],
+    ["statoxide", "so-py", "so-r2", "so-wasm", "so-bench"],
     ["so-stats", "so-reg"],
     ["so-panel", "so-tsa"],
     ["so-causal", "so-survival", "so-multivar", "so-bayes", "so-survey", "so-spatial"],
@@ -47,6 +47,7 @@ so-spatial = "domain"
 statoxide = "surface"
 so-py = "surface"
 so-r2 = "surface"
+so-wasm = "surface"
 so-bench = "surface"
 
 [architecture.heavy_deps]
@@ -65,6 +66,7 @@ arborsum-core = ["so-learners"]
 arborsum-gbdt = ["so-learners"]
 arborsum-forest = ["so-learners"]
 arborsum-shap = ["so-learners"]
+wasm-bindgen = ["so-wasm"]
 
 [unsafe_audit]
 forbid_crates = [
@@ -89,6 +91,7 @@ forbid_crates = [
     "crates/so-spatial/src/lib.rs",
     "crates/statoxide/src/lib.rs",
     "crates/so-r2/src/lib.rs",
+    "crates/so-wasm/src/lib.rs",
     "crates/so-bench/src/main.rs",
 ]
 
@@ -130,5 +133,6 @@ crates = [
     "crates/statoxide/src/lib.rs",
     "crates/so-py/src/lib.rs",
     "crates/so-r2/src/lib.rs",
+    "crates/so-wasm/src/lib.rs",
     "crates/so-bench/src/main.rs",
 ]

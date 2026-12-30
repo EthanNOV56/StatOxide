@@ -57,6 +57,11 @@ def _registered_pyclasses(path: Path) -> set[str]:
             src,
         ):
             public_by_rust[rust_type] = public_name
+        for rust_type, public_name in re.findall(
+            r'define_frozen_mapping_handle!\(\s*(\w+)\s*,\s*name\s*=\s*"([^"]+)"',
+            src,
+        ):
+            public_by_rust[rust_type] = public_name
     assert rust_types <= public_by_rust.keys(), (
         f"unmapped PyClass registrations in {path.name}: {rust_types - public_by_rust.keys()}"
     )
@@ -169,8 +174,10 @@ def test_three_place_surface_sync() -> None:
     assert len(pyi_all_list) == len(pyi_all), "duplicate entries in __init__.pyi __all__"
     assert pyi_all == init_all
     assert init_all == {
+        "HypothesisTestResult",
         "StatOxideError",
         "SummaryTable",
+        "TableSummaryResult",
         "etable",
         "version",
         "ingest_table_summary",
@@ -227,11 +234,23 @@ def test_infer_class_member_and_text_signature_parity() -> None:
     for cls_name, expected_members in stub_classes.items():
         cls = getattr(so.infer, cls_name)
         runtime_members = {name for name in dir(cls) if not name.startswith("_")}
-        assert runtime_members == expected_members, (
-            f"statoxide.infer.{cls_name} runtime vs infer.pyi member mismatch: "
-            f"extra={runtime_members - expected_members}, "
-            f"missing={expected_members - runtime_members}"
-        )
+        if cls_name == "HacMeanTestResult":
+            # Backed by `define_frozen_mapping_handle!` (__getattr__ + __dir__): verify class
+            # mapping methods and full instance `__dir__` parity against `infer.pyi`.
+            assert runtime_members <= expected_members
+            sample_inst = so.infer.hac_mean_test(np.array([1.0, 2.0, 3.0, 4.0]))
+            inst_members = {name for name in dir(sample_inst) if not name.startswith("_")}
+            assert inst_members == expected_members, (
+                f"statoxide.infer.{cls_name} instance __dir__ vs infer.pyi mismatch: "
+                f"extra={inst_members - expected_members}, "
+                f"missing={expected_members - inst_members}"
+            )
+        else:
+            assert runtime_members == expected_members, (
+                f"statoxide.infer.{cls_name} runtime vs infer.pyi member mismatch: "
+                f"extra={runtime_members - expected_members}, "
+                f"missing={expected_members - runtime_members}"
+            )
 
     # Every callable method on the primary handle classes and every module function must expose
     # an inspectable `__text_signature__`.
