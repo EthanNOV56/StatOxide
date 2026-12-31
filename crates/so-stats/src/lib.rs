@@ -67,17 +67,18 @@ pub use conformal::{
     split_conformal_regression, weighted_conformal_regression,
 };
 pub use correlation::{
-    KendallVariant, Ols1dResult, corr_matrix, cov_matrix, covariance, distance_correlation,
-    distance_correlation_u, hsic, kendall_tau, ols_1d, partial_correlation, pearson_corr,
-    pearson_r, spearman_corr, spearman_r, wls_1d,
+    KendallVariant, Ols1dResult, SpearmanNanScratch, corr_matrix, cov_matrix, covariance,
+    distance_correlation, distance_correlation_u, hsic, kendall_tau, ols_1d, partial_correlation,
+    pearson_corr, pearson_corr_nan, pearson_r, spearman_corr, spearman_corr_from_ranks,
+    spearman_corr_matrix, spearman_corr_nan, spearman_corr_nan_into, spearman_r, wls_1d,
 };
 pub use descriptive::{
     DescribeSummary, QuantileMethod, TieMethod, WeightedStatsConfig, WelfordAccumulator, describe,
     ecdf, huber_location, iqr, kurtosis, mad, mean, mean_abs_dev, mean_estimate, mean_generated,
     median, qn_scale, quantile, quantile_sorted, quantiles, r2_oos, rank_data, rank_data_into,
-    rank_gauss, residual_mean_estimate, residual_mean_table, skewness, sn_scale, std_dev,
-    trimmed_mean, variance, weighted_mean, weighted_variance, weighted_zscore, winsorize,
-    winsorize_bounds, zscore,
+    rank_from_sorted_indices_into, rank_gauss, residual_mean_estimate, residual_mean_table,
+    skewness, sn_scale, std_dev, trimmed_mean, variance, weighted_mean, weighted_variance,
+    weighted_zscore, winsorize, winsorize_bounds, zscore,
 };
 pub use doe::{
     CcdAlpha, CcdKind, CcdResult, DesignModel, FractionalFactorialResult, OptimalDesignConfig,
@@ -112,7 +113,8 @@ pub use mice::{
     MiceResult, MiceTrace, PmmMatchType, RfDonorNode, VisitSequence,
 };
 pub use multiple_testing::{
-    MultipleTestingMethod, MultipleTestingResult, adjust_pvalues, romano_wolf_stepdown,
+    MultipleTestingMethod, MultipleTestingResult, adjust_pvalues, adjust_pvalues_dd,
+    romano_wolf_stepdown,
 };
 pub use nonparametric::{
     ContingencyResult, WilcoxonZeroMethod, binomial_test, brunner_munzel, chi2_contingency,

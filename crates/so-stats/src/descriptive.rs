@@ -2,6 +2,7 @@
 //! robust location/scale estimators (MAD, Huber, Rousseeuw–Croux $S_n$/$Q_n$),
 //! tie-aware ranking, and empirical CDFs.
 
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::f64::consts::SQRT_2;
 
@@ -217,12 +218,447 @@ pub(crate) fn symmetric_p_value(cdf: f64, sf: f64, sf_abs: f64, alt: Alternative
     }
 }
 
-/// Clone and sort a validated non-empty finite slice ascending using `f64::total_cmp`.
+/// Packed order-preserving 64-bit sort key and original index for cache-friendly sorting
+/// and pass-skipping LSD radix sort.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct RadixKeyIdx {
+    key: u64,
+    idx: u32,
+}
+
+/// Reusable thread-local scratch buffers for medium/large 64-bit LSD radix sorts
+/// (eliminating steady-state heap allocations inside hot `rank_data_into` / `sorted_finite` loops).
+struct RadixScratch {
+    pairs_a: Vec<RadixKeyIdx>,
+    pairs_b: Vec<RadixKeyIdx>,
+    keys_a: Vec<u64>,
+    keys_b: Vec<u64>,
+    hist11: Vec<[u32; 2048]>,
+}
+
+impl RadixScratch {
+    fn new() -> Self {
+        Self {
+            pairs_a: Vec::new(),
+            pairs_b: Vec::new(),
+            keys_a: Vec::new(),
+            keys_b: Vec::new(),
+            hist11: Vec::new(),
+        }
+    }
+
+    fn prepare_hist11(&mut self) {
+        if self.hist11.len() < 6 {
+            self.hist11.resize(6, [0_u32; 2048]);
+        } else {
+            for h in &mut self.hist11[..6] {
+                h.fill(0);
+            }
+        }
+    }
+}
+
+/// Cap on retained thread-local scratch length so one-off huge inputs do not pin large memory.
+const RADIX_SCRATCH_RETAIN_CAP: usize = 65_536;
+
+thread_local! {
+    static RADIX_SCRATCH: RefCell<RadixScratch> = RefCell::new(RadixScratch::new());
+}
+
+/// Branchless bijection from finite `f64` to order-preserving `u64` matching `f64::total_cmp`
+/// (distinguishing `-0.0 < +0.0`).
+#[inline(always)]
+fn f64_to_sortable_u64_total(v: f64) -> u64 {
+    let bits = v.to_bits();
+    let sign_mask = ((bits as i64) >> 63) as u64;
+    bits ^ (sign_mask | 0x8000_0000_0000_0000)
+}
+
+/// Exact inverse of [`f64_to_sortable_u64_total`] on all finite `f64` values (preserving `-0.0`).
+#[inline(always)]
+fn sortable_u64_to_f64_total(k: u64) -> f64 {
+    let sign_mask = (((k ^ 0x8000_0000_0000_0000) as i64) >> 63) as u64;
+    f64::from_bits(k ^ (sign_mask | 0x8000_0000_0000_0000))
+}
+
+/// Branchless order-preserving `u64` key matching `cmp_zero_canon` (`-0.0 == +0.0`).
+#[inline(always)]
+fn f64_to_sortable_u64_canon_zero(v: f64) -> u64 {
+    let bits = (v + 0.0).to_bits();
+    let sign_mask = ((bits as i64) >> 63) as u64;
+    bits ^ (sign_mask | 0x8000_0000_0000_0000)
+}
+
+/// 8-bit pass-skipping LSD radix sort on `src` (length `128 < n < 2048`), using `dst` as scratch.
+/// Returns `true` if final sorted output resides in `dst` (`false` if in `src`).
+fn radix_sort_pairs_8bit(src: &mut [RadixKeyIdx], dst: &mut [RadixKeyIdx], or_diff: u64) -> bool {
+    let mut hists = [[0_u32; 256]; 8];
+    let mut active_mask = 0_u8;
+    for pass in 0..8 {
+        if ((or_diff >> (pass * 8)) & 0xFF) != 0 {
+            active_mask |= 1_u8 << pass;
+        }
+    }
+    if active_mask == 0 {
+        return false;
+    }
+
+    for &entry in src.iter() {
+        let k = entry.key;
+        hists[0][(k & 0xFF) as usize] += 1;
+        hists[1][((k >> 8) & 0xFF) as usize] += 1;
+        hists[2][((k >> 16) & 0xFF) as usize] += 1;
+        hists[3][((k >> 24) & 0xFF) as usize] += 1;
+        hists[4][((k >> 32) & 0xFF) as usize] += 1;
+        hists[5][((k >> 40) & 0xFF) as usize] += 1;
+        hists[6][((k >> 48) & 0xFF) as usize] += 1;
+        hists[7][((k >> 56) & 0xFF) as usize] += 1;
+    }
+
+    let mut in_dst = false;
+    for (pass, hist) in hists.iter().enumerate() {
+        if (active_mask & (1_u8 << pass)) == 0 {
+            continue;
+        }
+        let shift = pass * 8;
+        let mut offsets = [0_u32; 256];
+        let mut acc = 0_u32;
+        for (&cnt, off) in hist.iter().zip(offsets.iter_mut()) {
+            *off = acc;
+            acc += cnt;
+        }
+        if !in_dst {
+            for &entry in src.iter() {
+                let b = ((entry.key >> shift) & 0xFF) as usize;
+                let pos = offsets[b] as usize;
+                offsets[b] += 1;
+                dst[pos] = entry;
+            }
+        } else {
+            for &entry in dst.iter() {
+                let b = ((entry.key >> shift) & 0xFF) as usize;
+                let pos = offsets[b] as usize;
+                offsets[b] += 1;
+                src[pos] = entry;
+            }
+        }
+        in_dst = !in_dst;
+    }
+    in_dst
+}
+
+/// 11-bit 6-pass pass-skipping LSD radix sort on `src` (length `n >= 2048`), using `dst` and
+/// caller-provided `hists` (`6 x 2048`, zeroed). Returns `true` if final output is in `dst`.
+fn radix_sort_pairs_11bit(
+    src: &mut [RadixKeyIdx],
+    dst: &mut [RadixKeyIdx],
+    hists: &mut [[u32; 2048]],
+    or_diff: u64,
+) -> bool {
+    const SHIFTS: [usize; 6] = [0, 11, 22, 33, 44, 55];
+    const MASKS: [u64; 6] = [0x7FF, 0x7FF, 0x7FF, 0x7FF, 0x7FF, 0x1FF];
+    const BINS: [usize; 6] = [2048, 2048, 2048, 2048, 2048, 512];
+
+    let mut active_mask = 0_u8;
+    for pass in 0..6 {
+        if ((or_diff >> SHIFTS[pass]) & MASKS[pass]) != 0 {
+            active_mask |= 1_u8 << pass;
+        }
+    }
+    if active_mask == 0 {
+        return false;
+    }
+
+    for &entry in src.iter() {
+        let k = entry.key;
+        hists[0][(k & 0x7FF) as usize] += 1;
+        hists[1][((k >> 11) & 0x7FF) as usize] += 1;
+        hists[2][((k >> 22) & 0x7FF) as usize] += 1;
+        hists[3][((k >> 33) & 0x7FF) as usize] += 1;
+        hists[4][((k >> 44) & 0x7FF) as usize] += 1;
+        hists[5][((k >> 55) & 0x1FF) as usize] += 1;
+    }
+
+    let mut in_dst = false;
+    for pass in 0..6 {
+        if (active_mask & (1_u8 << pass)) == 0 {
+            continue;
+        }
+        let shift = SHIFTS[pass];
+        let mask = MASKS[pass];
+        let n_bins = BINS[pass];
+        let hist = &mut hists[pass][..n_bins];
+        let mut acc = 0_u32;
+        for slot in hist.iter_mut() {
+            let cnt = *slot;
+            *slot = acc;
+            acc += cnt;
+        }
+        if !in_dst {
+            for &entry in src.iter() {
+                let b = ((entry.key >> shift) & mask) as usize;
+                let pos = hist[b] as usize;
+                hist[b] = (pos as u32) + 1;
+                dst[pos] = entry;
+            }
+        } else {
+            for &entry in dst.iter() {
+                let b = ((entry.key >> shift) & mask) as usize;
+                let pos = hist[b] as usize;
+                hist[b] = (pos as u32) + 1;
+                src[pos] = entry;
+            }
+        }
+        in_dst = !in_dst;
+    }
+    in_dst
+}
+
+/// 11-bit 6-pass pass-skipping LSD radix sort on raw `u64` keys (`n >= 1536`).
+fn radix_sort_u64_11bit(
+    src: &mut [u64],
+    dst: &mut [u64],
+    hists: &mut [[u32; 2048]],
+    or_diff: u64,
+) -> bool {
+    const SHIFTS: [usize; 6] = [0, 11, 22, 33, 44, 55];
+    const MASKS: [u64; 6] = [0x7FF, 0x7FF, 0x7FF, 0x7FF, 0x7FF, 0x1FF];
+    const BINS: [usize; 6] = [2048, 2048, 2048, 2048, 2048, 512];
+
+    let mut active_mask = 0_u8;
+    for pass in 0..6 {
+        if ((or_diff >> SHIFTS[pass]) & MASKS[pass]) != 0 {
+            active_mask |= 1_u8 << pass;
+        }
+    }
+    if active_mask == 0 {
+        return false;
+    }
+
+    for &k in src.iter() {
+        hists[0][(k & 0x7FF) as usize] += 1;
+        hists[1][((k >> 11) & 0x7FF) as usize] += 1;
+        hists[2][((k >> 22) & 0x7FF) as usize] += 1;
+        hists[3][((k >> 33) & 0x7FF) as usize] += 1;
+        hists[4][((k >> 44) & 0x7FF) as usize] += 1;
+        hists[5][((k >> 55) & 0x1FF) as usize] += 1;
+    }
+
+    let mut in_dst = false;
+    for pass in 0..6 {
+        if (active_mask & (1_u8 << pass)) == 0 {
+            continue;
+        }
+        let shift = SHIFTS[pass];
+        let mask = MASKS[pass];
+        let n_bins = BINS[pass];
+        let hist = &mut hists[pass][..n_bins];
+        let mut acc = 0_u32;
+        for slot in hist.iter_mut() {
+            let cnt = *slot;
+            *slot = acc;
+            acc += cnt;
+        }
+        if !in_dst {
+            for &k in src.iter() {
+                let b = ((k >> shift) & mask) as usize;
+                let pos = hist[b] as usize;
+                hist[b] = (pos as u32) + 1;
+                dst[pos] = k;
+            }
+        } else {
+            for &k in dst.iter() {
+                let b = ((k >> shift) & mask) as usize;
+                let pos = hist[b] as usize;
+                hist[b] = (pos as u32) + 1;
+                src[pos] = k;
+            }
+        }
+        in_dst = !in_dst;
+    }
+    in_dst
+}
+
+/// Sort an already-validated finite slice `vals` ascending in place matching `f64::total_cmp`
+/// bit-for-bit across all size regimes (`<= 16`, `17..=128`, `129..1536`, `>= 1536`).
+pub(crate) fn sort_f64_total_in_place(vals: &mut [f64]) {
+    let n = vals.len();
+    if n <= 1 {
+        return;
+    }
+
+    let k0 = f64_to_sortable_u64_total(vals[0]);
+    if n <= 16 {
+        let mut keys = [0_u64; 16];
+        let mut or_diff = 0_u64;
+        for (slot, &v) in keys[..n].iter_mut().zip(vals.iter()) {
+            let k = f64_to_sortable_u64_total(v);
+            or_diff |= k ^ k0;
+            *slot = k;
+        }
+        if or_diff == 0 {
+            return;
+        }
+        keys[..n].sort_unstable();
+        for (slot, &k) in vals.iter_mut().zip(keys[..n].iter()) {
+            *slot = sortable_u64_to_f64_total(k);
+        }
+        return;
+    }
+
+    if n <= 128 {
+        let mut keys = [0_u64; 128];
+        let mut or_diff = 0_u64;
+        for (slot, &v) in keys[..n].iter_mut().zip(vals.iter()) {
+            let k = f64_to_sortable_u64_total(v);
+            or_diff |= k ^ k0;
+            *slot = k;
+        }
+        if or_diff == 0 {
+            return;
+        }
+        keys[..n].sort_unstable();
+        for (slot, &k) in vals.iter_mut().zip(keys[..n].iter()) {
+            *slot = sortable_u64_to_f64_total(k);
+        }
+        return;
+    }
+
+    if n > (u32::MAX as usize) {
+        vals.sort_unstable_by(f64::total_cmp);
+        return;
+    }
+
+    let mut run_radix = |scratch: &mut RadixScratch| {
+        scratch.keys_a.clear();
+        scratch.keys_a.reserve(n);
+        let mut or_diff = 0_u64;
+        for &v in vals.iter() {
+            let k = f64_to_sortable_u64_total(v);
+            or_diff |= k ^ k0;
+            scratch.keys_a.push(k);
+        }
+        if or_diff == 0 {
+            return;
+        }
+        if n < 1536 {
+            scratch.keys_a[..n].sort_unstable();
+            for (slot, &k) in vals.iter_mut().zip(scratch.keys_a[..n].iter()) {
+                *slot = sortable_u64_to_f64_total(k);
+            }
+            return;
+        }
+        scratch.keys_b.resize(n, 0_u64);
+        scratch.prepare_hist11();
+        let in_dst = radix_sort_u64_11bit(
+            &mut scratch.keys_a[..n],
+            &mut scratch.keys_b[..n],
+            &mut scratch.hist11[..6],
+            or_diff,
+        );
+        let sorted_keys = if in_dst {
+            &scratch.keys_b[..n]
+        } else {
+            &scratch.keys_a[..n]
+        };
+        for (slot, &k) in vals.iter_mut().zip(sorted_keys.iter()) {
+            *slot = sortable_u64_to_f64_total(k);
+        }
+        if n > RADIX_SCRATCH_RETAIN_CAP {
+            scratch.keys_a = Vec::new();
+            scratch.keys_b = Vec::new();
+        }
+    };
+
+    let used_tls = RADIX_SCRATCH
+        .try_with(|cell| {
+            if let Ok(mut scratch) = cell.try_borrow_mut() {
+                run_radix(&mut scratch);
+                true
+            } else {
+                false
+            }
+        })
+        .unwrap_or(false);
+    if !used_tls {
+        let mut scratch = RadixScratch::new();
+        run_radix(&mut scratch);
+    }
+}
+
+/// Clone and sort a validated non-empty finite slice ascending using `f64::total_cmp` order
+/// accelerated by 3-regime 64-bit pass-skipping LSD radix sort.
 pub(crate) fn sorted_finite(name: &str, x: &[f64]) -> SoResult<Vec<f64>> {
     validate_non_empty_finite(name, x)?;
-    let mut s = x.to_vec();
-    s.sort_unstable_by(f64::total_cmp);
-    Ok(s)
+    let n = x.len();
+    if n <= 128 {
+        let mut s = x.to_vec();
+        sort_f64_total_in_place(&mut s);
+        return Ok(s);
+    }
+    if n > (u32::MAX as usize) {
+        let mut s = x.to_vec();
+        s.sort_unstable_by(f64::total_cmp);
+        return Ok(s);
+    }
+    let k0 = f64_to_sortable_u64_total(x[0]);
+    let mut out = Vec::with_capacity(n);
+    let mut run_sort = |scratch: &mut RadixScratch| {
+        scratch.keys_a.clear();
+        scratch.keys_a.reserve(n);
+        let mut or_diff = 0_u64;
+        for &v in x {
+            let k = f64_to_sortable_u64_total(v);
+            or_diff |= k ^ k0;
+            scratch.keys_a.push(k);
+        }
+        if or_diff == 0 {
+            out.resize(n, x[0]);
+            return;
+        }
+        if n < 1536 {
+            scratch.keys_a[..n].sort_unstable();
+            out.extend(
+                scratch.keys_a[..n]
+                    .iter()
+                    .map(|&k| sortable_u64_to_f64_total(k)),
+            );
+            return;
+        }
+        scratch.keys_b.resize(n, 0_u64);
+        scratch.prepare_hist11();
+        let in_dst = radix_sort_u64_11bit(
+            &mut scratch.keys_a[..n],
+            &mut scratch.keys_b[..n],
+            &mut scratch.hist11[..6],
+            or_diff,
+        );
+        let sorted_keys = if in_dst {
+            &scratch.keys_b[..n]
+        } else {
+            &scratch.keys_a[..n]
+        };
+        out.extend(sorted_keys.iter().map(|&k| sortable_u64_to_f64_total(k)));
+        if n > RADIX_SCRATCH_RETAIN_CAP {
+            scratch.keys_a = Vec::new();
+            scratch.keys_b = Vec::new();
+        }
+    };
+    let used_tls = RADIX_SCRATCH
+        .try_with(|cell| {
+            if let Ok(mut scratch) = cell.try_borrow_mut() {
+                run_sort(&mut scratch);
+                true
+            } else {
+                false
+            }
+        })
+        .unwrap_or(false);
+    if !used_tls {
+        let mut scratch = RadixScratch::new();
+        run_sort(&mut scratch);
+    }
+    Ok(out)
 }
 
 /// Accurate arithmetic mean on an already-validated non-empty finite slice using exact-fallback
@@ -876,8 +1312,8 @@ pub fn quantile_sorted(sorted: &[f64], q: f64, method: QuantileMethod) -> SoResu
 /// Compute 1-based average ranks and tie sum $\sum (t_k^3 - t_k)$ on a validated finite slice.
 pub(crate) fn rank_average_and_tie_sum(x: &[f64]) -> (Vec<f64>, f64) {
     let n = x.len();
-    let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by(|&a, &b| x[a].total_cmp(&x[b]));
+    let mut order = vec![0usize; n];
+    let _ = sort_order_canon_zero_into(x, true, &mut order);
 
     let mut ranks = vec![0.0_f64; n];
     let mut tie_sum = 0.0_f64;
@@ -2427,7 +2863,7 @@ fn mad_from_sorted(sorted: &[f64], scale_to_normal: bool) -> SoResult<f64> {
     let px = if max_abs > 1.0e300 { POW2_NEG_512 } else { 1.0 };
     let med_s = med * px;
     let mut devs: Vec<f64> = sorted.iter().map(|&v| (v * px - med_s).abs()).collect();
-    devs.sort_unstable_by(f64::total_cmp);
+    sort_f64_total_in_place(&mut devs);
     let raw_s = quantile_sorted_unchecked(&devs, 0.5, QuantileMethod::R7);
     let val_s = if scale_to_normal {
         raw_s / norm_ppf(0.75)
@@ -3191,7 +3627,7 @@ fn kth_distance_from_sorted(y: &[f64], i: usize, k: usize) -> f64 {
 pub fn sn_scale(x: &[f64]) -> SoResult<f64> {
     validate_min_len_finite("sn_scale", "x", x, 2)?;
     let mut y = x.to_vec();
-    y.sort_unstable_by(f64::total_cmp);
+    sort_f64_total_in_place(&mut y);
     let n = y.len();
 
     let hi_idx = n / 2;
@@ -3199,7 +3635,7 @@ pub fn sn_scale(x: &[f64]) -> SoResult<f64> {
     for i in 0..n {
         a.push(kth_distance_from_sorted(&y, i, hi_idx));
     }
-    a.sort_unstable_by(f64::total_cmp);
+    sort_f64_total_in_place(&mut a);
     let lomed = a[(n - 1) / 2];
 
     let cn = match n {
@@ -3265,7 +3701,7 @@ fn count_pairwise_diffs_le(y: &[f64], threshold: f64) -> (u64, f64, f64) {
 pub fn qn_scale(x: &[f64]) -> SoResult<f64> {
     validate_min_len_finite("qn_scale", "x", x, 2)?;
     let mut y = x.to_vec();
-    y.sort_unstable_by(f64::total_cmp);
+    sort_f64_total_in_place(&mut y);
     let n = y.len();
     let h = (n / 2 + 1) as u64;
     let k = h * (h - 1) / 2;
@@ -3328,12 +3764,290 @@ fn cmp_zero_canon(a: f64, b: f64, ascending: bool) -> Ordering {
     }
 }
 
+/// Fused finiteness validation and 3-regime 64-bit pass-skipping LSD radix sort producing
+/// the canonical order permutation (`-0.0 == +0.0`, stable ascending index tie-break) in
+/// `order_scratch`. Returns `Ok(true)` if all values in `x` are identical (constant slice).
+fn sort_order_canon_zero_into(
+    x: &[f64],
+    ascending: bool,
+    order_scratch: &mut [usize],
+) -> SoResult<bool> {
+    let n = x.len();
+    debug_assert_eq!(n, order_scratch.len());
+    if n == 0 {
+        return Ok(true);
+    }
+    let v0 = x[0];
+    if !v0.is_finite() {
+        return Err(SoError::NonFiniteInput {
+            name: "x".to_owned(),
+            index: 0,
+        });
+    }
+    if n == 1 {
+        order_scratch[0] = 0;
+        return Ok(true);
+    }
+
+    let inv_mask = if ascending { 0_u64 } else { u64::MAX };
+    let k0 = f64_to_sortable_u64_canon_zero(v0) ^ inv_mask;
+
+    if n <= 16 {
+        let mut pairs = [RadixKeyIdx { key: 0, idx: 0 }; 16];
+        let mut or_diff = 0_u64;
+        for (i, (&v, slot)) in x.iter().zip(pairs[..n].iter_mut()).enumerate() {
+            if !v.is_finite() {
+                return Err(SoError::NonFiniteInput {
+                    name: "x".to_owned(),
+                    index: i,
+                });
+            }
+            let k = f64_to_sortable_u64_canon_zero(v) ^ inv_mask;
+            or_diff |= k ^ k0;
+            *slot = RadixKeyIdx {
+                key: k,
+                idx: i as u32,
+            };
+        }
+        if or_diff == 0 {
+            for (i, slot) in order_scratch.iter_mut().enumerate() {
+                *slot = i;
+            }
+            return Ok(true);
+        }
+        pairs[..n].sort_unstable();
+        for (slot, entry) in order_scratch.iter_mut().zip(pairs[..n].iter()) {
+            *slot = entry.idx as usize;
+        }
+        return Ok(false);
+    }
+
+    if n <= 128 {
+        let mut pairs = [RadixKeyIdx { key: 0, idx: 0 }; 128];
+        let mut or_diff = 0_u64;
+        for (i, (&v, slot)) in x.iter().zip(pairs[..n].iter_mut()).enumerate() {
+            if !v.is_finite() {
+                return Err(SoError::NonFiniteInput {
+                    name: "x".to_owned(),
+                    index: i,
+                });
+            }
+            let k = f64_to_sortable_u64_canon_zero(v) ^ inv_mask;
+            or_diff |= k ^ k0;
+            *slot = RadixKeyIdx {
+                key: k,
+                idx: i as u32,
+            };
+        }
+        if or_diff == 0 {
+            for (i, slot) in order_scratch.iter_mut().enumerate() {
+                *slot = i;
+            }
+            return Ok(true);
+        }
+        pairs[..n].sort_unstable();
+        for (slot, entry) in order_scratch.iter_mut().zip(pairs[..n].iter()) {
+            *slot = entry.idx as usize;
+        }
+        return Ok(false);
+    }
+
+    if n > (u32::MAX as usize) {
+        validate_finite_slice("x", x)?;
+        for (i, slot) in order_scratch.iter_mut().enumerate() {
+            *slot = i;
+        }
+        order_scratch.sort_unstable_by(|&a, &b| {
+            cmp_zero_canon(x[a], x[b], ascending).then_with(|| a.cmp(&b))
+        });
+        return Ok(x[order_scratch[0]] == x[order_scratch[n - 1]]);
+    }
+
+    let mut run_radix = |scratch: &mut RadixScratch| -> SoResult<bool> {
+        scratch.pairs_a.clear();
+        scratch.pairs_a.reserve(n);
+        let mut or_diff = 0_u64;
+        for (i, &v) in x.iter().enumerate() {
+            if !v.is_finite() {
+                return Err(SoError::NonFiniteInput {
+                    name: "x".to_owned(),
+                    index: i,
+                });
+            }
+            let k = f64_to_sortable_u64_canon_zero(v) ^ inv_mask;
+            or_diff |= k ^ k0;
+            scratch.pairs_a.push(RadixKeyIdx {
+                key: k,
+                idx: i as u32,
+            });
+        }
+        if or_diff == 0 {
+            for (i, slot) in order_scratch.iter_mut().enumerate() {
+                *slot = i;
+            }
+            return Ok(true);
+        }
+        scratch.pairs_b.resize(n, RadixKeyIdx { key: 0, idx: 0 });
+        let in_dst = if n < 2048 {
+            radix_sort_pairs_8bit(
+                &mut scratch.pairs_a[..n],
+                &mut scratch.pairs_b[..n],
+                or_diff,
+            )
+        } else {
+            scratch.prepare_hist11();
+            radix_sort_pairs_11bit(
+                &mut scratch.pairs_a[..n],
+                &mut scratch.pairs_b[..n],
+                &mut scratch.hist11[..6],
+                or_diff,
+            )
+        };
+        let sorted = if in_dst {
+            &scratch.pairs_b[..n]
+        } else {
+            &scratch.pairs_a[..n]
+        };
+        for (slot, entry) in order_scratch.iter_mut().zip(sorted.iter()) {
+            *slot = entry.idx as usize;
+        }
+        if n > RADIX_SCRATCH_RETAIN_CAP {
+            scratch.pairs_a = Vec::new();
+            scratch.pairs_b = Vec::new();
+        }
+        Ok(false)
+    };
+
+    let tls_result = RADIX_SCRATCH.try_with(|cell| {
+        if let Ok(mut scratch) = cell.try_borrow_mut() {
+            Some(run_radix(&mut scratch))
+        } else {
+            None
+        }
+    });
+    match tls_result {
+        Ok(Some(res)) => res,
+        _ => {
+            let mut scratch = RadixScratch::new();
+            run_radix(&mut scratch)
+        }
+    }
+}
+
+/// Assign 1-based tie-aware ranks into `out` given a pre-validated sorted index slice
+/// `sorted_indices` indexing into `x`.
+#[inline]
+fn assign_ranks_from_sorted_unchecked(
+    x: &[f64],
+    sorted_indices: &[usize],
+    method: TieMethod,
+    out: &mut [f64],
+) {
+    let k = sorted_indices.len();
+    let mut start = 0usize;
+    let mut dense_rank = 0usize;
+    while start < k {
+        let val = x[sorted_indices[start]];
+        let mut end = start + 1;
+        while end < k && x[sorted_indices[end]] == val {
+            end += 1;
+        }
+        dense_rank += 1;
+        match method {
+            TieMethod::Average => {
+                let r = 0.5 * ((start + 1) as f64 + (end as f64));
+                for &idx in &sorted_indices[start..end] {
+                    out[idx] = r;
+                }
+            }
+            TieMethod::Min => {
+                let r = (start + 1) as f64;
+                for &idx in &sorted_indices[start..end] {
+                    out[idx] = r;
+                }
+            }
+            TieMethod::Max => {
+                let r = end as f64;
+                for &idx in &sorted_indices[start..end] {
+                    out[idx] = r;
+                }
+            }
+            TieMethod::Dense => {
+                let r = dense_rank as f64;
+                for &idx in &sorted_indices[start..end] {
+                    out[idx] = r;
+                }
+            }
+            TieMethod::Ordinal => {
+                for (offset, &idx) in sorted_indices[start..end].iter().enumerate() {
+                    out[idx] = (start + offset + 1) as f64;
+                }
+            }
+        }
+        start = end;
+    }
+}
+
+/// Zero-allocation in-place 1-based ranking from a caller-provided sorted index permutation
+/// (or filtered subset of finite indices) into `out`.
+///
+/// Each `idx` in `sorted_indices` must satisfy `idx < x.len()` and `x[idx].is_finite()`.
+/// Values at indices not present in `sorted_indices` are never accessed (so `x` may contain
+/// `NaN` at excluded positions during linear-time subset filtering), and untouched entries
+/// of `out` are left unmodified. Ranks `1..=sorted_indices.len()` match [`rank_data_into`]
+/// bit-for-bit (`0`-ULP) when `sorted_indices` is a canonical sorted order of `x`.
+///
+/// # Errors
+///
+/// Returns [`SoError::InsufficientObservations`] if `sorted_indices` is empty,
+/// [`SoError::DimensionMismatch`] if `out.len() != x.len()`,
+/// [`SoError::InvalidInput`] if any index in `sorted_indices` is `>= x.len()`, or
+/// [`SoError::NonFiniteInput`] if `x[idx]` is non-finite for any `idx` in `sorted_indices`.
+pub fn rank_from_sorted_indices_into(
+    x: &[f64],
+    sorted_indices: &[usize],
+    method: TieMethod,
+    out: &mut [f64],
+) -> SoResult<()> {
+    if sorted_indices.is_empty() {
+        return Err(SoError::InsufficientObservations {
+            context: "rank_from_sorted_indices_into".to_owned(),
+            required: 1,
+            actual: 0,
+        });
+    }
+    if out.len() != x.len() {
+        return Err(SoError::DimensionMismatch {
+            context: "rank_from_sorted_indices_into out".to_owned(),
+            expected: x.len(),
+            actual: out.len(),
+        });
+    }
+    for &idx in sorted_indices {
+        let Some(&v) = x.get(idx) else {
+            return Err(SoError::InvalidInput(format!(
+                "rank_from_sorted_indices_into: index {idx} out of bounds for slice length {}",
+                x.len()
+            )));
+        };
+        if !v.is_finite() {
+            return Err(SoError::NonFiniteInput {
+                name: "x".to_owned(),
+                index: idx,
+            });
+        }
+    }
+    assign_ranks_from_sorted_unchecked(x, sorted_indices, method, out);
+    Ok(())
+}
+
 /// Zero-allocation in-place 1-based ranking into caller-provided `order_scratch` and `out`
 /// buffers according to [`TieMethod`] and sort direction (`ascending`).
 ///
 /// Canonicalizes `-0.0` and `+0.0` as equal so [`TieMethod::Ordinal`] preserves input order
-/// across signed zeros, and uses deterministic `sort_unstable_by` with index tie-breaking
-/// (zero heap allocations).
+/// across signed zeros, and dispatches across three exact size regimes (`<= 128` inline
+/// `(u64, u32)` sort, `129..2048` 8-bit pass-skipping LSD radix sort, `>= 2048` 11-bit
+/// 6-pass pass-skipping LSD radix sort) with `0`-ULP parity to comparison-based sorting.
 ///
 /// # Errors
 ///
@@ -3347,9 +4061,12 @@ pub fn rank_data_into(
     order_scratch: &mut [usize],
     out: &mut [f64],
 ) -> SoResult<()> {
-    validate_non_empty_finite("x", x)?;
     let n = x.len();
+    if n == 0 {
+        return validate_non_empty("x", x);
+    }
     if order_scratch.len() != n {
+        validate_finite_slice("x", x)?;
         return Err(SoError::DimensionMismatch {
             context: "rank_data_into order_scratch".to_owned(),
             expected: n,
@@ -3357,60 +4074,30 @@ pub fn rank_data_into(
         });
     }
     if out.len() != n {
+        validate_finite_slice("x", x)?;
         return Err(SoError::DimensionMismatch {
             context: "rank_data_into out".to_owned(),
             expected: n,
             actual: out.len(),
         });
     }
-    for (i, slot) in order_scratch.iter_mut().enumerate() {
-        *slot = i;
-    }
-    order_scratch
-        .sort_unstable_by(|&a, &b| cmp_zero_canon(x[a], x[b], ascending).then_with(|| a.cmp(&b)));
 
-    let mut start = 0usize;
-    let mut dense_rank = 0usize;
-    while start < n {
-        let val = x[order_scratch[start]];
-        let mut end = start + 1;
-        while end < n && x[order_scratch[end]] == val {
-            end += 1;
-        }
-        dense_rank += 1;
+    let is_const = sort_order_canon_zero_into(x, ascending, order_scratch)?;
+    if is_const {
         match method {
-            TieMethod::Average => {
-                let r = 0.5 * ((start + 1) as f64 + (end as f64));
-                for &idx in &order_scratch[start..end] {
-                    out[idx] = r;
-                }
-            }
-            TieMethod::Min => {
-                let r = (start + 1) as f64;
-                for &idx in &order_scratch[start..end] {
-                    out[idx] = r;
-                }
-            }
-            TieMethod::Max => {
-                let r = end as f64;
-                for &idx in &order_scratch[start..end] {
-                    out[idx] = r;
-                }
-            }
-            TieMethod::Dense => {
-                let r = dense_rank as f64;
-                for &idx in &order_scratch[start..end] {
-                    out[idx] = r;
-                }
-            }
+            TieMethod::Average => out.fill(0.5 * ((n + 1) as f64)),
+            TieMethod::Min | TieMethod::Dense => out.fill(1.0),
+            TieMethod::Max => out.fill(n as f64),
             TieMethod::Ordinal => {
-                for (offset, &idx) in order_scratch[start..end].iter().enumerate() {
-                    out[idx] = (start + offset + 1) as f64;
+                for (i, slot) in out.iter_mut().enumerate() {
+                    *slot = (i + 1) as f64;
                 }
             }
         }
-        start = end;
+        return Ok(());
     }
+
+    assign_ranks_from_sorted_unchecked(x, order_scratch, method, out);
     Ok(())
 }
 
@@ -5181,6 +5868,125 @@ mod tests {
         assert!(matches!(
             mean_and_sse_validated("ctx", "x", &bad, 2),
             Err(SoError::NonFiniteInput { name, index: 11 }) if name == "x"
+        ));
+    }
+
+    #[test]
+    fn radix_rank_and_sorted_finite_0_ulp_parity_across_all_three_regimes() {
+        use so_core::SoRng;
+
+        let mut rng = SoRng::seed(2026_0902);
+        let sizes = [
+            1usize, 2, 3, 7, 16, 64, 128, 129, 300, 1024, 2047, 2048, 2049, 4096,
+        ];
+        let methods = [
+            TieMethod::Average,
+            TieMethod::Min,
+            TieMethod::Max,
+            TieMethod::Dense,
+            TieMethod::Ordinal,
+        ];
+
+        for &n in &sizes {
+            let mut datasets: Vec<Vec<f64>> = Vec::new();
+            // 1. Uniform random with mixed signs
+            datasets.push((0..n).map(|_| rng.standard_normal()).collect());
+            // 2. Narrow-exponent z-scored / returns-like data (top bytes identical)
+            datasets.push(
+                (0..n)
+                    .map(|i| 1.0 + 1.0e-5 * (((i * 37) % 97) as f64 - 48.0))
+                    .collect(),
+            );
+            // 3. Heavily tied with -0.0, +0.0, subnormals, and extreme values
+            let specials = [
+                -1.0e300,
+                -f64::from_bits(5),
+                -f64::from_bits(1),
+                -0.0_f64,
+                0.0_f64,
+                f64::from_bits(1),
+                f64::from_bits(5),
+                1.0e300,
+            ];
+            datasets.push(
+                (0..n)
+                    .map(|i| specials[(i * 13) % specials.len()])
+                    .collect(),
+            );
+            // 4. Constant slice
+            datasets.push(vec![42.5_f64; n]);
+            // 5. Reverse sorted
+            datasets.push((0..n).map(|i| (n - i) as f64).collect());
+
+            let mut order = vec![0usize; n];
+            let mut out = vec![0.0_f64; n];
+
+            for data in &datasets {
+                // Verify sorted_finite 0-ULP parity (including -0.0 < +0.0)
+                let got_sorted = sorted_finite("x", data).unwrap();
+                let mut ref_sorted = data.clone();
+                ref_sorted.sort_unstable_by(f64::total_cmp);
+                assert_eq!(got_sorted.len(), ref_sorted.len());
+                for (a, b) in got_sorted.iter().zip(ref_sorted.iter()) {
+                    assert_eq!(a.to_bits(), b.to_bits(), "sorted_finite mismatch at n={n}");
+                }
+
+                // Verify quantile 0-ULP parity
+                let q_got = quantile(data, 0.37, QuantileMethod::R7).unwrap();
+                let q_ref = quantile_sorted_unchecked(&ref_sorted, 0.37, QuantileMethod::R7);
+                assert_eq!(q_got.to_bits(), q_ref.to_bits());
+
+                // Verify rank_data_into across all 5 tie methods and both directions
+                for &asc in &[true, false] {
+                    let mut ref_order: Vec<usize> = (0..n).collect();
+                    ref_order.sort_unstable_by(|&a, &b| {
+                        cmp_zero_canon(data[a], data[b], asc).then_with(|| a.cmp(&b))
+                    });
+                    for &m in &methods {
+                        rank_data_into(data, m, asc, &mut order, &mut out).unwrap();
+                        let mut ref_out = vec![0.0_f64; n];
+                        assign_ranks_from_sorted_unchecked(data, &ref_order, m, &mut ref_out);
+                        assert_eq!(order, ref_order, "order mismatch n={n} asc={asc}");
+                        for (a, b) in out.iter().zip(ref_out.iter()) {
+                            assert_eq!(a.to_bits(), b.to_bits(), "rank mismatch n={n} m={m:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rank_from_sorted_indices_into_full_and_nan_subset() {
+        let x = [3.0, f64::NAN, 1.0, 2.0, 1.0, f64::INFINITY];
+        // Valid finite indices in ascending value order (stable tie-break: 2 before 4)
+        let sorted_valid = [2usize, 4, 3, 0];
+        let mut out = vec![f64::NAN; x.len()];
+        rank_from_sorted_indices_into(&x, &sorted_valid, TieMethod::Average, &mut out).unwrap();
+        assert_eq!(out[2], 1.5);
+        assert_eq!(out[4], 1.5);
+        assert_eq!(out[3], 3.0);
+        assert_eq!(out[0], 4.0);
+        assert!(out[1].is_nan());
+        assert!(out[5].is_nan());
+
+        // Error checks: empty, length mismatch, OOB, non-finite indexed entry
+        assert!(matches!(
+            rank_from_sorted_indices_into(&x, &[], TieMethod::Average, &mut out),
+            Err(SoError::InsufficientObservations { .. })
+        ));
+        let mut short_out = vec![0.0; 2];
+        assert!(matches!(
+            rank_from_sorted_indices_into(&x, &sorted_valid, TieMethod::Average, &mut short_out),
+            Err(SoError::DimensionMismatch { .. })
+        ));
+        assert!(matches!(
+            rank_from_sorted_indices_into(&x, &[99], TieMethod::Average, &mut out),
+            Err(SoError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            rank_from_sorted_indices_into(&x, &[1], TieMethod::Average, &mut out),
+            Err(SoError::NonFiniteInput { index: 1, .. })
         ));
     }
 }

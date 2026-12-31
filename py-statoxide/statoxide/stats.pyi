@@ -695,6 +695,12 @@ def adjust_pvalues(
     method: str = "bh",
     lam: float = 0.5,
 ) -> MultipleTestingResult: ...
+def adjust_pvalues_dd(
+    pvalues: Any,
+    alpha: float = 0.05,
+    method: str = "bh",
+    lam: float = 0.5,
+) -> MultipleTestingResult: ...
 def romano_wolf_stepdown(t_obs: Any, t_boot: Any) -> Any: ...
 
 # KDE
@@ -822,6 +828,10 @@ def sign_test(
     alternative: str = "two-sided",
 ) -> HypothesisTestResult: ...
 def corr_matrix(x: Any) -> Any: ...
+def spearman_corr_matrix(x: Any) -> Any: ...
+def spearman_corr_from_ranks(rx: Any, ry: Any) -> float: ...
+def pearson_corr_nan(x: Any, y: Any) -> float: ...
+def spearman_corr_nan(x: Any, y: Any) -> float: ...
 def cov_matrix(x: Any, ddof: int = 1) -> Any: ...
 def partial_correlation(
     x: Any,
@@ -3185,6 +3195,7 @@ __all__ = [
     "aci_conformal",
     "adaptive_prediction_sets",
     "adjust_pvalues",
+    "adjust_pvalues_dd",
     "anderson_darling_normal",
     "anderson_darling_test",
     "anderson_ksamp",
@@ -3309,6 +3320,7 @@ __all__ = [
     "page_trend_test",
     "partial_auc",
     "partial_correlation",
+    "pearson_corr_nan",
     "pearson_r",
     "permutation_test_two_sample",
     "plackett_burman",
@@ -3360,6 +3372,9 @@ __all__ = [
     "sobol_sequence",
     "somers_d",
     "spc_constants",
+    "spearman_corr_from_ranks",
+    "spearman_corr_matrix",
+    "spearman_corr_nan",
     "spearman_r",
     "split_conformal_regression",
     "statistical_power",

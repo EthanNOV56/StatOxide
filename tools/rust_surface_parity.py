@@ -457,7 +457,9 @@ INTENTIONAL_RUST_ONLY_PLUMBING: dict[tuple[str, str], str] = {
     ("so-stats", "bootstrap_with_plan"): "Generic Rust closure-taking bootstrap producer",
     ("so-stats", "pearson_corr"): "Scalar-only alias; Python & R expose `pearson_r`",
     ("so-stats", "rank_data_into"): "In-place mutating buffer variant of `rank_data`",
+    ("so-stats", "rank_from_sorted_indices_into"): "In-place mutating buffer helper for pre-sorted indices",
     ("so-stats", "spearman_corr"): "Scalar-only alias; Python & R expose `spearman_r`",
+    ("so-stats", "spearman_corr_nan_into"): "Scratch-reusing mutating variant of `spearman_corr_nan`",
     # so-tsa closure-taking helper
     ("so-tsa", "bootstrap_ts_with_plan"): "Generic Rust closure-taking time-series bootstrap",
     # so-survival alias covered by weighted_logrank_test
@@ -505,7 +507,9 @@ EQUIVALENT_COVERED_IN_PY: frozenset[tuple[str, str]] = frozenset(
         ("so-optim", "project_simplex_in_place"),
         ("so-stats", "pearson_corr"),
         ("so-stats", "rank_data_into"),
+        ("so-stats", "rank_from_sorted_indices_into"),
         ("so-stats", "spearman_corr"),
+        ("so-stats", "spearman_corr_nan_into"),
         ("so-survival", "logrank_test"),
     }
 )
@@ -1656,7 +1660,11 @@ def _is_r_equivalent_covered(crate: str, symbol: str, r_used: set[str], r_concat
     if crate == "so-stats":
         return (
             symbol in ("pearson_corr", "spearman_corr") and f"{symbol[:-5]}_r" in r_used
-        ) or symbol == "rank_data_into"
+        ) or symbol in (
+            "rank_data_into",
+            "rank_from_sorted_indices_into",
+            "spearman_corr_nan_into",
+        )
     if crate == "so-infer":
         return symbol in {
             "bca_ci_endpoints",

@@ -27,7 +27,8 @@ use so_special::{NeumaierSum, norm_ppf};
 
 use crate::descriptive::{
     TieMethod, WeightedEquil, WeightedStatsConfig, equilibrated_center, quantile_sorted_unchecked,
-    rank_data, symmetric_p_value, validate_same_len_finite, weighted_center_1d_impl,
+    rank_data, rank_data_into, symmetric_p_value, validate_same_len_finite,
+    weighted_center_1d_impl,
 };
 
 /// Variant of Kendall's rank correlation coefficient.
@@ -776,6 +777,11 @@ fn spearman_ranks_corr(rx: &[f64], ry: &[f64]) -> SoResult<f64> {
         (sxx.sum(), syy.sum(), sxy.sum(), dm.sum(), dp.sum())
     };
 
+    if !sxx.is_finite() || !syy.is_finite() || !sxy.is_finite() {
+        validate_finite_slice("rx", rx)?;
+        validate_finite_slice("ry", ry)?;
+        return pearson_r_raw(rx, ry);
+    }
     if sxx <= 0.0 || syy <= 0.0 {
         return Err(SoError::InvalidInput(
             "correlation is undefined when an input slice is constant".to_owned(),
@@ -797,6 +803,456 @@ fn spearman_ranks_corr(rx: &[f64], ry: &[f64]) -> SoResult<f64> {
         return Ok((sxy / sxx).clamp(-1.0, 1.0));
     }
     Ok(corr_ratio(sxy, sxx, syy))
+}
+
+/// Zero-allocation Spearman rank correlation directly from precomputed 1-based average-tie
+/// rank vectors `rx` and `ry` (as produced by [`rank_data`] or [`rank_data_into`] with
+/// [`TieMethod::Average`]).
+///
+/// Shares the exact internal half-integer mean and Cauchy–Schwarz kernel with
+/// [`spearman_corr`], guaranteeing **`0`-ULP bit-identical** results to `spearman_corr(x, y)`
+/// with zero heap allocations.
+///
+/// # Errors
+///
+/// Returns [`SoError::DimensionMismatch`] if lengths differ,
+/// [`SoError::InsufficientObservations`] if $n < 2$, [`SoError::NonFiniteInput`] on
+/// non-finite entries, or [`SoError::InvalidInput`] if either rank slice is constant.
+pub fn spearman_corr_from_ranks(rx: &[f64], ry: &[f64]) -> SoResult<f64> {
+    if rx.len() != ry.len() {
+        return Err(SoError::DimensionMismatch {
+            context: "spearman_corr_from_ranks".to_owned(),
+            expected: rx.len(),
+            actual: ry.len(),
+        });
+    }
+    if rx.len() < 2 {
+        return Err(SoError::InsufficientObservations {
+            context: "spearman_corr_from_ranks".to_owned(),
+            required: 2,
+            actual: rx.len(),
+        });
+    }
+    spearman_ranks_corr(rx, ry)
+}
+
+/// Zero-allocation pairwise-finite equilibrated centering parameters for the finite subset
+/// `{ i : x[i].is_finite() && y[i].is_finite() }`, matching `equilibrated_center` on the
+/// filtered slice bit-for-bit.
+#[cold]
+#[inline(never)]
+fn equilibrated_center_masked(
+    vals: &[f64],
+    partner: &[f64],
+    k: usize,
+) -> Option<(f64, f64, f64, f64)> {
+    const POW2_NEG_512: f64 = f64::from_bits(((1023 - 512) as u64) << 52);
+
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_abs = 0.0_f64;
+    for (&v, &p) in vals.iter().zip(partner.iter()) {
+        if v.is_finite() && p.is_finite() {
+            if v < min_x {
+                min_x = v;
+            }
+            if v > max_x {
+                max_x = v;
+            }
+            let a = v.abs();
+            if a > max_abs {
+                max_abs = a;
+            }
+        }
+    }
+    if min_x == max_x {
+        return None;
+    }
+
+    let px = if max_abs > 1.0e300 { POW2_NEG_512 } else { 1.0 };
+    let min_s = min_x * px;
+    let max_s = max_x * px;
+    let anchor = sterbenz_anchor(min_s, max_s);
+
+    let kf = k as f64;
+    let mut sum = NeumaierSum::new();
+    for (&v, &p) in vals.iter().zip(partner.iter()) {
+        if v.is_finite() && p.is_finite() {
+            sum.add(v * px - anchor);
+        }
+    }
+    let mu0 = sum.sum() / kf;
+    let mut resid = NeumaierSum::new();
+    for (&v, &p) in vals.iter().zip(partner.iter()) {
+        if v.is_finite() && p.is_finite() {
+            resid.add((v * px - anchor) - mu0);
+        }
+    }
+    let mu_t = mu0 + resid.sum() / kf;
+
+    let mut max_d = 0.0_f64;
+    for (&v, &p) in vals.iter().zip(partner.iter()) {
+        if v.is_finite() && p.is_finite() {
+            let d = ((v * px - anchor) - mu_t).abs();
+            if d > max_d {
+                max_d = d;
+            }
+        }
+    }
+    if max_d == 0.0 || !max_d.is_finite() {
+        return None;
+    }
+    let scale = so_linalg::exact_pow2_scale(max_d);
+    Some((px, anchor, mu_t, scale))
+}
+
+/// Zero-allocation pairwise-finite equilibrated Pearson correlation fallback.
+#[cold]
+#[inline(never)]
+fn pearson_r_nan_equilibrated(x: &[f64], y: &[f64], k: usize) -> SoResult<f64> {
+    let Some((px, ax, mux, sx)) = equilibrated_center_masked(x, y, k) else {
+        return Err(SoError::InvalidInput(
+            "correlation is undefined when an input slice is constant".to_owned(),
+        ));
+    };
+    let Some((py, ay, muy, sy)) = equilibrated_center_masked(y, x, k) else {
+        return Err(SoError::InvalidInput(
+            "correlation is undefined when an input slice is constant".to_owned(),
+        ));
+    };
+    let kf = k as f64;
+    let mut sxx = NeumaierSum::new();
+    let mut syy = NeumaierSum::new();
+    let mut sxy = NeumaierSum::new();
+    let mut sx1 = NeumaierSum::new();
+    let mut sy1 = NeumaierSum::new();
+    for (&xi, &yi) in x.iter().zip(y.iter()) {
+        if xi.is_finite() && yi.is_finite() {
+            let ux = ((xi * px - ax) - mux) / sx;
+            let uy = ((yi * py - ay) - muy) / sy;
+            sxx.add(ux * ux);
+            syy.add(uy * uy);
+            sxy.add(ux * uy);
+            sx1.add(ux);
+            sy1.add(uy);
+        }
+    }
+    let rx = sx1.sum();
+    let ry = sy1.sum();
+    let vx = sxx.sum() - (rx * rx) / kf;
+    let vy = syy.sum() - (ry * ry) / kf;
+    let cxy = sxy.sum() - (rx * ry) / kf;
+    if vx <= 0.0 || vy <= 0.0 {
+        return Err(SoError::InvalidInput(
+            "correlation is undefined when an input slice is constant".to_owned(),
+        ));
+    }
+    Ok(corr_ratio(cxy, vx, vy))
+}
+
+/// Zero-allocation pairwise-finite Pearson product-moment correlation $r \in [-1, 1]$.
+///
+/// Considers only index pairs where both `x[i].is_finite()` and `y[i].is_finite()` with
+/// zero heap allocations, producing results **bit-identical (`0`-ULP)** to externally
+/// filtering pairwise-finite observations and calling [`pearson_corr`].
+///
+/// # Errors
+///
+/// Returns [`SoError::DimensionMismatch`] if `x.len() != y.len()`,
+/// [`SoError::InsufficientObservations`] if fewer than 2 pairwise-finite pairs exist, or
+/// [`SoError::InvalidInput`] if either filtered series is constant.
+pub fn pearson_corr_nan(x: &[f64], y: &[f64]) -> SoResult<f64> {
+    let n = x.len();
+    if n != y.len() {
+        return Err(SoError::DimensionMismatch {
+            context: "pearson_corr_nan".to_owned(),
+            expected: n,
+            actual: y.len(),
+        });
+    }
+    if n < 2 {
+        return Err(SoError::InsufficientObservations {
+            context: "pearson_corr_nan".to_owned(),
+            required: 2,
+            actual: n,
+        });
+    }
+
+    // Pass 1: count pairwise-finite observations and record first/last valid pairs.
+    let mut k = 0usize;
+    let mut first_x = 0.0_f64;
+    let mut first_y = 0.0_f64;
+    let mut last_x = 0.0_f64;
+    let mut last_y = 0.0_f64;
+    for (&xi, &yi) in x.iter().zip(y.iter()) {
+        if xi.is_finite() && yi.is_finite() {
+            if k == 0 {
+                first_x = xi;
+                first_y = yi;
+            }
+            last_x = xi;
+            last_y = yi;
+            k += 1;
+        }
+    }
+
+    // Zero-overhead fast path when inputs contain no non-finite entries.
+    if k == n {
+        return pearson_r_core(x, y, false);
+    }
+    if k < 2 {
+        return Err(SoError::InsufficientObservations {
+            context: "pearson_corr_nan".to_owned(),
+            required: 2,
+            actual: k,
+        });
+    }
+    if k == 2 {
+        if first_x == last_x || first_y == last_y {
+            return Err(SoError::InvalidInput(
+                "correlation is undefined when an input slice is constant".to_owned(),
+            ));
+        }
+        return Ok(if (last_x > first_x) == (last_y > first_y) {
+            1.0
+        } else {
+            -1.0
+        });
+    }
+
+    // Locate the exact 4-point pilot anchors (indices 0, k/3, 2k/3, k-1 of the filtered stream)
+    // so the 4-way chunked summation tree matches `pearson_r_core` bit-for-bit.
+    let need_mid_x = (first_x - last_x).abs() > 1.0e-6 * first_x.abs();
+    let need_mid_y = (first_y - last_y).abs() > 1.0e-6 * first_y.abs();
+    let (ax, ay) = if !need_mid_x && !need_mid_y {
+        (first_x, first_y)
+    } else {
+        let i1 = k / 3;
+        let i2 = (2 * k) / 3;
+        let mut mid1_x = first_x;
+        let mut mid1_y = first_y;
+        let mut mid2_x = last_x;
+        let mut mid2_y = last_y;
+        let mut seen = 0usize;
+        for (&xi, &yi) in x.iter().zip(y.iter()) {
+            if xi.is_finite() && yi.is_finite() {
+                if seen == i1 {
+                    mid1_x = xi;
+                    mid1_y = yi;
+                }
+                if seen == i2 {
+                    mid2_x = xi;
+                    mid2_y = yi;
+                    break;
+                }
+                seen += 1;
+            }
+        }
+        let ax = if !need_mid_x {
+            first_x
+        } else {
+            0.25 * ((first_x + last_x) + (mid1_x + mid2_x))
+        };
+        let ay = if !need_mid_y {
+            first_y
+        } else {
+            0.25 * ((first_y + last_y) + (mid1_y + mid2_y))
+        };
+        (ax, ay)
+    };
+
+    if ax.is_finite() && ay.is_finite() {
+        let mut sx0 = 0.0_f64;
+        let mut sx1 = 0.0_f64;
+        let mut sy0 = 0.0_f64;
+        let mut sy1 = 0.0_f64;
+        let mut sxx0 = 0.0_f64;
+        let mut sxx1 = 0.0_f64;
+        let mut syy0 = 0.0_f64;
+        let mut syy1 = 0.0_f64;
+        let mut sxy0 = 0.0_f64;
+        let mut sxy1 = 0.0_f64;
+
+        let mut bx = [0.0_f64; 4];
+        let mut by = [0.0_f64; 4];
+        let mut b_len = 0usize;
+
+        for (&xi, &yi) in x.iter().zip(y.iter()) {
+            if xi.is_finite() && yi.is_finite() {
+                bx[b_len] = xi;
+                by[b_len] = yi;
+                b_len += 1;
+                if b_len == 4 {
+                    let dx0 = bx[0] - ax;
+                    let dy0 = by[0] - ay;
+                    let dx1 = bx[1] - ax;
+                    let dy1 = by[1] - ay;
+                    let dx2 = bx[2] - ax;
+                    let dy2 = by[2] - ay;
+                    let dx3 = bx[3] - ax;
+                    let dy3 = by[3] - ay;
+                    sx0 += dx0 + dx2;
+                    sx1 += dx1 + dx3;
+                    sy0 += dy0 + dy2;
+                    sy1 += dy1 + dy3;
+                    sxx0 += dx0 * dx0 + dx2 * dx2;
+                    sxx1 += dx1 * dx1 + dx3 * dx3;
+                    syy0 += dy0 * dy0 + dy2 * dy2;
+                    syy1 += dy1 * dy1 + dy3 * dy3;
+                    sxy0 += dx0 * dy0 + dx2 * dy2;
+                    sxy1 += dx1 * dy1 + dx3 * dy3;
+                    b_len = 0;
+                }
+            }
+        }
+        for i in 0..b_len {
+            let dx = bx[i] - ax;
+            let dy = by[i] - ay;
+            sx0 += dx;
+            sy0 += dy;
+            sxx0 += dx * dx;
+            syy0 += dy * dy;
+            sxy0 += dx * dy;
+        }
+
+        let sum_dx = sx0 + sx1;
+        let sum_dy = sy0 + sy1;
+        let sxx = sxx0 + sxx1;
+        let syy = syy0 + syy1;
+        let sxy = sxy0 + sxy1;
+
+        if sxx.is_finite()
+            && syy.is_finite()
+            && sxy.is_finite()
+            && sum_dx.is_finite()
+            && sum_dy.is_finite()
+            && sxx > 1.0e-280
+            && syy > 1.0e-280
+        {
+            let kf = k as f64;
+            let vx = sxx - (sum_dx * sum_dx) / kf;
+            let vy = syy - (sum_dy * sum_dy) / kf;
+            if vx > 0.5 * sxx && vy > 0.5 * syy {
+                let cxy = sxy - (sum_dx * sum_dy) / kf;
+                return Ok(corr_ratio(cxy, vx, vy));
+            }
+        }
+    }
+
+    pearson_r_nan_equilibrated(x, y, k)
+}
+
+/// Reusable caller-owned workspace for steady-state zero-allocation pairwise-finite
+/// Spearman rank correlation ([`spearman_corr_nan_into`]).
+#[derive(Debug, Clone, Default)]
+pub struct SpearmanNanScratch {
+    xf: Vec<f64>,
+    yf: Vec<f64>,
+    order: Vec<usize>,
+    rx: Vec<f64>,
+    ry: Vec<f64>,
+}
+
+impl SpearmanNanScratch {
+    /// Construct an empty workspace (grows on first use and reuses capacity thereafter).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Construct a workspace pre-allocated for slices of length up to `capacity` so steady-state
+    /// calls to [`spearman_corr_nan_into`] perform zero heap allocations.
+    #[must_use]
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            xf: Vec::with_capacity(capacity),
+            yf: Vec::with_capacity(capacity),
+            order: Vec::with_capacity(capacity),
+            rx: Vec::with_capacity(capacity),
+            ry: Vec::with_capacity(capacity),
+        }
+    }
+}
+
+/// Pairwise-finite Spearman rank correlation $\rho \in [-1, 1]$ using caller-owned
+/// [`SpearmanNanScratch`] (zero heap allocations in steady state).
+///
+/// Considers only index pairs where both `x[i].is_finite()` and `y[i].is_finite()`, producing
+/// results **bit-identical (`0`-ULP)** to externally filtering pairwise-finite pairs and
+/// calling [`spearman_corr`].
+///
+/// # Errors
+///
+/// Returns [`SoError::DimensionMismatch`] if `x.len() != y.len()`,
+/// [`SoError::InsufficientObservations`] if fewer than 2 pairwise-finite pairs exist, or
+/// [`SoError::InvalidInput`] if either filtered series is constant.
+pub fn spearman_corr_nan_into(
+    x: &[f64],
+    y: &[f64],
+    scratch: &mut SpearmanNanScratch,
+) -> SoResult<f64> {
+    let n = x.len();
+    if n != y.len() {
+        return Err(SoError::DimensionMismatch {
+            context: "spearman_corr_nan_into".to_owned(),
+            expected: n,
+            actual: y.len(),
+        });
+    }
+    if n < 2 {
+        return Err(SoError::InsufficientObservations {
+            context: "spearman_corr_nan_into".to_owned(),
+            required: 2,
+            actual: n,
+        });
+    }
+
+    scratch.xf.clear();
+    scratch.yf.clear();
+    for (&xi, &yi) in x.iter().zip(y.iter()) {
+        if xi.is_finite() && yi.is_finite() {
+            scratch.xf.push(xi);
+            scratch.yf.push(yi);
+        }
+    }
+    let k = scratch.xf.len();
+    if k < 2 {
+        return Err(SoError::InsufficientObservations {
+            context: "spearman_corr_nan_into".to_owned(),
+            required: 2,
+            actual: k,
+        });
+    }
+
+    scratch.order.resize(k, 0);
+    scratch.rx.resize(k, 0.0);
+    scratch.ry.resize(k, 0.0);
+    rank_data_into(
+        &scratch.xf,
+        TieMethod::Average,
+        true,
+        &mut scratch.order,
+        &mut scratch.rx,
+    )?;
+    rank_data_into(
+        &scratch.yf,
+        TieMethod::Average,
+        true,
+        &mut scratch.order,
+        &mut scratch.ry,
+    )?;
+    spearman_ranks_corr(&scratch.rx, &scratch.ry)
+}
+
+/// Convenience pairwise-finite Spearman rank correlation $\rho \in [-1, 1]$ (allocates a
+/// temporary [`SpearmanNanScratch`]; prefer [`spearman_corr_nan_into`] in hot loops).
+///
+/// # Errors
+///
+/// Propagates validation and constant-input errors from [`spearman_corr_nan_into`].
+pub fn spearman_corr_nan(x: &[f64], y: &[f64]) -> SoResult<f64> {
+    let mut scratch = SpearmanNanScratch::with_capacity(x.len());
+    spearman_corr_nan_into(x, y, &mut scratch)
 }
 
 /// Scalar Spearman rank correlation $\rho \in [-1, 1]$ using average-tie ranks, accepting
@@ -2071,6 +2527,156 @@ pub fn corr_matrix(data: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
     }
 
     let mut corr = gram_xtx(z.as_ref())?;
+    for j in 0..p {
+        corr[(j, j)] = 1.0;
+        for i in (j + 1)..p {
+            let r = corr[(i, j)].clamp(-1.0, 1.0);
+            corr[(i, j)] = r;
+            corr[(j, i)] = r;
+        }
+    }
+    Ok(corr)
+}
+
+/// Sample Spearman rank correlation matrix ($p \times p$) for an $n \times p$ observation matrix.
+///
+/// Ranks each column **once** via [`rank_data_into`] (using average-tie ranks and exact
+/// half-integer mean $\mu = (n + 1) / 2$) before $\ell_2$-normalization and SIMD Gram
+/// multiplication (`gram_xtx`), reducing $O(p^2 n \log n)$ pairwise ranking work to
+/// $O(p n \log n)$ sorts plus one SIMD Gram product.
+///
+/// # Errors
+///
+/// Returns [`SoError::InvalidInput`] if `data.ncols() == 0` or any column has zero variance,
+/// [`SoError::InsufficientObservations`] if `data.nrows() < 2`, or
+/// [`SoError::NonFiniteInput`] if any entry is non-finite.
+pub fn spearman_corr_matrix(data: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
+    let n = data.nrows();
+    let p = data.ncols();
+    if p == 0 {
+        return Err(SoError::InvalidInput(
+            "spearman_corr_matrix: data must have at least one column".to_owned(),
+        ));
+    }
+    if n < 2 {
+        return Err(SoError::InsufficientObservations {
+            context: "spearman_corr_matrix".to_owned(),
+            required: 2,
+            actual: n,
+        });
+    }
+    validate_finite_mat("data", data)?;
+
+    let mu = 0.5 * ((n + 1) as f64);
+
+    if p == 1 {
+        let mut col_buf = vec![0.0_f64; n];
+        for (i, slot) in col_buf.iter_mut().enumerate() {
+            *slot = data[(i, 0)];
+        }
+        let first = col_buf[0];
+        if col_buf.iter().all(|&v| v == first) {
+            return Err(SoError::InvalidInput(
+                "spearman_corr_matrix: column 0 has zero variance".to_owned(),
+            ));
+        }
+        let mut out = Mat::<f64>::zeros(1, 1);
+        out[(0, 0)] = 1.0;
+        return Ok(out);
+    }
+
+    if p == 2 {
+        let mut col0 = vec![0.0_f64; n];
+        let mut col1 = vec![0.0_f64; n];
+        for i in 0..n {
+            col0[i] = data[(i, 0)];
+            col1[i] = data[(i, 1)];
+        }
+        let mut order = vec![0usize; n];
+        let mut r0 = vec![0.0_f64; n];
+        let mut r1 = vec![0.0_f64; n];
+        rank_data_into(&col0, TieMethod::Average, true, &mut order, &mut r0)?;
+        rank_data_into(&col1, TieMethod::Average, true, &mut order, &mut r1)?;
+        let rho = spearman_ranks_corr(&r0, &r1).map_err(|_| {
+            let c0 = col0.iter().all(|&v| v == col0[0]);
+            let col_idx = if c0 { 0 } else { 1 };
+            SoError::InvalidInput(format!(
+                "spearman_corr_matrix: column {col_idx} has zero variance"
+            ))
+        })?;
+        let mut out = Mat::<f64>::zeros(2, 2);
+        out[(0, 0)] = 1.0;
+        out[(1, 1)] = 1.0;
+        out[(0, 1)] = rho;
+        out[(1, 0)] = rho;
+        return Ok(out);
+    }
+
+    // Rank each column once into normalized centered rank columns of `z` (column-major).
+    let mut z_cols: Vec<f64> = vec![0.0_f64; n * p];
+    let use_par = p >= 8 && n.saturating_mul(p) >= 8_192;
+    if use_par {
+        let res: SoResult<()> =
+            z_cols
+                .par_chunks_exact_mut(n)
+                .enumerate()
+                .try_for_each(|(j, z_col)| {
+                    let mut col_buf = vec![0.0_f64; n];
+                    if let Some((src, col_stride)) = data.try_strided_col_major() {
+                        col_buf.copy_from_slice(&src[j * col_stride..j * col_stride + n]);
+                    } else {
+                        for (i, slot) in col_buf.iter_mut().enumerate() {
+                            *slot = data[(i, j)];
+                        }
+                    }
+                    let mut order = vec![0usize; n];
+                    rank_data_into(&col_buf, TieMethod::Average, true, &mut order, z_col)?;
+                    for slot in z_col.iter_mut() {
+                        *slot -= mu;
+                    }
+                    let norm = l2_norm(z_col);
+                    if norm <= 0.0 || !norm.is_finite() {
+                        return Err(SoError::InvalidInput(format!(
+                            "spearman_corr_matrix: column {j} has zero variance"
+                        )));
+                    }
+                    let inv_norm = 1.0 / norm;
+                    for slot in z_col.iter_mut() {
+                        *slot *= inv_norm;
+                    }
+                    Ok(())
+                });
+        res?;
+    } else {
+        let mut col_buf = vec![0.0_f64; n];
+        let mut order = vec![0usize; n];
+        for (j, z_col) in z_cols.chunks_exact_mut(n).enumerate() {
+            if let Some((src, col_stride)) = data.try_strided_col_major() {
+                col_buf.copy_from_slice(&src[j * col_stride..j * col_stride + n]);
+            } else {
+                for (i, slot) in col_buf.iter_mut().enumerate() {
+                    *slot = data[(i, j)];
+                }
+            }
+            rank_data_into(&col_buf, TieMethod::Average, true, &mut order, z_col)?;
+            for slot in z_col.iter_mut() {
+                *slot -= mu;
+            }
+            let norm = l2_norm(z_col);
+            if norm <= 0.0 || !norm.is_finite() {
+                return Err(SoError::InvalidInput(format!(
+                    "spearman_corr_matrix: column {j} has zero variance"
+                )));
+            }
+            let inv_norm = 1.0 / norm;
+            for slot in z_col.iter_mut() {
+                *slot *= inv_norm;
+            }
+        }
+    }
+
+    let z_ref = mat_ref_col_major(&z_cols, n, p)?;
+    let mut corr = gram_xtx(z_ref)?;
     for j in 0..p {
         corr[(j, j)] = 1.0;
         for i in (j + 1)..p {
@@ -3668,5 +4274,224 @@ mod tests {
         let cm_sub = cfg_sub.corr_matrix(m_sub.as_ref()).unwrap();
         let cm_up = cfg_sub.corr_matrix(m_up.as_ref()).unwrap();
         assert_eq!(cm_sub[(0, 1)].to_bits(), cm_up[(0, 1)].to_bits());
+    }
+
+    #[test]
+    fn spearman_corr_from_ranks_0_ulp_parity_and_errors() {
+        use so_core::SoRng;
+
+        let mut rng = SoRng::seed(2026_0921);
+        for &n in &[2usize, 3, 7, 16, 64, 300, 2500] {
+            let x: Vec<f64> = (0..n).map(|_| rng.standard_normal()).collect();
+            let y: Vec<f64> = (0..n)
+                .map(|i| 0.7 * x[i] + 0.3 * rng.standard_normal())
+                .collect();
+            let rx = rank_data(&x, TieMethod::Average).unwrap();
+            let ry = rank_data(&y, TieMethod::Average).unwrap();
+            let rho_direct = spearman_corr(&x, &y).unwrap();
+            let rho_ranks = spearman_corr_from_ranks(&rx, &ry).unwrap();
+            assert_eq!(rho_direct.to_bits(), rho_ranks.to_bits(), "n={n}");
+
+            // Heavily tied + -0.0
+            let xt: Vec<f64> = (0..n)
+                .map(|i| {
+                    if i % 5 == 0 {
+                        -0.0
+                    } else {
+                        ((i * 7) % 5) as f64
+                    }
+                })
+                .collect();
+            let yt: Vec<f64> = (0..n).map(|i| ((i * 11) % 4) as f64).collect();
+            let rxt = rank_data(&xt, TieMethod::Average).unwrap();
+            let ryt = rank_data(&yt, TieMethod::Average).unwrap();
+            assert_eq!(
+                spearman_corr(&xt, &yt).unwrap().to_bits(),
+                spearman_corr_from_ranks(&rxt, &ryt).unwrap().to_bits(),
+                "tied n={n}"
+            );
+        }
+
+        // Exact ±1.0 on strictly monotone ranks and error validation
+        assert_eq!(
+            spearman_corr_from_ranks(&[1.0, 2.0, 3.0], &[1.0, 2.0, 3.0]).unwrap(),
+            1.0
+        );
+        assert_eq!(
+            spearman_corr_from_ranks(&[1.0, 2.0, 3.0], &[3.0, 2.0, 1.0]).unwrap(),
+            -1.0
+        );
+        assert!(matches!(
+            spearman_corr_from_ranks(&[1.0, 2.0], &[1.0]),
+            Err(SoError::DimensionMismatch { .. })
+        ));
+        assert!(matches!(
+            spearman_corr_from_ranks(&[1.0], &[1.0]),
+            Err(SoError::InsufficientObservations { .. })
+        ));
+        assert!(matches!(
+            spearman_corr_from_ranks(&[2.0, 2.0, 2.0], &[1.0, 2.0, 3.0]),
+            Err(SoError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            spearman_corr_from_ranks(&[1.0, f64::NAN, 3.0], &[1.0, 2.0, 3.0]),
+            Err(SoError::NonFiniteInput { name, index: 1 }) if name == "rx"
+        ));
+    }
+
+    #[test]
+    fn spearman_corr_matrix_matches_pairwise_spearman_corr() {
+        use so_core::SoRng;
+
+        let mut rng = SoRng::seed(2026_0922);
+        for &(n, p) in &[(10usize, 1usize), (15, 2), (40, 5), (300, 12)] {
+            let mat = Mat::from_fn(n, p, |i, j| {
+                if j % 3 == 0 {
+                    ((i * (j + 2)) % 7) as f64 // ties (j+2 never divisible by 7 for j in 0,3,6,9)
+                } else {
+                    rng.standard_normal() + 0.3 * (i as f64) / (n as f64)
+                }
+            });
+            let sm = spearman_corr_matrix(mat.as_ref()).unwrap();
+            assert_eq!(sm.nrows(), p);
+            assert_eq!(sm.ncols(), p);
+            for j in 0..p {
+                assert_eq!(sm[(j, j)], 1.0);
+                for i in (j + 1)..p {
+                    assert_eq!(sm[(i, j)].to_bits(), sm[(j, i)].to_bits());
+                    let ci: Vec<f64> = (0..n).map(|r| mat[(r, i)]).collect();
+                    let cj: Vec<f64> = (0..n).map(|r| mat[(r, j)]).collect();
+                    let ref_rho = spearman_corr(&ci, &cj).unwrap();
+                    if p == 2 {
+                        assert_eq!(sm[(i, j)].to_bits(), ref_rho.to_bits());
+                    } else {
+                        assert!(
+                            (sm[(i, j)] - ref_rho).abs() < 1.0e-14,
+                            "n={n} p={p} ({i},{j}): got={} ref={ref_rho}",
+                            sm[(i, j)]
+                        );
+                    }
+                }
+            }
+        }
+
+        // Error cases: constant column, n < 2, NaN
+        let const_mat = Mat::from_fn(5, 3, |i, j| if j == 1 { 7.0 } else { i as f64 });
+        assert!(matches!(
+            spearman_corr_matrix(const_mat.as_ref()),
+            Err(SoError::InvalidInput(_))
+        ));
+        let tiny = Mat::from_fn(1, 2, |_, j| j as f64);
+        assert!(matches!(
+            spearman_corr_matrix(tiny.as_ref()),
+            Err(SoError::InsufficientObservations { .. })
+        ));
+    }
+
+    #[test]
+    fn pearson_and_spearman_corr_nan_0_ulp_parity_with_external_filter() {
+        use so_core::SoRng;
+
+        let mut rng = SoRng::seed(2026_0923);
+        let mut scratch = SpearmanNanScratch::with_capacity(2500);
+
+        for &n in &[2usize, 5, 17, 128, 300, 2500] {
+            for &nan_rate in &[0.0_f64, 0.10, 0.45] {
+                let mut x = Vec::with_capacity(n);
+                let mut y = Vec::with_capacity(n);
+                for i in 0..n {
+                    let xv = rng.standard_normal();
+                    let yv = 0.6 * xv + 0.8 * rng.standard_normal();
+                    let drop_x =
+                        nan_rate > 0.0 && ((i * 19 + 3) % 100) < (nan_rate * 100.0) as usize;
+                    let drop_y =
+                        nan_rate > 0.0 && ((i * 31 + 7) % 100) < (nan_rate * 100.0) as usize;
+                    x.push(if drop_x {
+                        if i % 2 == 0 { f64::NAN } else { f64::INFINITY }
+                    } else {
+                        xv
+                    });
+                    y.push(if drop_y {
+                        if i % 2 == 0 {
+                            f64::NAN
+                        } else {
+                            f64::NEG_INFINITY
+                        }
+                    } else {
+                        yv
+                    });
+                }
+
+                let mut xf = Vec::new();
+                let mut yf = Vec::new();
+                for (&xi, &yi) in x.iter().zip(y.iter()) {
+                    if xi.is_finite() && yi.is_finite() {
+                        xf.push(xi);
+                        yf.push(yi);
+                    }
+                }
+
+                let p_nan = pearson_corr_nan(&x, &y);
+                let s_nan = spearman_corr_nan_into(&x, &y, &mut scratch);
+                let s_conv = spearman_corr_nan(&x, &y);
+
+                if xf.len() < 2 {
+                    assert!(matches!(
+                        p_nan,
+                        Err(SoError::InsufficientObservations { .. })
+                    ));
+                    assert!(matches!(
+                        s_nan,
+                        Err(SoError::InsufficientObservations { .. })
+                    ));
+                } else {
+                    let p_ref = pearson_corr(&xf, &yf).unwrap();
+                    let s_ref = spearman_corr(&xf, &yf).unwrap();
+                    assert_eq!(
+                        p_nan.unwrap().to_bits(),
+                        p_ref.to_bits(),
+                        "pearson_nan n={n}"
+                    );
+                    assert_eq!(
+                        s_nan.unwrap().to_bits(),
+                        s_ref.to_bits(),
+                        "spearman_nan n={n}"
+                    );
+                    assert_eq!(s_conv.unwrap().to_bits(), s_ref.to_bits());
+                }
+            }
+        }
+
+        // Large-offset Sterbenz shift (1e13 + eps) & extreme scale (1e305) with NaNs
+        let x_shift = [
+            f64::NAN,
+            1.0e13 + 1.0,
+            1.0e13 + 2.0,
+            1.0e13 + 3.0,
+            1.0e13 + 4.0,
+            1.0e13 + 5.0,
+        ];
+        let y_shift = [0.0, 10.0, f64::NAN, 30.0, 41.0, 50.0];
+        let xf = [1.0e13 + 1.0, 1.0e13 + 3.0, 1.0e13 + 4.0, 1.0e13 + 5.0];
+        let yf = [10.0, 30.0, 41.0, 50.0];
+        assert_eq!(
+            pearson_corr_nan(&x_shift, &y_shift).unwrap().to_bits(),
+            pearson_corr(&xf, &yf).unwrap().to_bits()
+        );
+
+        let x_big = [1.0e305, f64::NAN, 2.0e305, 3.0e305, 4.0e305];
+        let y_big = [2.0e-305, 9.0e-305, 4.0e-305, 6.0e-305, 7.5e-305];
+        let xf_b = [1.0e305, 2.0e305, 3.0e305, 4.0e305];
+        let yf_b = [2.0e-305, 4.0e-305, 6.0e-305, 7.5e-305];
+        assert_eq!(
+            pearson_corr_nan(&x_big, &y_big).unwrap().to_bits(),
+            pearson_corr(&xf_b, &yf_b).unwrap().to_bits()
+        );
+
+        // Steady-state capacity never grew beyond initial 2500
+        assert_eq!(scratch.xf.capacity(), 2500);
+        assert_eq!(scratch.yf.capacity(), 2500);
+        assert_eq!(scratch.rx.capacity(), 2500);
+        assert_eq!(scratch.ry.capacity(), 2500);
     }
 }

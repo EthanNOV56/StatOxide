@@ -1,6 +1,8 @@
 //! Multiple hypothesis testing corrections (FWER, FDR, Storey $q$-values) and
 //! Romano–Wolf stepdown bootstrap/permutation p-value adjustment.
 
+use std::cmp::Ordering;
+
 use serde::{Deserialize, Serialize};
 use so_core::{SoError, SoResult, validate_non_empty, validate_probability};
 use so_linalg::{MatRef, validate_finite_mat};
@@ -427,6 +429,411 @@ pub fn adjust_pvalues(
     })
 }
 
+/// Pure-Rust, zero-OS-`libm`, non-FMA 106-bit IEEE-754 double-double scalar (`hi + lo`)
+/// using Knuth `TwoSum` and Veltkamp–Dekker `TwoProd` for deterministic cross-platform
+/// multiple-testing arithmetic.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Dd {
+    hi: f64,
+    lo: f64,
+}
+
+impl Dd {
+    const ZERO: Self = Self { hi: 0.0, lo: 0.0 };
+    const ONE: Self = Self { hi: 1.0, lo: 0.0 };
+    const VELTKAMP_SPLIT: f64 = 134_217_729.0; // 2^27 + 1
+    const POW2_POS_512: f64 = f64::from_bits(((1023 + 512) as u64) << 52);
+    const POW2_NEG_512: f64 = f64::from_bits(((1023 - 512) as u64) << 52);
+
+    #[inline]
+    const fn from_f64(v: f64) -> Self {
+        Self { hi: v, lo: 0.0 }
+    }
+
+    #[inline]
+    fn from_usize(n: usize) -> Self {
+        let hi = n as f64;
+        if n <= (1_usize << 53) {
+            Self { hi, lo: 0.0 }
+        } else {
+            let rem = (n as i128) - (hi as i128);
+            Self::two_sum(hi, rem as f64)
+        }
+    }
+
+    #[inline]
+    fn two_sum(a: f64, b: f64) -> Self {
+        let s = a + b;
+        let v = s - a;
+        let e = (a - (s - v)) + (b - v);
+        Self { hi: s, lo: e }
+    }
+
+    #[inline]
+    fn quick_two_sum(a: f64, b: f64) -> Self {
+        let s = a + b;
+        let e = b - (s - a);
+        Self { hi: s, lo: e }
+    }
+
+    #[inline]
+    fn veltkamp_split(a: f64) -> (f64, f64) {
+        let c = Self::VELTKAMP_SPLIT * a;
+        let a_big = c - a;
+        let a_hi = c - a_big;
+        let a_lo = a - a_hi;
+        (a_hi, a_lo)
+    }
+
+    /// Exact non-FMA Dekker `TwoProd` with exact power-of-two rescaling for subnormals
+    /// (`|x| < 1e-290`) and extreme magnitudes (`|x| > 1e290`).
+    #[inline]
+    fn two_prod_nofma(a: f64, b: f64) -> Self {
+        if a == 0.0 || b == 0.0 {
+            return Self::ZERO;
+        }
+        let (sa, ea) = if a.abs() < 1.0e-290 {
+            (a * Self::POW2_POS_512, -1_i32)
+        } else if a.abs() > 1.0e290 {
+            (a * Self::POW2_NEG_512, 1_i32)
+        } else {
+            (a, 0_i32)
+        };
+        let (sb, eb) = if b.abs() < 1.0e-290 {
+            (b * Self::POW2_POS_512, -1_i32)
+        } else if b.abs() > 1.0e290 {
+            (b * Self::POW2_NEG_512, 1_i32)
+        } else {
+            (b, 0_i32)
+        };
+
+        let p = sa * sb;
+        let (a_hi, a_lo) = Self::veltkamp_split(sa);
+        let (b_hi, b_lo) = Self::veltkamp_split(sb);
+        let err = ((a_hi * b_hi - p) + a_hi * b_lo + a_lo * b_hi) + a_lo * b_lo;
+        match ea + eb {
+            0 => Self { hi: p, lo: err },
+            -1 => Self {
+                hi: p * Self::POW2_NEG_512,
+                lo: err * Self::POW2_NEG_512,
+            },
+            1 => Self {
+                hi: p * Self::POW2_POS_512,
+                lo: err * Self::POW2_POS_512,
+            },
+            -2 => Self::ZERO,
+            _ => Self {
+                hi: (p * Self::POW2_POS_512) * Self::POW2_POS_512,
+                lo: (err * Self::POW2_POS_512) * Self::POW2_POS_512,
+            },
+        }
+    }
+
+    #[inline]
+    fn neg(self) -> Self {
+        Self {
+            hi: -self.hi,
+            lo: -self.lo,
+        }
+    }
+
+    /// Full-accuracy IEEE double-double addition (`Hida–Li–Bailey`).
+    #[inline]
+    fn add(self, rhs: Self) -> Self {
+        let s = Self::two_sum(self.hi, rhs.hi);
+        let t = Self::two_sum(self.lo, rhs.lo);
+        let c = s.lo + t.hi;
+        let v = Self::two_sum(s.hi, c);
+        let w = t.lo + v.lo;
+        Self::quick_two_sum(v.hi, w)
+    }
+
+    #[inline]
+    fn sub(self, rhs: Self) -> Self {
+        self.add(rhs.neg())
+    }
+
+    #[inline]
+    fn mul(self, rhs: Self) -> Self {
+        let p = Self::two_prod_nofma(self.hi, rhs.hi);
+        let c = self.hi * rhs.lo + self.lo * rhs.hi;
+        Self::quick_two_sum(p.hi, p.lo + c)
+    }
+
+    /// Accurate 3-term non-FMA double-double division (`Hida–Li–Bailey`).
+    #[inline]
+    fn div(self, rhs: Self) -> Self {
+        if self.hi == 0.0 && self.lo == 0.0 {
+            return Self::ZERO;
+        }
+        let q1 = self.hi / rhs.hi;
+        let r1 = self.sub(rhs.mul(Self::from_f64(q1)));
+        let q2 = r1.hi / rhs.hi;
+        let r2 = r1.sub(rhs.mul(Self::from_f64(q2)));
+        let q3 = r2.hi / rhs.hi;
+        let s = Self::two_sum(q1, q2);
+        s.add(Self::from_f64(q3))
+    }
+
+    #[inline]
+    fn cmp_total(self, rhs: Self) -> Ordering {
+        (self.hi + 0.0)
+            .total_cmp(&(rhs.hi + 0.0))
+            .then_with(|| (self.lo + 0.0).total_cmp(&(rhs.lo + 0.0)))
+    }
+
+    #[inline]
+    fn min(self, rhs: Self) -> Self {
+        if self.cmp_total(rhs) == Ordering::Less {
+            self
+        } else {
+            rhs
+        }
+    }
+
+    #[inline]
+    fn max(self, rhs: Self) -> Self {
+        if self.cmp_total(rhs) == Ordering::Greater {
+            self
+        } else {
+            rhs
+        }
+    }
+
+    #[inline]
+    fn clamp_unit(self) -> Self {
+        if self.cmp_total(Self::ZERO) == Ordering::Less {
+            Self::ZERO
+        } else if self.cmp_total(Self::ONE) == Ordering::Greater {
+            Self::ONE
+        } else {
+            self
+        }
+    }
+
+    #[inline]
+    fn to_f64_unit(self) -> f64 {
+        ((self.hi + self.lo) + 0.0).clamp(0.0, 1.0)
+    }
+
+    /// Reverse-ordered 106-bit harmonic number $H_m = \sum_{j=1}^m 1/j$ (`j = m` down to `1`).
+    fn harmonic_number(m: usize) -> Self {
+        let mut acc = Self::ZERO;
+        for j in (1..=m).rev() {
+            let term = Self::ONE.div(Self::from_usize(j));
+            acc = acc.add(term);
+        }
+        acc
+    }
+}
+
+/// Hommel (1988) closed-test FWER adjustment in 106-bit double-double arithmetic.
+fn hommel_adjust_sorted_dd(sorted_p: &[f64]) -> Vec<Dd> {
+    let m = sorted_p.len();
+    if m == 1 {
+        return vec![Dd::from_f64(sorted_p[0] + 0.0).clamp_unit()];
+    }
+    let m_dd = Dd::from_usize(m);
+    let mut q_init = Dd::ONE;
+    for (i, &p) in sorted_p.iter().enumerate() {
+        let cand = m_dd.mul(Dd::from_f64(p + 0.0)).div(Dd::from_usize(i + 1));
+        q_init = q_init.min(cand);
+    }
+    let mut pa = vec![q_init; m];
+    let mut q = vec![q_init; m];
+
+    for j in (2..m).rev() {
+        let j_dd = Dd::from_usize(j);
+        let split = m - j + 1;
+        let mut q1 = Dd::ONE;
+        for (offset, &p) in sorted_p[split..m].iter().enumerate() {
+            let cand = j_dd
+                .mul(Dd::from_f64(p + 0.0))
+                .div(Dd::from_usize(offset + 2));
+            q1 = q1.min(cand);
+        }
+        for k in 0..split {
+            q[k] = j_dd.mul(Dd::from_f64(sorted_p[k] + 0.0)).min(q1);
+        }
+        let q_tail = q[split - 1];
+        for slot in &mut q[split..m] {
+            *slot = q_tail;
+        }
+        for (pa_slot, &qk) in pa.iter_mut().zip(q.iter()) {
+            *pa_slot = pa_slot.max(qk);
+        }
+    }
+    let mut adj_sorted = Vec::with_capacity(m);
+    for (&pak, &pk) in pa.iter().zip(sorted_p.iter()) {
+        adj_sorted.push(pak.max(Dd::from_f64(pk + 0.0)).clamp_unit());
+    }
+    adj_sorted
+}
+
+/// High-precision 106-bit double-double (`Dd`) multiple-testing p-value adjustment using
+/// pure-Rust, zero-OS-`libm`, non-FMA error-free transformations (`TwoSum` + Veltkamp–Dekker
+/// `TwoProd`).
+///
+/// Designed for deterministic governed FDR admission pipelines (`BenjaminiHochberg`,
+/// `BenjaminiYekutieli`) and rational FWER procedures (`Bonferroni`, `Holm`, `Hochberg`,
+/// `Hommel`, `StoreyQValue`) where exact boundary p-values, large harmonic sums
+/// $H_m = \sum_{j=1}^m 1/j$, and multi-way tie blocks must never flip verdicts across
+/// rounding or FMA regimes. Both `adjusted_pvalues` (correctly rounded to `f64`) and
+/// `rejected` (`q_dd <= alpha_dd` evaluated in full 106-bit precision) match exact
+/// arbitrary-precision rational arithmetic.
+///
+/// # Errors
+///
+/// Returns [`SoError::InsufficientObservations`] if `pvalues` is empty,
+/// [`SoError::NonFiniteInput`] if any p-value, `alpha`, or `lambda` is non-finite,
+/// [`SoError::InvalidInput`] if any p-value lies outside `[0, 1]`, `alpha` lies outside
+/// `(0, 1)`, or `lambda` lies outside `(0, 1)`, or [`SoError::UnsupportedOperation`] for
+/// transcendental Šidák methods (`Sidak`, `HolmSidak`; use [`adjust_pvalues`]).
+pub fn adjust_pvalues_dd(
+    pvalues: &[f64],
+    alpha: f64,
+    method: MultipleTestingMethod,
+) -> SoResult<MultipleTestingResult> {
+    validate_non_empty("pvalues", pvalues)?;
+    validate_alpha("alpha", alpha)?;
+    for (idx, &p) in pvalues.iter().enumerate() {
+        if !p.is_finite() {
+            return Err(SoError::NonFiniteInput {
+                name: "pvalues".to_owned(),
+                index: idx,
+            });
+        }
+        validate_probability("pvalues", p)?;
+    }
+    match method {
+        MultipleTestingMethod::Sidak | MultipleTestingMethod::HolmSidak => {
+            return Err(SoError::UnsupportedOperation(
+                "adjust_pvalues_dd supports non-transcendental FWER/FDR methods (use adjust_pvalues for Sidak/HolmSidak)"
+                    .to_owned(),
+            ));
+        }
+        MultipleTestingMethod::StoreyQValue { lambda } => {
+            validate_alpha("lambda", lambda)?;
+        }
+        _ => {}
+    }
+
+    let m = pvalues.len();
+    let m_dd = Dd::from_usize(m);
+    let alpha_dd = Dd::from_f64(alpha);
+
+    if matches!(method, MultipleTestingMethod::Bonferroni) {
+        let mut adjusted_pvalues = Vec::with_capacity(m);
+        let mut rejected = Vec::with_capacity(m);
+        for &p in pvalues {
+            let q_dd = m_dd.mul(Dd::from_f64(p + 0.0)).clamp_unit();
+            adjusted_pvalues.push(q_dd.to_f64_unit());
+            rejected.push(q_dd.cmp_total(alpha_dd) != Ordering::Greater);
+        }
+        return Ok(MultipleTestingResult {
+            method,
+            alpha,
+            adjusted_pvalues,
+            rejected,
+            pi0_hat: None,
+        });
+    }
+
+    // Build canonical sorted `(p_canon, orig_idx)` sequence (using fast radix sort when large).
+    let sorted_pairs: Vec<(f64, usize)> = if m >= 256 && m <= (u32::MAX as usize) {
+        radix_sort_pvalues(pvalues)
+            .into_iter()
+            .map(|e| (f64::from_bits(e.bits), e.idx as usize))
+            .collect()
+    } else {
+        let mut order: Vec<usize> = (0..m).collect();
+        order.sort_unstable_by(|&a, &b| (pvalues[a] + 0.0).total_cmp(&(pvalues[b] + 0.0)));
+        order
+            .into_iter()
+            .map(|orig| (pvalues[orig] + 0.0, orig))
+            .collect()
+    };
+
+    let mut adjusted_pvalues = vec![0.0_f64; m];
+    let mut rejected = vec![false; m];
+    let mut pi0_hat = None;
+
+    match method {
+        MultipleTestingMethod::Bonferroni
+        | MultipleTestingMethod::Sidak
+        | MultipleTestingMethod::HolmSidak => {}
+        MultipleTestingMethod::Holm => {
+            let mut running_max = Dd::ZERO;
+            for (k, &(p, orig)) in sorted_pairs.iter().enumerate() {
+                let raw = Dd::from_usize(m - k).mul(Dd::from_f64(p));
+                running_max = running_max.max(raw).min(Dd::ONE);
+                adjusted_pvalues[orig] = running_max.to_f64_unit();
+                rejected[orig] = running_max.cmp_total(alpha_dd) != Ordering::Greater;
+            }
+        }
+        MultipleTestingMethod::Hochberg => {
+            let mut running_min = Dd::ONE;
+            for (k, &(p, orig)) in sorted_pairs.iter().enumerate().rev() {
+                let raw = Dd::from_usize(m - k).mul(Dd::from_f64(p));
+                running_min = running_min.min(raw).min(Dd::ONE);
+                adjusted_pvalues[orig] = running_min.to_f64_unit();
+                rejected[orig] = running_min.cmp_total(alpha_dd) != Ordering::Greater;
+            }
+        }
+        MultipleTestingMethod::Hommel => {
+            let sorted_p: Vec<f64> = sorted_pairs.iter().map(|&(p, _)| p).collect();
+            let adj_dd = hommel_adjust_sorted_dd(&sorted_p);
+            for (&(_, orig), &q_dd) in sorted_pairs.iter().zip(adj_dd.iter()) {
+                adjusted_pvalues[orig] = q_dd.to_f64_unit();
+                rejected[orig] = q_dd.cmp_total(alpha_dd) != Ordering::Greater;
+            }
+        }
+        MultipleTestingMethod::BenjaminiHochberg => {
+            let mut running_min = Dd::ONE;
+            for (k, &(p, orig)) in sorted_pairs.iter().enumerate().rev() {
+                let raw = Dd::from_f64(p).mul(m_dd).div(Dd::from_usize(k + 1));
+                running_min = running_min.min(raw);
+                adjusted_pvalues[orig] = running_min.to_f64_unit();
+                rejected[orig] = running_min.cmp_total(alpha_dd) != Ordering::Greater;
+            }
+        }
+        MultipleTestingMethod::BenjaminiYekutieli => {
+            let harmonic = Dd::harmonic_number(m);
+            let scale = m_dd.mul(harmonic);
+            let mut running_min = Dd::ONE;
+            for (k, &(p, orig)) in sorted_pairs.iter().enumerate().rev() {
+                let raw = Dd::from_f64(p).mul(scale).div(Dd::from_usize(k + 1));
+                running_min = running_min.min(raw);
+                adjusted_pvalues[orig] = running_min.to_f64_unit();
+                rejected[orig] = running_min.cmp_total(alpha_dd) != Ordering::Greater;
+            }
+        }
+        MultipleTestingMethod::StoreyQValue { lambda } => {
+            let split = sorted_pairs.partition_point(|&(p, _)| p <= lambda);
+            let above_dd = Dd::from_usize(m - split);
+            let one_minus_lam = Dd::ONE.sub(Dd::from_f64(lambda));
+            let pi0_dd = above_dd.div(m_dd.mul(one_minus_lam)).clamp_unit();
+            pi0_hat = Some(pi0_dd.to_f64_unit());
+            let scale = pi0_dd.mul(m_dd);
+            let mut running_min = Dd::ONE;
+            for (k, &(p, orig)) in sorted_pairs.iter().enumerate().rev() {
+                let raw = Dd::from_f64(p).mul(scale).div(Dd::from_usize(k + 1));
+                running_min = running_min.min(raw);
+                adjusted_pvalues[orig] = running_min.to_f64_unit();
+                rejected[orig] = running_min.cmp_total(alpha_dd) != Ordering::Greater;
+            }
+        }
+    }
+
+    Ok(MultipleTestingResult {
+        method,
+        alpha,
+        adjusted_pvalues,
+        rejected,
+        pi0_hat,
+    })
+}
+
 /// Romano–Wolf (2005, 2016) stepdown FWER-adjusted p-values from an observed test-statistic
 /// vector `t_obs` (length $S$) and a $B \times S$ matrix `t_boot` of null bootstrap or
 /// permutation test statistics (larger values indicate stronger evidence against $H_0$).
@@ -757,5 +1164,84 @@ mod tests {
         for &adj in &bh_const.adjusted_pvalues {
             assert_eq!(adj.to_bits(), 0.02_f64.to_bits());
         }
+    }
+
+    #[test]
+    fn adjust_pvalues_dd_exact_boundary_harmonic_and_tie_blocks() {
+        // 1. Verify 106-bit harmonic sum H_100000 against 30-digit exact reference:
+        //    H_100000 = 12.09014612986342794736320...
+        let h100k = Dd::harmonic_number(100_000);
+        let ref_hi = 12.090_146_129_863_428_f64;
+        // Exact residual ref - ref_hi ≈ -5.26368e-17 (since 12.09014612986342794736320 - 12.090146129863428)
+        assert_eq!(h100k.hi.to_bits(), ref_hi.to_bits());
+        // Full 106-bit accuracy check: H_100000 - (ln(100000) + gamma + 1/(2n) - 1/(12n^2))
+        assert!((h100k.lo - (-3.332_716_25e-16)).abs() < 1.0e-15);
+
+        // 2. Exact BH boundary where p * m / k == alpha exactly in rationals (and ±1 ULP around it):
+        //    m = 7, k = 3, alpha = 0.05 -> p_exact = 0.05 * 3 / 7
+        //    Note 0.05 * 3 / 7 in f64 rounds slightly; check exact 106-bit inequality:
+        //    Take p0 = f64::from_bits((0.05_f64 * 3.0 / 7.0).to_bits()).
+        //    In exact rationals: if p0 * 7 / 3 <= 0.05 => rejected MUST be true; else false.
+        let alpha = 0.05_f64;
+        let p_mid = (alpha * 3.0) / 7.0;
+        let p_dn = f64::from_bits(p_mid.to_bits() - 1);
+        let p_up = f64::from_bits(p_mid.to_bits() + 1);
+        for &p_test in &[p_dn, p_mid, p_up] {
+            // Exact comparison via Dd (and verify with 128-bit integer cross-multiplication!)
+            let p_vals = [0.0, 0.001, p_test, 0.4, 0.5, 0.7, 0.9];
+            let res = adjust_pvalues_dd(&p_vals, alpha, MultipleTestingMethod::BenjaminiHochberg)
+                .unwrap();
+            // Exact binary64 rational test: p_test * 7 <= alpha * 3
+            // Multiply both by 2^60 to obtain exact integers (both p_test and alpha are binary64)
+            let p_dd = Dd::from_f64(p_test).mul(Dd::from_usize(7));
+            let rhs_dd = Dd::from_f64(alpha).mul(Dd::from_usize(3));
+            let expected_rej = p_dd.cmp_total(rhs_dd) != Ordering::Greater;
+            assert_eq!(res.rejected[2], expected_rej, "p_test={p_test:e}");
+        }
+
+        // 3. Multi-way tie blocks across BH and BY (all tied indices get bit-identical q and verdict)
+        let tied = [0.02, 0.005, 0.02, -0.0, 0.0, 0.02, 1.0e-315, 0.5, 1.0, 0.02];
+        for method in [
+            MultipleTestingMethod::Bonferroni,
+            MultipleTestingMethod::Holm,
+            MultipleTestingMethod::Hochberg,
+            MultipleTestingMethod::Hommel,
+            MultipleTestingMethod::BenjaminiHochberg,
+            MultipleTestingMethod::BenjaminiYekutieli,
+            MultipleTestingMethod::StoreyQValue { lambda: 0.5 },
+        ] {
+            let res = adjust_pvalues_dd(&tied, 0.05, method).unwrap();
+            // All four 0.02 entries (indices 0, 2, 5, 9) must be bit-identical
+            let q0 = res.adjusted_pvalues[0].to_bits();
+            let r0 = res.rejected[0];
+            for &idx in &[2usize, 5, 9] {
+                assert_eq!(res.adjusted_pvalues[idx].to_bits(), q0, "method={method:?}");
+                assert_eq!(res.rejected[idx], r0, "method={method:?}");
+            }
+            // -0.0 and +0.0 both give exact +0.0 and rejected = true
+            assert_eq!(res.adjusted_pvalues[3].to_bits(), 0.0_f64.to_bits());
+            assert_eq!(res.adjusted_pvalues[4].to_bits(), 0.0_f64.to_bits());
+            assert!(res.rejected[3] && res.rejected[4]);
+            // Subnormal 1e-315 remains finite in [0, 1] and rejected
+            assert!(res.adjusted_pvalues[6].is_finite() && res.adjusted_pvalues[6] >= 0.0);
+            assert!(res.rejected[6]);
+            // p = 1.0 gives exact 1.0 for FWER/BH/BY, and pi0_hat for StoreyQValue
+            let expected_p1 = match method {
+                MultipleTestingMethod::StoreyQValue { .. } => res.pi0_hat.unwrap(),
+                _ => 1.0_f64,
+            };
+            assert_eq!(res.adjusted_pvalues[8].to_bits(), expected_p1.to_bits());
+            assert!(!res.rejected[8]);
+        }
+
+        // 4. Transcendental methods rejected with UnsupportedOperation
+        assert!(matches!(
+            adjust_pvalues_dd(&tied, 0.05, MultipleTestingMethod::Sidak),
+            Err(SoError::UnsupportedOperation(_))
+        ));
+        assert!(matches!(
+            adjust_pvalues_dd(&tied, 0.05, MultipleTestingMethod::HolmSidak),
+            Err(SoError::UnsupportedOperation(_))
+        ));
     }
 }

@@ -1714,6 +1714,35 @@ fn adjust_pvalues(
     Ok(PyMultipleTestingResult::from_dict(out))
 }
 
+/// Adjust p-values for multiple comparisons using pure-Rust, zero-libm, non-FMA
+/// 106-bit double-double arithmetic (`bh`, `by`, `bonferroni`, `holm`, `hochberg`,
+/// `hommel`, `storey`).
+#[pyfunction]
+#[pyo3(signature = (pvalues, alpha = 0.05, method = "bh", lam = 0.5))]
+fn adjust_pvalues_dd(
+    py: Python<'_>,
+    pvalues: &Bound<'_, PyAny>,
+    alpha: f64,
+    method: &str,
+    lam: f64,
+) -> PyResult<PyMultipleTestingResult> {
+    let ph = Array1F64::extract(pvalues)?;
+    let ps = ph.as_slice()?;
+    let mt = parse_mt_method(method, lam)?;
+    let res = py
+        .detach(|| so_stats::adjust_pvalues_dd(ps, alpha, mt))
+        .map_err(so_err_to_py)?;
+    let out = PyDict::new(py);
+    out.set_item("alpha", res.alpha)?;
+    out.set_item(
+        "adjusted_pvalues",
+        vec_f64_to_pyarray1(py, res.adjusted_pvalues),
+    )?;
+    out.set_item("rejected", vec_bool_to_pyarray1(py, res.rejected))?;
+    out.set_item("pi0_hat", res.pi0_hat)?;
+    Ok(PyMultipleTestingResult::from_dict(out))
+}
+
 /// Romano-Wolf stepdown FWER-adjusted p-values from bootstrap/permutation statistics.
 #[pyfunction]
 fn romano_wolf_stepdown<'py>(
@@ -2352,6 +2381,54 @@ fn corr_matrix<'py>(py: Python<'py>, x: &Bound<'py, PyAny>) -> PyResult<Py<PyAny
         .detach(|| so_stats::corr_matrix(xref))
         .map_err(so_err_to_py)?;
     Ok(mat_to_pyarray2(py, mat.as_ref())?.into_any().unbind())
+}
+
+/// Compute the symmetric Spearman rank correlation matrix across columns of `x` (ranking each column once).
+#[pyfunction]
+fn spearman_corr_matrix<'py>(py: Python<'py>, x: &Bound<'py, PyAny>) -> PyResult<Py<PyAny>> {
+    let xh = Array2F64::extract(x)?;
+    let xref = xh.as_mat_ref()?;
+    let mat = py
+        .detach(|| so_stats::spearman_corr_matrix(xref))
+        .map_err(so_err_to_py)?;
+    Ok(mat_to_pyarray2(py, mat.as_ref())?.into_any().unbind())
+}
+
+/// Zero-allocation Spearman rank correlation from precomputed 1-based average-tie rank vectors (0-ULP parity with `spearman_r`).
+#[pyfunction]
+fn spearman_corr_from_ranks(
+    py: Python<'_>,
+    rx: &Bound<'_, PyAny>,
+    ry: &Bound<'_, PyAny>,
+) -> PyResult<f64> {
+    let rxh = Array1F64::extract(rx)?;
+    let ryh = Array1F64::extract(ry)?;
+    let rxs = rxh.as_slice()?;
+    let rys = ryh.as_slice()?;
+    py.detach(|| so_stats::spearman_corr_from_ranks(rxs, rys))
+        .map_err(so_err_to_py)
+}
+
+/// Zero-allocation pairwise-finite Pearson correlation dropping pairs where either entry is non-finite.
+#[pyfunction]
+fn pearson_corr_nan(py: Python<'_>, x: &Bound<'_, PyAny>, y: &Bound<'_, PyAny>) -> PyResult<f64> {
+    let xh = Array1F64::extract(x)?;
+    let yh = Array1F64::extract(y)?;
+    let xs = xh.as_slice()?;
+    let ys = yh.as_slice()?;
+    py.detach(|| so_stats::pearson_corr_nan(xs, ys))
+        .map_err(so_err_to_py)
+}
+
+/// Pairwise-finite Spearman rank correlation dropping pairs where either entry is non-finite.
+#[pyfunction]
+fn spearman_corr_nan(py: Python<'_>, x: &Bound<'_, PyAny>, y: &Bound<'_, PyAny>) -> PyResult<f64> {
+    let xh = Array1F64::extract(x)?;
+    let yh = Array1F64::extract(y)?;
+    let xs = xh.as_slice()?;
+    let ys = yh.as_slice()?;
+    py.detach(|| so_stats::spearman_corr_nan(xs, ys))
+        .map_err(so_err_to_py)
 }
 
 /// Compute the symmetric sample covariance matrix across columns of `x` with denominator `n - ddof`.
@@ -14329,6 +14406,7 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_function(wrap_pyfunction!(binomial_test, &sub)?)?;
     // Multiple testing
     sub.add_function(wrap_pyfunction!(adjust_pvalues, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(adjust_pvalues_dd, &sub)?)?;
     sub.add_function(wrap_pyfunction!(romano_wolf_stepdown, &sub)?)?;
     // KDE
     sub.add_function(wrap_pyfunction!(kde1d_eval, &sub)?)?;
@@ -14357,6 +14435,10 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_function(wrap_pyfunction!(runs_test, &sub)?)?;
     sub.add_function(wrap_pyfunction!(sign_test, &sub)?)?;
     sub.add_function(wrap_pyfunction!(corr_matrix, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(spearman_corr_matrix, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(spearman_corr_from_ranks, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(pearson_corr_nan, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(spearman_corr_nan, &sub)?)?;
     sub.add_function(wrap_pyfunction!(cov_matrix, &sub)?)?;
     sub.add_function(wrap_pyfunction!(partial_correlation, &sub)?)?;
     sub.add_function(wrap_pyfunction!(ecdf, &sub)?)?;

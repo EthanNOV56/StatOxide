@@ -14,25 +14,27 @@ use so_stats::{
     OaxacaReference, OaxacaVcov, OnlineCov, OnlineGroupBy, OnlineMeanVar, OnlineOls, OnlineQr,
     OnlineStat, OptimalDesignConfig, OptimalityCriterion, P2Quantile, PartialAucFocus,
     PmmMatchType, PrcAucMethod, QuantileMethod, RcpsBound, RocDirection, SinkhornConfig,
-    SobolScramble, SobolSequence, SpcPhase, SpcRulePreset, TrimFillEstimator, TrimFillSide,
-    VisitSequence, WeightedStatsConfig, WelfordAccumulator, aci_conformal, barnard_exact_2x2,
-    begg_mazumdar_test, boschloo_exact_2x2, box_behnken, c_chart, centered_discrepancy,
-    central_composite, circular_mean, circular_resultant_length, conformal_predictive_system,
-    cqr_intervals, cronbach_alpha, cusum_chart, cv_plus_intervals, delong_covariance_matrix,
-    delong_roc_ci, delong_roc_test, delong_test_paired, delong_test_unpaired, egger_test,
-    enbpi_intervals, energy_distance_1d, energy_distance_test, evaluate_spc_rules, ewma_chart,
-    expand_design_model, fractional_factorial, full_factorial, full_factorial_2level,
-    gage_rr_anova, hotelling_t2_chart, i_mr_chart, icc, jackknife_plus_after_bootstrap,
-    jackknife_plus_intervals, jonckheere_terpstra_test, kendall_tau, krippendorff_alpha,
-    mann_whitney_u, mean, meta_analysis_hksj, mewma_chart, mmd_test, mmd_u2, mondrian_aps,
-    mondrian_conformal_regression, np_chart, nri_idi, oaxaca_blinder, optimal_design,
-    optimal_roc_cutoff, p_chart, page_trend_test, partial_auc, pearson_corr, pearson_r,
-    plackett_burman, power_anova_oneway, power_chi2_gof, power_correlation, power_one_sample_mean,
-    power_paired_mean, prc_auc, prc_curve, process_capability, qmc_integrate, qmc_scale,
-    quantile_sorted, r2_oos, raps_prediction_sets, rayleigh_test, rcps_threshold, rm_anova,
-    roc_curve, romano_wolf_stepdown, sample_size_anova_oneway, sample_size_chi2_gof,
+    SobolScramble, SobolSequence, SpcPhase, SpcRulePreset, SpearmanNanScratch, TieMethod,
+    TrimFillEstimator, TrimFillSide, VisitSequence, WeightedStatsConfig, WelfordAccumulator,
+    aci_conformal, adjust_pvalues_dd, barnard_exact_2x2, begg_mazumdar_test, boschloo_exact_2x2,
+    box_behnken, c_chart, centered_discrepancy, central_composite, circular_mean,
+    circular_resultant_length, conformal_predictive_system, cqr_intervals, cronbach_alpha,
+    cusum_chart, cv_plus_intervals, delong_covariance_matrix, delong_roc_ci, delong_roc_test,
+    delong_test_paired, delong_test_unpaired, egger_test, enbpi_intervals, energy_distance_1d,
+    energy_distance_test, evaluate_spc_rules, ewma_chart, expand_design_model,
+    fractional_factorial, full_factorial, full_factorial_2level, gage_rr_anova, hotelling_t2_chart,
+    i_mr_chart, icc, jackknife_plus_after_bootstrap, jackknife_plus_intervals,
+    jonckheere_terpstra_test, kendall_tau, krippendorff_alpha, mann_whitney_u, mean,
+    meta_analysis_hksj, mewma_chart, mmd_test, mmd_u2, mondrian_aps, mondrian_conformal_regression,
+    np_chart, nri_idi, oaxaca_blinder, optimal_design, optimal_roc_cutoff, p_chart,
+    page_trend_test, partial_auc, pearson_corr, pearson_corr_nan, pearson_r, plackett_burman,
+    power_anova_oneway, power_chi2_gof, power_correlation, power_one_sample_mean,
+    power_paired_mean, prc_auc, prc_curve, process_capability, qmc_integrate, qmc_scale, quantile,
+    quantile_sorted, r2_oos, rank_data_into, raps_prediction_sets, rayleigh_test, rcps_threshold,
+    rm_anova, roc_curve, romano_wolf_stepdown, sample_size_anova_oneway, sample_size_chi2_gof,
     sample_size_correlation, sample_size_one_sample_mean, sample_size_paired_mean,
-    sinkhorn_divergence, sinkhorn_ot, sobol_sensitivity_indices, spc_constants, tost_1samp,
+    sinkhorn_divergence, sinkhorn_ot, sobol_sensitivity_indices, spc_constants,
+    spearman_corr_from_ranks, spearman_corr_matrix, spearman_corr_nan_into, tost_1samp,
     tost_correlation, tost_paired, tost_two_proportions, trim_and_fill, u_chart, variance,
     wasserstein_1d, watson_williams_test, weighted_conformal_regression, xbar_r_chart,
     xbar_s_chart,
@@ -1661,9 +1663,75 @@ fn bench_ot_energy_mmd_wasserstein_sinkhorn(
     )
 }
 
+fn bench_issues_21_22_23_rank_corr_fdr(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let n = if cfg.quick { 1_000 } else { 5_000 };
+    let p = 16usize;
+    let m_fdr = if cfg.quick { 2_000 } else { 10_000 };
+    let mut rng = SoRng::seed(2026_0921);
+    let x: Vec<f64> = (0..n).map(|_| rng.standard_normal()).collect();
+    let y: Vec<f64> = (0..n)
+        .map(|i| 0.65 * x[i] + 0.35 * rng.standard_normal())
+        .collect();
+    let mut x_nan = x.clone();
+    let mut y_nan = y.clone();
+    for i in (0..n).step_by(11) {
+        x_nan[i] = f64::NAN;
+    }
+    for i in (3..n).step_by(13) {
+        y_nan[i] = f64::NAN;
+    }
+    let mat = Mat::from_fn(n.min(500), p, |_, _| rng.standard_normal());
+    let pvals: Vec<f64> = (0..m_fdr).map(|_| rng.next_f64().clamp(0.0, 1.0)).collect();
+    let mut order = vec![0usize; n];
+    let mut rx = vec![0.0_f64; n];
+    let mut ry = vec![0.0_f64; n];
+    let mut scratch = SpearmanNanScratch::with_capacity(n);
+    let (warmup, iters) = if cfg.quick { (2, 7) } else { (3, 11) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "issues_21_22_23_rank_corr_fdr",
+        warmup,
+        iters,
+        || {
+            rank_data_into(black_box(&x), TieMethod::Average, true, &mut order, &mut rx)
+                .map_err(|e| e.to_string())?;
+            rank_data_into(black_box(&y), TieMethod::Average, true, &mut order, &mut ry)
+                .map_err(|e| e.to_string())?;
+            let rho = spearman_corr_from_ranks(black_box(&rx), black_box(&ry))
+                .map_err(|e| e.to_string())?;
+            let q50 =
+                quantile(black_box(&x), 0.5, QuantileMethod::R7).map_err(|e| e.to_string())?;
+            let sm = spearman_corr_matrix(black_box(mat.as_ref())).map_err(|e| e.to_string())?;
+            let rp_nan = pearson_corr_nan(black_box(&x_nan), black_box(&y_nan))
+                .map_err(|e| e.to_string())?;
+            let rs_nan = spearman_corr_nan_into(black_box(&x_nan), black_box(&y_nan), &mut scratch)
+                .map_err(|e| e.to_string())?;
+            let fdr = adjust_pvalues_dd(
+                black_box(&pvals),
+                0.05,
+                so_stats::MultipleTestingMethod::BenjaminiYekutieli,
+            )
+            .map_err(|e| e.to_string())?;
+            if !rho.is_finite()
+                || !q50.is_finite()
+                || !sm[(0, 1)].is_finite()
+                || !rp_nan.is_finite()
+                || !rs_nan.is_finite()
+                || fdr.adjusted_pvalues.len() != m_fdr
+            {
+                return Err("issues_21_22_23_rank_corr_fdr non-finite output".to_owned());
+            }
+            Ok(Some((rho - rs_nan).abs()))
+        },
+    )
+}
+
 pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
     type CaseFn = fn(&RunConfig) -> Result<Option<BenchCaseResult>, String>;
-    let cases: [CaseFn; 22] = [
+    let cases: [CaseFn; 23] = [
         bench_kendall_tau_n20k,
         bench_mann_whitney_u_n50k,
         bench_kde1d_fft_n50k,
@@ -1686,6 +1754,7 @@ pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
         bench_doe_and_optimal_design,
         bench_spc_charts_capability_grr,
         bench_ot_energy_mmd_wasserstein_sinkhorn,
+        bench_issues_21_22_23_rank_corr_fdr,
     ];
     let mut results = Vec::with_capacity(cases.len());
     for func in cases {
