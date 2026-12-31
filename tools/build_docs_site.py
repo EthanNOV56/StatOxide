@@ -386,6 +386,10 @@ def build_nav_groups(pages: list[DocPage]) -> list[NavGroup]:
                     ("Overview & Quickstarts", "overview.html"),
                     ("Benchmarks (v0.8.0)", "docs/BENCHMARKS.html"),
                     ("User Guide", "docs/user-guide/index.html"),
+                    (
+                        "Contributing (R & Rust)",
+                        "docs/user-guide/contributing-for-r-statisticians.html",
+                    ),
                     ("Documentation Hub", "docs/index.html"),
                     ("Changelog", "changelog.html"),
                 ]

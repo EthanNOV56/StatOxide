@@ -1,0 +1,55 @@
+name: so-r2 Community R Method Check
+
+on:
+  pull_request:
+    paths:
+      - "contrib/r-methods/**/*.R"
+  workflow_dispatch:
+
+concurrency:
+  group: so-r2-contrib-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  audit-and-translate:
+    name: Audit & Translate Contributed R Methods (so-r2)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build so-r2 CLI
+        run: cargo build --release -p so-r2
+
+      - name: Run so-r2 audit and translate on contrib/r-methods/*.R
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s globstar nullglob
+          files=(contrib/r-methods/**/*.R)
+          echo "## so-r2 Automated R Method Audit" >> "$GITHUB_STEP_SUMMARY"
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "No `.R` files found under `contrib/r-methods/`." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          tmp_out="$(mktemp -d)"
+          for f in "${files[@]}"; do
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "### \`$f\`" >> "$GITHUB_STEP_SUMMARY"
+            ./target/release/so-r2 audit "$f" >> "$GITHUB_STEP_SUMMARY"
+            out_rs="$tmp_out/$(basename "$f" .R).rs"
+            if ./target/release/so-r2 translate "$f" -o "$out_rs"; then
+              echo "" >> "$GITHUB_STEP_SUMMARY"
+              echo "- **Codegen status:** PASS (pure safe Rust generated at \`$(basename "$out_rs")\`)" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "" >> "$GITHUB_STEP_SUMMARY"
+              echo "- **Codegen status:** NEEDS MANUAL REVIEW (see job log for diagnostics)" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done

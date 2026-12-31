@@ -9,3 +9,6 @@ contact_links:
   - name: "📦 Companion R Package"
     url: https://github.com/EthanNOV56/r-statoxide/issues
     about: Report R-specific packaging, savvy/nanoarrow binding, or R-universe issues in r-statoxide.
+  - name: "🎓 Contributing Guide for R Statisticians (Zero Rust)"
+    url: https://statoxide.ethannov56.dev/docs/user-guide/contributing-for-r-statisticians.html
+    about: Learn how to submit R paper methods, run so-r2, or scaffold your own accelerated R/Python package without writing Rust.

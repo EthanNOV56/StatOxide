@@ -1,0 +1,22 @@
+cff-version: 1.2.0
+title: "StatOxide: Pure-Rust Statistical Computing & Composable Inference Engine"
+message: "If you use StatOxide in academic research or software, please cite it using this metadata."
+type: software
+authors:
+  - alias: "EthanNOV56"
+repository-code: "https://github.com/EthanNOV56/StatOxide"
+url: "https://statoxide.ethannov56.dev"
+license:
+  - MIT
+  - Apache-2.0
+keywords:
+  - statistics
+  - econometrics
+  - rust
+  - python
+  - r
+  - causal-inference
+  - bayesian-inference
+  - automatic-differentiation
+  - composable-inference
+  - reproducible-research

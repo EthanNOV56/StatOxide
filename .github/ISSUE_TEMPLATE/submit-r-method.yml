@@ -1,0 +1,77 @@
+name: "📊 Submit an R Statistical Method / Paper"
+description: Propose or contribute a statistical/econometric method using pure R code (zero Rust required!) for so-r2 verification or StatOxide integration.
+labels: ["enhancement", "r-method"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Welcome, R statisticians and econometricians!** You do **not** need to write any Rust to contribute a method.
+        Provide a clean pure-R reference implementation (or paper equations) plus a reference oracle/expected output, and we can audit, accelerate with `so-r2`, and verify numerical parity.
+
+  - type: input
+    id: method_name
+    attributes:
+      label: Method / Paper Name
+      description: Short name of the statistical or econometric estimator, test, or procedure.
+      placeholder: "e.g., Synthetic Difference-in-Differences (Arkhangelsky et al., AER 2021)"
+    validations:
+      required: true
+
+  - type: input
+    id: citation
+    attributes:
+      label: Academic Citation / DOI / Preprint URL
+      description: Primary paper reference (authors, journal/year, DOI or arXiv link).
+      placeholder: "e.g., https://doi.org/10.1257/aer.20190159"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: license_tier
+    attributes:
+      label: License & Clean-Room Provenance
+      description: StatOxide is dual-licensed MIT OR Apache-2.0. Never paste GPL/LGPL source code directly.
+      options:
+        - "My own original R code (I agree to contribute under MIT OR Apache-2.0)"
+        - "Tier A: Permissively licensed upstream R code (MIT / BSD-3 / Apache-2.0)"
+        - "Tier B: Clean-room R implementation written strictly from the paper's equations (external GPL package used only as a black-box test oracle)"
+        - "Paper equations / algorithm specification only (no R code attached yet)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: target_goal
+    attributes:
+      label: Desired Outcome
+      options:
+        - "Absorb into StatOxide core (Rust + Python + R)"
+        - "Verify & benchmark in the so-r2 frontier-paper E2E suite"
+        - "Help me accelerate & publish my own standalone R/Python package via so-r2 scaffold-rpkg"
+        - "Not sure — open to discussion"
+    validations:
+      required: true
+
+  - type: textarea
+    id: r_code
+    attributes:
+      label: Pure-R Reference Code (or Link to Permissive Repo)
+      description: Paste a self-contained R script (or link to a permissively licensed GitHub repo / Gist). Functions using base R (`optim`, `nlminb`, `uniroot`, `integrate`, `qr.solve`, `eigen`, `vapply`, S3) are directly auditable by `so-r2`.
+      render: r
+    validations:
+      required: false
+
+  - type: textarea
+    id: oracle
+    attributes:
+      label: External Reference Oracle & Expected Outputs
+      description: Name any CRAN / Python package (e.g., `mgcv`, `survey`, `grf`, `did`) or closed-form/simulation truth that verifies correctness, plus expected numerical outputs on a small deterministic seed if available.
+    validations:
+      required: true
+
+  - type: textarea
+    id: notes
+    attributes:
+      label: Statistical Edge Cases, Variance / Inference Requirements, or Notes
+      description: Mention any known numerical pitfalls (tail overflow, rank deficiency, small-sample corrections, clustered/HAC SEs, missing values, weights).
+    validations:
+      required: false
