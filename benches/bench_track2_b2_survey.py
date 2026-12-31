@@ -75,6 +75,8 @@ else:
 
 import numpy as np
 import pandas as pd
+
+import statoxide as so
 from statoxide.survey import (
     ReplicateDesign,
     SurveyDesign,
@@ -94,8 +96,6 @@ from statoxide.survey import (
     svy_ratio,
     svy_total,
 )
-
-import statoxide as so
 
 RSCRIPT_BIN = shutil.which("Rscript")
 

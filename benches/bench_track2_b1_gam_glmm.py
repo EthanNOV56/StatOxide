@@ -72,9 +72,9 @@ else:
 
 import numpy as np
 import pandas as pd
-from statoxide.reg import fit_bam, fit_gam, fit_glmm, fit_lmm, parse_gam_formula
 
 import statoxide as so
+from statoxide.reg import fit_bam, fit_gam, fit_glmm, fit_lmm, parse_gam_formula
 
 RSCRIPT_BIN = shutil.which("Rscript")
 

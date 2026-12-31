@@ -71,6 +71,7 @@ else:
 import numpy as np
 import pandas as pd
 from scipy import optimize as sp_optimize
+
 from statoxide.panel import (
     el_mean_ci,
     empirical_likelihood_estimating_eq,

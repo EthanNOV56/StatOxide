@@ -81,6 +81,7 @@ import numpy as np
 import pandas as pd
 from scipy import sparse as sp_sparse
 from scipy.sparse import linalg as sp_linalg
+
 from statoxide.spatial import (
     SpatialWeights,
     TriangularMesh2d,

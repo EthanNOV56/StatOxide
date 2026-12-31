@@ -82,7 +82,6 @@ import doubleml as dml
 import networkx as nx
 import numpy as np
 import pandas as pd
-import statoxide as so
 from causallearn.search.ConstraintBased.FCI import fci as cl_fci
 from causallearn.search.ConstraintBased.PC import pc as cl_pc
 from causallearn.search.FCMBased import lingam as cl_lingam
@@ -99,6 +98,8 @@ from sklearn.gaussian_process.kernels import ConstantKernel as SkConstant
 from sklearn.gaussian_process.kernels import Matern as SkMatern
 from sklearn.isotonic import IsotonicRegression as SkIsotonic
 from sklearn.linear_model import LogisticRegression, Ridge
+
+import statoxide as so
 
 
 @dataclass
