@@ -3037,7 +3037,11 @@ pub fn es_acerbi_szekely_test(
         }
     }
     let ratio_tot = sum_ratio.sum();
-    let z1 = (n_exc > 0).then(|| 1.0 - ratio_tot / (n_exc as f64));
+    let z1 = if n_exc > 0 {
+        Some(1.0 - ratio_tot / (n_exc as f64))
+    } else {
+        None
+    };
     let z2 = 1.0 - ratio_tot / ((t_len as f64) * alpha_tail);
 
     let (p_value_z1, p_value_z2) = if let Some(sim) = sim_losses {
@@ -3085,8 +3089,11 @@ pub fn es_acerbi_szekely_test(
                 }
             }
         }
-        let pz1 =
-            (z1.is_some() && z1_valid > 0).then(|| ((1 + z1_le) as f64) / ((z1_valid + 1) as f64));
+        let pz1 = if z1.is_some() && z1_valid > 0 {
+            Some(((1 + z1_le) as f64) / ((z1_valid + 1) as f64))
+        } else {
+            None
+        };
         let pz2 = Some(((1 + z2_le) as f64) / ((b_reps + 1) as f64));
         (pz1, pz2)
     } else {
